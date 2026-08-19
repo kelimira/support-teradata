@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/source"
@@ -20,20 +21,42 @@ import (
 type Source struct {
 	id        string
 	envelopes []evidence.Envelope
+
+	// done releases producers whose caller walked away without cancelling.
+	// Without it, a caller that reads one envelope and returns — the natural
+	// shape once a rule has seen enough — parks a goroutine forever, and
+	// neither channel is ever closed, so a later select on errs blocks too.
+	done     chan struct{}
+	closeOne sync.Once
 }
 
 var _ source.Source = (*Source)(nil)
 
 // New builds a fixture source from envelopes already in memory.
+//
+// The slice is copied. Determinism is meant to be structural here, and a source
+// whose contents the caller can still mutate after construction would replay
+// differently on the second run.
 func New(id string, envelopes []evidence.Envelope) *Source {
-	return &Source{id: id, envelopes: envelopes}
+	staged := make([]evidence.Envelope, len(envelopes))
+	copy(staged, envelopes)
+	return &Source{id: id, envelopes: staged, done: make(chan struct{})}
 }
 
-// Open reads envelopes from an NDJSON stream.
+// Open reads envelopes from an NDJSON stream and validates every one.
+//
+// Validation happens at load rather than lazily so that a malformed fixture
+// fails where it can be fixed. A fixture that loads and replays garbage
+// silently changes every result computed from it.
 func Open(id string, r io.Reader) (*Source, error) {
 	envelopes, err := evidence.ReadNDJSON(r)
 	if err != nil {
 		return nil, fmt.Errorf("fixture source %q: %w", id, err)
+	}
+	for i, e := range envelopes {
+		if err := e.Validate(); err != nil {
+			return nil, fmt.Errorf("fixture source %q: envelope %d (%s): %w", id, i, e.LogicalID(), err)
+		}
 	}
 	return New(id, envelopes), nil
 }
@@ -70,6 +93,8 @@ func (s *Source) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-cha
 			case out <- e:
 			case <-ctx.Done():
 				return
+			case <-s.done:
+				return
 			}
 		}
 	}()
@@ -77,4 +102,9 @@ func (s *Source) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-cha
 	return out, errs
 }
 
-func (s *Source) Close() error { return nil }
+// Close releases any producer still waiting on a reader. It is safe to call
+// more than once, and safe to call while a replay is in flight.
+func (s *Source) Close() error {
+	s.closeOne.Do(func() { close(s.done) })
+	return nil
+}

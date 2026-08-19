@@ -241,6 +241,37 @@ Identity fields are carried from day one even though attribution is best-effort.
 Adding an identity column to an evidence schema later is a migration across every
 stored record and every downstream consumer.
 
+#### Rules the wire format enforces
+
+Three of these exist because an adversarial review found the path by which each
+one silently lost or corrupted evidence.
+
+**Identity components may not contain the separator.** A logical id is
+`source:lineage:ordinal`. With a colon permitted inside either field the join is
+ambiguous, and source `pg.example.com:5432` with lineage `1` produces the same id
+as source `pg.example.com` with lineage `5432:1` — so the ledger drops one
+transaction as a duplicate of the other. `host:port` is the obvious thing to type
+into a source id, which makes this a configuration away rather than contrived.
+Validation rejects it, loudly, at the point it can still be fixed.
+
+**Nothing may follow the object on a line.** Decoding the first object and
+discarding the rest means two canonical envelopes that lost the newline between
+them read back as one, with no error and one transaction gone.
+
+**Text must be valid UTF-8.** `encoding/json` substitutes U+FFFD for invalid
+bytes and returns no error, so a latin1 or `SQL_ASCII` database, or any raw byte
+column, would be recorded under a table name or with a value the database never
+held. Validation refuses it, and capture must choose an explicit rendering and
+attach `non_utf8_value`. Silent corruption is worse than a refusal.
+
+**Per-operation shape is required, and tested with `len` rather than `nil`.** A
+DELETE must name its row, an UPDATE must carry a key and the resulting row, an
+INSERT must carry the row. Emptiness is length-based because the wire format
+drops empty maps: testing `nil` would make a change valid before serialization
+and invalid after, and for a system whose fitness function is byte-identical
+replay, a validity verdict that flips across the wire means capture and replay
+are checking different predicates.
+
 #### Wire format
 
 NDJSON, one envelope per line, and **byte-stable by construction**: HTML escaping

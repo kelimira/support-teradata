@@ -30,18 +30,36 @@ func (ts Timestamp) Time() time.Time { return time.Time(ts) }
 
 func (ts Timestamp) IsZero() bool { return time.Time(ts).IsZero() }
 
-func (ts Timestamp) String() string { return time.Time(ts).UTC().Format(TimestampLayout) }
+// String renders the canonical form. Normalisation happens here as well as in
+// NewTimestamp because Timestamp is a defined type over time.Time, so
+// Timestamp(t) is a legal conversion that bypasses the constructor entirely.
+// Normalising only in the constructor would mean a value built that way carries
+// sub-microsecond precision that the wire silently drops — bytes stay stable,
+// so no round-trip test would ever see it, but two envelopes that replay to
+// different values would compare equal on the wire.
+func (ts Timestamp) String() string {
+	return time.Time(ts).UTC().Truncate(time.Microsecond).Format(TimestampLayout)
+}
 
 func (ts Timestamp) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + ts.String() + `"`), nil
 }
 
 func (ts *Timestamp) UnmarshalJSON(b []byte) error {
-	s := strings.Trim(string(b), `"`)
-	if s == "" || s == "null" {
-		*ts = Timestamp(time.Time{})
-		return nil
+	raw := string(b)
+
+	// A null commit time is not a zero commit time. Accepting it would produce
+	// an envelope that marshals back as year 1 rather than as null, so the
+	// bytes would not round trip — and commit time is the ordering authority,
+	// so an envelope without one is not evidence.
+	if raw == "null" {
+		return fmt.Errorf("commit_time is null; commit time governs ordering and is required")
 	}
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return fmt.Errorf("commit_time must be a quoted string in %s, got %s", TimestampLayout, raw)
+	}
+
+	s := strings.Trim(raw, `"`)
 	t, err := time.Parse(TimestampLayout, s)
 	if err != nil {
 		return fmt.Errorf("commit_time %q is not %s: %w", s, TimestampLayout, err)

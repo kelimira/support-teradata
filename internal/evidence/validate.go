@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // ValidationError names the field that is wrong and why. Messages are written
@@ -47,12 +48,23 @@ func (e Envelope) Validate() error {
 		errs = append(errs, ValidationError{Field: field, Reason: reason})
 	}
 
-	if e.SchemaVersion == "" {
+	switch e.SchemaVersion {
+	case SchemaVersion:
+	case "":
 		add("schema_version", "is required")
+	default:
+		add("schema_version", fmt.Sprintf("%q is not a version this build understands (expected %q)", e.SchemaVersion, SchemaVersion))
 	}
 	if e.SourceID == "" {
 		add("source_id", "is required")
 	}
+	// Identity is source_id + lineage + commit ordinal, joined by a separator.
+	// A separator inside either field makes the join ambiguous, and two
+	// different transactions can then produce the same logical id — which the
+	// ledger reads as redelivery and drops. "host:port" is the obvious thing to
+	// put in a source id, so this must fail loudly at configuration time.
+	checkIdentityPart("source_id", e.SourceID, add)
+	checkIdentityPart("lineage", e.Lineage, add)
 	switch e.SourceType {
 	case SourcePostgreSQL, SourceMySQL:
 	case "":
@@ -68,6 +80,11 @@ func (e Envelope) Validate() error {
 	}
 	if e.CommitTime.IsZero() {
 		add("commit_time", "is required; commit time governs ordering and windows")
+	}
+	// A position with no rendering cannot be handed back to the engine, which
+	// is the whole reason Raw exists beside Ordinal.
+	if e.Commit.Raw == "" {
+		add("commit.raw", "is required; a position with no engine rendering cannot be resumed from")
 	}
 	if e.Commit.Ordinal < e.Begin.Ordinal {
 		add("commit", fmt.Sprintf("ordinal %d precedes begin ordinal %d", e.Commit.Ordinal, e.Begin.Ordinal))
@@ -105,8 +122,44 @@ func validateActor(a Actor, add func(field, reason string)) {
 	}
 }
 
+// checkIdentityPart rejects the characters used to join a logical id.
+func checkIdentityPart(field, value string, add func(field, reason string)) {
+	for _, sep := range []string{IDSeparator, ChangeSeparator} {
+		if strings.Contains(value, sep) {
+			add(field, fmt.Sprintf("must not contain %q; it separates the parts of a logical id, and an ambiguous id is silently dropped as a duplicate", sep))
+		}
+	}
+}
+
+// checkUTF8 rejects text the wire format cannot carry faithfully.
+//
+// encoding/json substitutes U+FFFD for invalid UTF-8 and returns no error, so a
+// latin1 or SQL_ASCII database, or any raw byte column, would be recorded under
+// a table name or with a value that is not what the database held. Silent
+// corruption is worse than a refusal: capture must decide how to render bytes
+// it cannot represent as text, and say so with a warning.
+func checkUTF8(field, value string, add func(field, reason string)) {
+	if !utf8.ValidString(value) {
+		add(field, "is not valid UTF-8; capture must render unrepresentable bytes explicitly and attach a warning rather than let them be silently replaced")
+	}
+}
+
 func validateChange(i int, c Change, add func(field, reason string)) {
 	at := func(f string) string { return fmt.Sprintf("changes[%d].%s", i, f) }
+
+	checkUTF8(at("schema"), c.Schema, add)
+	checkUTF8(at("table"), c.Table, add)
+	for _, m := range []struct {
+		name   string
+		values map[string]*string
+	}{{"key", c.Key}, {"old", c.Old}, {"new", c.New}} {
+		for col, v := range m.values {
+			checkUTF8(at(m.name+"."+col+" (column name)"), col, add)
+			if v != nil {
+				checkUTF8(at(m.name+"."+col), *v, add)
+			}
+		}
+	}
 
 	switch c.Operation {
 	case OpInsert, OpUpdate, OpDelete, OpTruncate:
@@ -123,19 +176,38 @@ func validateChange(i int, c Change, add func(field, reason string)) {
 		add(at("schema"), "is required")
 	}
 
+	// Emptiness is tested with len rather than nil throughout, because the wire
+	// format drops empty maps. Testing nil would make a change valid before
+	// serialization and invalid after it, or the reverse — and for a system
+	// whose fitness function is byte-identical replay, a validity verdict that
+	// flips across the wire means capture and replay are checking different
+	// things.
 	switch c.Operation {
 	case OpInsert:
-		if c.Old != nil {
+		if len(c.Old) > 0 {
 			add(at("old"), "must be absent for INSERT; there is no prior row")
 		}
+		if len(c.New) == 0 {
+			add(at("new"), "is required for INSERT; a row was added and nothing records what it held")
+		}
+	case OpUpdate:
+		if len(c.Key) == 0 {
+			add(at("key"), "is required for UPDATE; without replica identity the changed row cannot be named")
+		}
+		if len(c.New) == 0 {
+			add(at("new"), "is required for UPDATE; the resulting row is what changed")
+		}
 	case OpDelete:
-		if c.New != nil {
+		if len(c.New) > 0 {
 			add(at("new"), "must be absent for DELETE; there is no resulting row")
+		}
+		if len(c.Key) == 0 {
+			add(at("key"), "is required for DELETE; a deletion that cannot name its row is not evidence")
 		}
 	case OpTruncate:
 		// TRUNCATE is a table-level event. Row shapes on it would imply the
 		// capture layer observed rows it cannot have observed.
-		if c.Key != nil || c.Old != nil || c.New != nil {
+		if len(c.Key) > 0 || len(c.Old) > 0 || len(c.New) > 0 {
 			add(at("operation"), "TRUNCATE is table-level and must carry no key, old or new values")
 		}
 	}

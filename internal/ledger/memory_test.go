@@ -31,6 +31,7 @@ func TestStoredEvidenceIsNotAliasedToTheCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := "199.00"
+	keyID := "1"
 	values := map[string]*string{"amount": &original}
 
 	e := evidence.Envelope{
@@ -43,6 +44,7 @@ func TestStoredEvidenceIsNotAliasedToTheCaller(t *testing.T) {
 		CommitTime:    ts,
 		Changes: []evidence.Change{{
 			Seq: 0, Operation: evidence.OpDelete, Schema: "public", Table: "orders",
+			Key: map[string]*string{"id": &keyID},
 			Old: values,
 		}},
 	}

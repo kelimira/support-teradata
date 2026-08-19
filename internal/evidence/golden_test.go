@@ -3,6 +3,7 @@ package evidence
 import (
 	"bytes"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,18 +24,34 @@ func at(s string) Timestamp {
 	return NewTimestamp(t)
 }
 
+// lsn renders an ordinal the way PostgreSQL does.
+//
+// A fixture whose raw position disagrees with its ordinal is worse than
+// cosmetic: MVP-DESIGN 6.1 says raw is what gets handed back to the engine, so
+// a golden example carrying a mismatched pair teaches the wrong thing to every
+// decoder written against it.
+func lsn(ordinal uint64) string {
+	return fmt.Sprintf("%X/%X", ordinal>>32, ordinal&0xFFFFFFFF)
+}
+
 // base returns an envelope with the engine-neutral fields filled in. Scenarios
 // vary only what they are about, so a diff between two fixtures shows the
 // scenario rather than the boilerplate.
 func base(ordinal uint64, commit string) Envelope {
+	// Guard the unsigned arithmetic: a small ordinal would wrap and produce a
+	// begin position after the commit.
+	begin := ordinal
+	if ordinal > 0x70 {
+		begin = ordinal - 0x70
+	}
 	return Envelope{
 		SchemaVersion:  SchemaVersion,
 		SourceID:       "prod-postgres-01",
 		SourceType:     SourcePostgreSQL,
 		Lineage:        "1",
 		TransactionRef: "8471",
-		Begin:          Position{Raw: "0/3A2F0A0", Ordinal: ordinal - 0x70},
-		Commit:         Position{Raw: "0/3A2F110", Ordinal: ordinal},
+		Begin:          Position{Raw: lsn(begin), Ordinal: begin},
+		Commit:         Position{Raw: lsn(ordinal), Ordinal: ordinal},
 		CommitTime:     at(commit),
 		Actor:          Actor{}, // unobserved, and it stays that way
 	}

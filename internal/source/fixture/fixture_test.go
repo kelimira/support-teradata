@@ -2,11 +2,22 @@ package fixture
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kelimira/quell/internal/evidence"
 )
+
+func strptr(s string) *string { return &s }
+
+// lsn renders an ordinal the way PostgreSQL does, so a fixture's raw position
+// and its ordinal agree.
+func lsn(ordinal uint64) string {
+	return fmt.Sprintf("%X/%X", ordinal>>32, ordinal&0xFFFFFFFF)
+}
 
 func envelope(ordinal uint64, commit string) evidence.Envelope {
 	t, err := evidence.NewTimestampFromLayout(commit)
@@ -18,11 +29,12 @@ func envelope(ordinal uint64, commit string) evidence.Envelope {
 		SourceID:      "fixture-01",
 		SourceType:    evidence.SourcePostgreSQL,
 		Lineage:       "1",
-		Begin:         evidence.Position{Raw: "0/0", Ordinal: ordinal - 1},
-		Commit:        evidence.Position{Raw: "0/1", Ordinal: ordinal},
+		Begin:         evidence.Position{Raw: lsn(ordinal - 1), Ordinal: ordinal - 1},
+		Commit:        evidence.Position{Raw: lsn(ordinal), Ordinal: ordinal},
 		CommitTime:    t,
 		Changes: []evidence.Change{{
 			Seq: 0, Operation: evidence.OpDelete, Schema: "public", Table: "orders",
+			Key: map[string]*string{"id": strptr("1")},
 		}},
 	}
 }
@@ -75,9 +87,15 @@ func TestOpenReadsNDJSON(t *testing.T) {
 	}
 }
 
+// The previous version of this test drained the channel to completion after
+// cancelling, so it passed whether or not cancellation was honoured — deleting
+// the entire select left the suite green. This version never drains: if the
+// producer ignores the context it stays blocked on a send, the channel is never
+// closed, and the deadline fires.
 func TestCancellationStopsReplay(t *testing.T) {
+	const staged = 100
 	var envelopes []evidence.Envelope
-	for i := uint64(1); i <= 100; i++ {
+	for i := uint64(1); i <= staged; i++ {
 		envelopes = append(envelopes, envelope(i*0x10, "2026-08-19T14:00:00.000000Z"))
 	}
 
@@ -88,9 +106,98 @@ func TestCancellationStopsReplay(t *testing.T) {
 	<-out // take one, then walk away
 	cancel()
 
-	// Draining must terminate rather than block: the producer selects on the
-	// context, so the channel closes.
-	for range out {
+	received := 1
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case _, open := <-out:
+			if !open {
+				if received >= staged {
+					t.Errorf("replay delivered all %d envelopes; cancellation was ignored", staged)
+				}
+				return
+			}
+			received++
+			if received > staged {
+				t.Fatal("received more envelopes than were staged")
+			}
+		case <-deadline:
+			t.Fatal("the stream did not close after cancellation; the producer is blocked on a send")
+		}
+	}
+}
+
+// Close must release a producer whose caller walked away without cancelling —
+// the natural shape once a rule has seen enough. Previously Close returned nil
+// and released nothing, leaking one goroutine per abandoned stream.
+func TestCloseReleasesAnAbandonedProducer(t *testing.T) {
+	var envelopes []evidence.Envelope
+	for i := uint64(1); i <= 100; i++ {
+		envelopes = append(envelopes, envelope(i*0x10, "2026-08-19T14:00:00.000000Z"))
+	}
+
+	before := runtime.NumGoroutine()
+
+	for i := 0; i < 5; i++ {
+		src := New("fixture-01", envelopes)
+		out, _ := src.Envelopes(context.Background())
+		<-out // read one and abandon it
+		if err := src.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Give the released producers a moment to unwind.
+	for i := 0; i < 100; i++ {
+		if runtime.NumGoroutine() <= before+1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if leaked := runtime.NumGoroutine() - before; leaked > 1 {
+		t.Errorf("%d goroutines leaked across 5 abandoned streams", leaked)
+	}
+}
+
+func TestCloseIsSafeToCallTwice(t *testing.T) {
+	src := New("fixture-01", nil)
+	if err := src.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatalf("second Close returned %v", err)
+	}
+}
+
+// A fixture that loads and replays garbage silently changes every result
+// computed from it, so validation happens where the fixture can be fixed.
+func TestOpenRejectsInvalidEnvelopes(t *testing.T) {
+	bad := envelope(0x100, "2026-08-19T14:00:00.000000Z")
+	bad.Changes[0].Key = nil // a delete that cannot name its row
+
+	line, err := evidence.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open("fixture-01", strings.NewReader(string(line)+"\n")); err == nil {
+		t.Error("an invalid envelope loaded without complaint")
+	}
+}
+
+// Determinism is meant to be structural: a source whose contents the caller can
+// still mutate would replay differently on the second run.
+func TestStagedEnvelopesAreNotAliasedToTheCaller(t *testing.T) {
+	envelopes := []evidence.Envelope{envelope(0x100, "2026-08-19T14:00:00.000000Z")}
+	src := New("fixture-01", envelopes)
+
+	envelopes[0].Commit.Ordinal = 0xDEAD
+
+	got := mustDrain(t, src)
+	if len(got) != 1 {
+		t.Fatalf("replayed %d envelopes", len(got))
+	}
+	if got[0].Commit.Ordinal != 0x100 {
+		t.Errorf("replay saw %x; the caller mutated staged evidence", got[0].Commit.Ordinal)
 	}
 }
 

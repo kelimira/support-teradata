@@ -36,6 +36,14 @@ func Unmarshal(b []byte) (Envelope, error) {
 	if err := dec.Decode(&e); err != nil {
 		return Envelope{}, fmt.Errorf("unmarshal envelope: %w", err)
 	}
+
+	// Anything after the object is a torn or concatenated record. Decoding the
+	// first object and discarding the rest would drop a whole transaction with
+	// no error, which is the loss this package exists to prevent: two canonical
+	// envelopes that lost the newline between them would read back as one.
+	if dec.More() {
+		return Envelope{}, fmt.Errorf("unmarshal envelope: trailing data after the object; a record may have been concatenated or truncated")
+	}
 	return e, nil
 }
 

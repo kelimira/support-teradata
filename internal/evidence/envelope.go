@@ -75,6 +75,13 @@ const (
 	WarnUnchangedTOAST = "unchanged_toast"
 	WarnUnsupportedTyp = "unsupported_type"
 	WarnTruncatedValue = "truncated_value"
+
+	// WarnNonUTF8Value marks a value the source held as bytes that are not
+	// valid UTF-8. Validation rejects invalid UTF-8 outright, so capture must
+	// choose an explicit rendering (hex, for instance) and say so here.
+	// Letting the encoder substitute U+FFFD instead would record a value the
+	// database never held, silently.
+	WarnNonUTF8Value = "non_utf8_value"
 )
 
 // Change is one row-level or table-level change inside a transaction.
