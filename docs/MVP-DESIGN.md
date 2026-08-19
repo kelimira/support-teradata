@@ -161,34 +161,96 @@ MySQL a connector project rather than a second product.
 
 ### 6.1 TransactionEnvelope — the contract
 
-Versioned, engine-neutral, and the one artifact to get right before anything else.
+Versioned, engine-neutral, and the one artifact to get right before anything
+else. **Implemented in `internal/evidence`.**
+
+Nothing in the envelope may be PostgreSQL-specific. Engine differences are
+confined to how a `Position` and a `Lineage` are produced, never to their shape —
+which is what makes MySQL and MariaDB a connector project rather than a second
+product.
 
 ```text
-TransactionEnvelope
+Envelope
   schema_version
-  source_id, source_type
-  xid                       transaction identifier from the stream
-  begin_lsn, commit_lsn     source positions
-  commit_timestamp          the database's commit time, never receipt time
-  changes[]                 ordered, with stable sequence numbers
+  source_id, source_type          "postgresql" | "mysql"
+  lineage                         the linear history a position belongs to
+                                    PostgreSQL: timeline id
+                                    MySQL:      server uuid
+  transaction_ref                 the engine's own id. EVIDENCE, NOT IDENTITY
+  begin, commit                   Position { raw, ordinal }
+  commit_time                     the database's commit time, never receipt time
+  changes[]                       ordered, sequence contiguous from 0
     seq, operation, schema, table, relation_oid
-    key_values              primary key or replica identity
-    old_values / new_values  present per policy and replica identity
-  capture_warnings[]        unchanged TOAST, unsupported type, truncated
+    key                           replica identity or primary key
+    old / new                     per operation and replica identity
+    warnings[]
+  warnings[]                      unchanged TOAST, unsupported type, truncated
   actor { username, client_addr, application }   all nullable, never defaulted
-  logical_id                stable, derived from source + xid + commit_lsn
 ```
 
-Three rules that must never be violated:
+**Position is engine-neutral by construction.** `raw` is the engine's own
+rendering, kept for operators and for handing back to the engine — a PostgreSQL
+LSN reads `0/3A2F110`, a MySQL binlog coordinate reads `mysql-bin.000042:1234`.
+`ordinal` is a monotonic value the engine derives from it, and is the only part
+downstream code may compare. A bare `commit_lsn uint64` would have forced MySQL
+to lie about its own coordinates.
+
+#### Identity, and the trap in it
+
+```text
+logical_id = <source_id>:<lineage>:<commit.ordinal>
+change_id  = <logical_id>#<seq>
+```
+
+The obvious key is source plus transaction id, and it is **wrong** in a way that
+stays hidden for a long time. PostgreSQL transaction ids are 32-bit and wrap
+around, so on a long-lived source the same value recurs. A ledger keyed on it
+eventually treats an unrelated future transaction as a duplicate of an old one
+and silently drops its evidence — loss that looks exactly like correct
+deduplication.
+
+Commit position is monotonic and never reused within a lineage, so identity is
+`(source, lineage, commit ordinal)`. Lineage is required precisely because a
+failover can revisit positions the previous history already issued.
+`transaction_ref` is still carried, because attribution joins on it, but
+deduplication must not.
+
+#### Three states, kept distinct
+
+The value maps distinguish three things that are easy to conflate:
+
+| Representation | Meaning |
+|---|---|
+| key absent from the map | the value was **not captured** — explained by a warning |
+| value is `null` | the column is **SQL NULL** |
+| value present | the column holds that text rendering |
+
+Conflating "not captured" with NULL is how a detector ends up reasoning about
+data it never saw.
+
+#### Rules that must never be violated
 
 1. **Commit time governs ordering and windows. Never `time.Now()`.**
-2. **Unknown actor stays null.** It is never backfilled with the replication account.
+2. **Unknown actor stays null.** Never backfilled with the replication account,
+   and never the empty string — an empty string is how a missing value quietly
+   becomes indistinguishable from an observed blank one. Enforced in validation.
 3. **`logical_id` is stable across serialization, restart and replay.** Duplicate
    physical delivery is expected; duplicate logical evidence is a defect.
 
 Identity fields are carried from day one even though attribution is best-effort.
 Adding an identity column to an evidence schema later is a migration across every
 stored record and every downstream consumer.
+
+#### Wire format
+
+NDJSON, one envelope per line, and **byte-stable by construction**: HTML escaping
+off, sorted map keys, and a fixed-width microsecond timestamp layout.
+`time.RFC3339Nano` cannot be used because it trims trailing zeros, so the same
+instant would serialize two different ways. Byte-stable replay is the fitness
+function for the whole pipeline (§8.1), and it starts here.
+
+Golden fixtures live in `testdata/envelopes/` and are generated rather than
+hand-typed, so their bytes are canonical by construction: `make fixtures`.
 
 ### 6.2 Ledger
 

@@ -62,6 +62,26 @@ Only stage 1 and the side-input adapters know they are talking to PostgreSQL.
 Everything downstream operates on the engine-neutral envelope, which is what makes
 MySQL a connector project rather than a second product.
 
+## Code layout
+
+| Path | Role | Engine-specific? |
+|---|---|---|
+| `internal/evidence` | The envelope, identity, validation, wire format | **No** — nothing here may be |
+| `internal/source` | The `Source` interface: the boundary between Quell and an engine | No |
+| `internal/source/fixture` | Replays recorded envelopes. Implementation #1 | No |
+| `internal/source/postgres` | `pgoutput` decoder (M3) | Yes |
+| `internal/source/mysql` | Binlog decoder (later) | Yes |
+| `testdata/envelopes` | Golden structural fixtures, generated | No |
+
+Adding MySQL or MariaDB means adding one package under `internal/source`. It must
+not require a change to `evidence`, the ledger, features or rules — and if it
+does, the envelope contract is wrong rather than the engine being awkward.
+
+`Checkpointer` is deliberately a separate interface from `Source`. A fixture
+source has no checkpoint to keep, and forcing one on it would be a method that
+exists only to return nil. A live source that acknowledges a position it has not
+durably retained creates a silent gap, so that rule is enforced where it applies.
+
 ## Stages
 
 | # | Stage | In | Out | Engine-specific? |

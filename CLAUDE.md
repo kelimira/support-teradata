@@ -181,27 +181,27 @@ blind loudly rather than taking down the database.
 
 ## Command surface
 
-**Available now:**
-
 ```bash
+make build          # compile all packages
+make test           # go vet + go test
+make test-race      # race detector
+make fixtures       # regenerate golden envelope fixtures, then show the diff
 make check-docs     # self-test the checkers, then scan the tree
+make check          # everything CI runs
 ```
 
-`scripts/check-text.py` rejects hidden and bidirectional characters — a zero-width
-space copied out of a PDF reached a draft during authoring, which is why it exists.
-`scripts/check-links.py` verifies relative Markdown links resolve. Both take
+`make fixtures` regenerates `testdata/envelopes/`. Golden fixtures are generated
+rather than hand-typed so their bytes are canonical by construction. **Review that
+diff carefully** — a change there is a change to the wire format, and every stored
+record downstream depends on it.
+
+`scripts/check-text.py` rejects hidden and bidirectional characters; a zero-width
+space copied out of a PDF reached a draft during authoring, which is why it
+exists. `scripts/check-links.py` verifies relative links resolve. Both take
 `--self-test`, which proves the detector fires on known-bad input before it is
 trusted on real input.
 
-**Arriving with M1:**
-
-```bash
-make build          # single binary
-make test           # unit + property tests
-make test-race      # -race over shared state
-make corpus         # replay the fixture corpus, emit a results table
-make corpus-ablate  # corpus with each discriminator disabled
-```
+Arriving with later M1 slices: `make corpus` and `make corpus-ablate`.
 
 ## Workflow
 

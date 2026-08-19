@@ -1,19 +1,40 @@
-.PHONY: help check-docs
+.PHONY: help build test test-race fixtures check-docs check
 
 help:
 	@echo "Quell - available targets"
 	@echo ""
+	@echo "  build         compile all packages"
+	@echo "  test          unit tests"
+	@echo "  test-race     unit tests under the race detector"
+	@echo "  fixtures      regenerate the golden envelope fixtures"
 	@echo "  check-docs    self-test the checkers, then scan the tree"
+	@echo "  check         everything CI runs"
 	@echo ""
-	@echo "Arriving with M1 (see CLAUDE.md, command surface):"
-	@echo "  build         single binary"
-	@echo "  test          unit + property tests"
-	@echo "  test-race     -race over shared state"
-	@echo "  corpus        replay the fixture corpus, emit a results table"
+	@echo "Arriving with later M1 slices:"
+	@echo "  corpus        replay the behavioural corpus, emit a results table"
 	@echo "  corpus-ablate corpus with each discriminator disabled"
+
+build:
+	go build ./...
+
+test:
+	go vet ./...
+	go test ./...
+
+test-race:
+	go test -race ./...
+
+# Golden fixtures are generated so their bytes are canonical by construction.
+# Review the diff after running this: a change here is a change to the wire
+# format, and every stored record downstream depends on it.
+fixtures:
+	go test ./internal/evidence -run TestGolden -update
+	@git --no-pager diff --stat -- testdata/envelopes || true
 
 check-docs:
 	@python3 scripts/check-text.py --self-test
 	@python3 scripts/check-links.py --self-test
 	@python3 scripts/check-text.py
 	@python3 scripts/check-links.py
+
+check: check-docs test test-race
