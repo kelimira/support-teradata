@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Run the checkers against known-bad input first. A checker that has never
+      # been shown to detect anything is an assumption, not a check.
+      - name: Self-test the checkers
+        run: |
+          python3 scripts/check-text.py --self-test
+          python3 scripts/check-links.py --self-test
+
+      - name: Hidden and bidirectional characters
+        run: python3 scripts/check-text.py
+
+      - name: Relative links resolve
+        run: python3 scripts/check-links.py
+
+  code:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect Go sources
+        id: detect
+        run: |
+          go_files=$(find . -name '*.go' -not -path './.git/*' | wc -l | tr -d ' ')
+          test_files=$(find . -name '*_test.go' -not -path './.git/*' | wc -l | tr -d ' ')
+          if [ -f go.mod ]; then module=true; else module=false; fi
+          {
+            echo "go_files=$go_files"
+            echo "test_files=$test_files"
+            echo "module=$module"
+          } >> "$GITHUB_OUTPUT"
+          echo "go_files=$go_files test_files=$test_files module=$module"
+
+      # A job that skips silently reports success for work it never inspected.
+      # These two conditions make a vacuous pass impossible once code exists.
+      - name: Guard against a vacuous pass
+        run: |
+          if [ "${{ steps.detect.outputs.go_files }}" -gt 0 ] && [ "${{ steps.detect.outputs.module }}" != "true" ]; then
+            echo "::error::Go sources are present with no go.mod. The test step would silently skip them."
+            exit 1
+          fi
+          if [ "${{ steps.detect.outputs.module }}" = "true" ] && [ "${{ steps.detect.outputs.test_files }}" -eq 0 ]; then
+            echo "::error::A Go module exists with no _test.go files. See CLAUDE.md, Definition of done."
+            exit 1
+          fi
+
+      - uses: actions/setup-go@v5
+        if: steps.detect.outputs.module == 'true'
+        with:
+          go-version: stable
+
+      - name: Vet, test, race
+        if: steps.detect.outputs.module == 'true'
+        run: |
+          go vet ./...
+          go test ./...
+          go test -race ./...
+
+      # Say what was actually verified. A green check that does not state its
+      # scope invites the reader to assume the largest possible one.
+      - name: Report what was verified
+        run: |
+          if [ "${{ steps.detect.outputs.module }}" = "true" ]; then
+            echo "::notice::Verified: go vet, go test, go test -race."
+          else
+            echo "::notice::No Go module yet. This job verified only that no Go sources exist outside a module. It is not yet a test gate."
+          fi

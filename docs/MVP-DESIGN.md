@@ -1,10 +1,11 @@
 # Quell MVP — design
 
-> **Status:** design proposal, 2026-08-18
-> **Supersedes the scope in** `MVP.md` **and narrows** `RANSOMWARE-MVP-GAPS.md`
-> **Companion:** `QUELL-ELASTIO-POSITIONING.md` for why this scope and not a broader one
-> **Architecture:** [`MVP-DESIGN-ARCHITECTURE.md`](MVP-DESIGN-ARCHITECTURE.md) for detailed system, lifecycle, deployment, data, coverage, and evaluation diagrams
-
+> **Status:** design proposal, 2026-08-19
+> **Architecture:** [`ARCHITECTURE.md`](ARCHITECTURE.md) — the picture and the stage contracts
+> **Working agreement:** [`../CLAUDE.md`](../CLAUDE.md) — invariants, definition of done, conventions
+>
+> This document carries the reasoning. Where it and the architecture document
+> disagree, this one is the source of truth.
 ---
 
 ## 1 The claim

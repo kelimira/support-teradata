@@ -179,18 +179,65 @@ stuck replication slot retains write-ahead log until the customer's `pg_wal` vol
 fills and their primary goes down. Bounded retention with a fail-safe that goes
 blind loudly rather than taking down the database.
 
-## Planned command surface
+## Command surface
 
-Not yet implemented. Recorded here as the contract to build toward.
+**Available now:**
+
+```bash
+make check-docs     # self-test the checkers, then scan the tree
+```
+
+`scripts/check-text.py` rejects hidden and bidirectional characters — a zero-width
+space copied out of a PDF reached a draft during authoring, which is why it exists.
+`scripts/check-links.py` verifies relative Markdown links resolve. Both take
+`--self-test`, which proves the detector fires on known-bad input before it is
+trusted on real input.
+
+**Arriving with M1:**
 
 ```bash
 make build          # single binary
 make test           # unit + property tests
 make test-race      # -race over shared state
 make corpus         # replay the fixture corpus, emit a results table
-make corpus-ablate  # corpus with each discriminator disabled — the A/B
-make lint
+make corpus-ablate  # corpus with each discriminator disabled
 ```
+
+## Workflow
+
+Issue, branch, pull request, green, merge. In that order, every time.
+
+1. **File an issue** describing the problem and its acceptance criteria. Work that
+   is not worth an issue is usually not worth doing separately from work that is.
+2. **Branch** from `main`. Name it for the work: `ci/…`, `feat/…`, `fix/…`, `docs/…`.
+3. **Open a pull request** referencing the issue. The pull request body states what
+   changed and what was verified.
+4. **Wait for CI to be green.** Not "the tests I ran locally" — the checks on the
+   pull request.
+5. **Merge**, squash, and delete the branch.
+
+Nothing lands on `main` without a green pull request. This is not ceremony: it is
+what makes the definition of done mechanically true rather than a matter of memory.
+
+### What CI actually verifies
+
+Stated explicitly, because a green check whose scope is unstated invites the reader
+to assume the largest possible one:
+
+| Job | Verifies today | Becomes at M1 |
+|---|---|---|
+| **Documentation** | Checkers self-test, no hidden characters, no broken relative links | Unchanged |
+| **Build and test** | Only that no Go sources exist outside a module — **not yet a test gate** | `go vet`, `go test`, `go test -race` |
+
+The code job carries a **negative control**: it fails, rather than skips, if Go
+sources exist without a module, or if a module exists with no test files. A job
+that skips silently reports success for work it never inspected, and that failure
+mode has cost us elsewhere — a gate that ran green for weeks while comparing
+nothing, and a freshness check that passed on a stale artifact because nobody ran
+the check that asked the right question.
+
+When adding a check, add the seeded-violation proof with it. A check that has never
+been observed to fail is an assumption.
 
 ## Conventions
 
@@ -199,8 +246,9 @@ make lint
 - **Every rule ships with a positive and a negative fixture.** No exceptions.
 - **Versioned everything**: envelope schema, feature set, ruleset. The version is
   stamped on every finding.
-- Small commits, clear messages, branch and PR. Do not merge to `main` without CI
-  green — this repo is shared with the product owner and will be shared more widely.
+- Small commits, clear messages. See **Workflow** above — issue, branch, pull
+  request, green, merge. This repository is shared with the product owner and will
+  be shared more widely.
 - Commit before idling. Work in progress that only exists on disk is work that can
   be lost.
 

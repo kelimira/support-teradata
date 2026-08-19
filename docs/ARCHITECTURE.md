@@ -162,6 +162,39 @@ See `MVP-DESIGN.md` §2 for the full seam table and the rule that governs it —
 the seam, put the simplest implementation behind it, and never add an interface for
 a thing that does not exist yet.
 
+## State ownership
+
+Every piece of mutable state has exactly one owner and one required property.
+Ambiguous ownership is how a checkpoint ends up ahead of the evidence it claims
+to describe.
+
+| State | Owner | Required property |
+|---|---|---|
+| Source position | Durable checkpoint | **Never ahead of accepted evidence** |
+| Transaction evidence | Ledger | Append-oriented, idempotent, replayable |
+| Table estimates | Enrichment | Timestamped; staleness visible on the finding |
+| Rolling window features | Window state | Deterministic and ordered, per source |
+| Detection policy | Ruleset | Versioned, and the version is stamped on every result |
+| Findings | Finding store | Traceable to evidence and to a ruleset version |
+
+## What this sensor covers, and what it does not
+
+Quell is one sensor. Stating its coverage boundary in the architecture prevents
+the transaction stream from being presented as general database-ransomware
+coverage, which it is not.
+
+| Attack or failure path | Primary evidence source | Quell |
+|---|---|---|
+| Committed destructive DML (`DELETE`, `TRUNCATE`, overwrite) | **Quell** | **Direct coverage** |
+| Schema or permission change (`DROP`, `GRANT`, `REVOKE`) | Database audit or catalog history | Roadmap — catalog comparison |
+| Read-only theft (`SELECT`, `COPY TO`) | Audit, proxy, or network telemetry | **None** — the log carries writes |
+| Service stopped, files encrypted externally | File and block inspection, service health | **None directly** — but supplies the last clean committed transaction before the source fell silent |
+| Snapshot, backup, or cloud resource deletion | Cloud and backup control-plane audit | **None** |
+
+Each row that Quell does not cover is a row where some other sensor already does.
+The design intent is that these correlate into one recovery decision — by time,
+scope and provenance — rather than that Quell grows to cover all five.
+
 ## Where the risk actually is
 
 Worth stating on the architecture page, because the diagram makes the pipeline look
