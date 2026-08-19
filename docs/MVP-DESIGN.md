@@ -322,6 +322,38 @@ join it to the `xid` carried in the stream's Begin message. Best-effort by
 construction, and it fails in the right direction — long destructive transactions
 are the ones sampling catches. Never guessed, never defaulted.
 
+#### Unexplained size collapse is a state, not an absence
+
+Sampling table size does something the change stream cannot: it notices data that
+left without leaving evidence.
+
+Measured against a live database with a logical slot (`scripts/probe-partition-visibility.sql`):
+
+```text
+positive control: DELETE 10 rows      ->  10 delete events   (the slot is live)
+DROP one partition, DETACH the other  ->   0 events
+rows before 190, rows after 0
+```
+
+A table lost every row in silence. PostgreSQL does not replicate DDL, and the
+logical replication protocol has no DDL message type at all.
+
+That single fact has two faces. `pg_partman` retention defaults to `DETACH`, so
+routine quarterly maintenance removes a large fraction of a table with **no delete
+events**. And `DROP TABLE` is the attacker's free path for exactly the same reason.
+
+So enrichment records a third outcome alongside "changes observed" and "no
+change": **size collapsed with no stream evidence.** Absence of evidence and
+evidence of absence are otherwise indistinguishable, and one of them is an attack.
+What Quell reports in that state is an observation with an explicit gap — never a
+detection, because the stream saw nothing to detect.
+
+Two further silent holes share the root cause and are recorded here so nobody
+rediscovers them: with `publish_via_partition_root = true`, truncates performed
+directly on a partition are not replicated; and attaching a table into a published
+partition tree does not replicate its existing contents. A detach and re-attach
+round trip is silent in both directions.
+
 ### 6.4 Features — where the discrimination lives
 
 **Volume features** (necessary, not sufficient):
@@ -331,18 +363,71 @@ are the ones sampling catches. Never guessed, never defaulted.
 - **proportion of each table removed** — the primary signal
 - rate and acceleration over a commit-time window
 
-**Discrimination features** (the actual work, all derivable from the stream):
+**Discrimination features.** This is the actual work. Each states the assumption it
+depends on, because a discriminator whose assumption is unstated is a discriminator
+nobody can tell is failing.
 
-| Feature | What it separates | How |
+| Feature | What it separates | Assumption it rests on |
 |---|---|---|
-| **Key-range shape** | Retention purge vs destruction | A retention purge removes the *oldest* rows: deleted keys form a low prefix of the key space. Destruction spans the whole range. Erasure sweeps are scattered. |
-| **Delete-then-refill** | ETL reload vs destruction | A truncate-and-reload is followed by bulk inserts into the same table inside a short window. Destruction is not. Hold a finding briefly and check. |
-| **Periodicity** | Scheduled jobs vs one-off | Retention and reseed jobs recur at a learned cadence and volume. Attacks do not match a schedule the database has seen before. |
-| **Tenant correlation** | GDPR erasure vs attack | An erasure sweep removes scattered rows correlated by a tenant or customer key across many tables, at low proportion per table. Destruction takes most of each table. |
-| **Proportion trajectory** | Slow destruction vs steady state | A healthy purged table oscillates around a stable size. Destruction is a monotonic collapse across a window, even when each transaction is small. |
+| **Batch-size quantisation** | Scheduled maintenance vs ad-hoc destruction | The job commits per batch. See below — this is the strongest available signal, and its failure mode is specific |
+| **Delete-then-refill** | ETL reload vs destruction | Refill lands within the hold window. It may be the same transaction or a later one; both shapes must be handled |
+| **Periodicity** | Scheduled jobs vs one-off | The database has been observed long enough to learn a cadence |
+| **Relation-set stability** | Scheduled jobs vs one-off | A job touches the same set of relations every run. Distinct from periodicity, which is time-only |
+| **Insert/delete polarity** | Retention purge vs destruction | Live traffic continues during the purge: deletes at the low end, inserts at the high end, concurrently |
+| **Proportion trajectory** | Slow destruction vs steady state | Table size is sampled often enough to see the trend. A healthy purged table oscillates; destruction is a monotonic collapse |
+| **Key-range shape** | Retention purge vs destruction | **A monotonic primary key correlated with the delete predicate. This is false often enough to matter — see below** |
 
-These five do more discrimination work than any threshold, they need no telemetry
-beyond what the stream already carries, and each maps to a fixture in Section 8.
+#### Batch-size quantisation, and the trap in it
+
+A batched maintenance job emits transactions of *exactly* the batch size,
+repeatedly, with **one partial remainder at the tail**, from a single backend, at
+regular inter-commit intervals. Real batch sizes cluster at 100, 1000 and 10000.
+An ad-hoc destructive `DELETE ... WHERE` emits one transaction of an arbitrary
+count.
+
+Modal transaction row-count plus a single partial tail is cheap, needs nothing
+beyond the stream, and works precisely where key-range shape fails.
+
+The trap: **a loop is only many transactions if it actually commits.** PL/pgSQL
+transaction control is legal only from a top-level `CALL` or `DO`. The same loop
+wrapped in a function, or driven through an ORM, is **one transaction of N million
+rows** — volumetrically identical to an unbatched destructive delete. Both shapes
+need fixtures, or the discriminator gets tuned on the friendly one.
+
+#### Key-range shape: the assumption we failed to state
+
+The original form of this feature said a retention purge removes the *oldest* rows,
+so deleted keys form a low contiguous prefix. That holds **only when the primary key
+is monotonic and correlated with the delete predicate**. Three common cases where it
+is not, all of which produce the shape assigned to destruction:
+
+| Case | Why the keys scatter |
+|---|---|
+| **UUIDv4 primary key** | No time locality whatsoever. An ordinary nightly purge deletes keys spread across the entire key space — at the highest volume of any benign job |
+| **Soft-delete to hard-delete sweep** | Rows were soft-deleted at arbitrary points in the table's life. Scattered by construction; the correlating column is `deleted_at`, which a Delete message does not carry |
+| **GDPR erasure** | Scattered across every child table, by the nature of the query |
+
+Key-range shape stays as a feature, demoted. It is real evidence when the
+assumption holds and it must not be weighted as though it always does.
+
+#### Tenant correlation: what it would have needed
+
+The earlier design listed tenant correlation as the discriminator separating a GDPR
+erasure sweep from targeted destruction. **It is not computable from a
+default-configured stream.**
+
+A Delete message carries only the replica-identity columns — the primary key under
+the default setting. The tenant or customer foreign key that would correlate
+deletions across tables is not in the message, and the row is gone, so it cannot be
+looked up afterwards. It would require `REPLICA IDENTITY FULL` on every affected
+table: opt-in, per-table, and carrying a real write-volume cost.
+
+So the honest position, and it belongs in the product's limitations rather than
+buried here: **on a default-configured database, a right-to-erasure sweep and
+targeted destruction of one customer's data are the same shape.** Cascade fan-out
+ratio may partially substitute — an erasure queue produces repeated transactions
+with a similar parent-to-child row ratio — but that is a hypothesis for the corpus
+to test, not a discriminator we can claim.
 
 ### 6.5 Rules
 
@@ -488,30 +573,43 @@ Malicious and benign in the same harness, same run, reported together. A benign
 corpus producing zero findings proves nothing unless the malicious corpus produces
 findings beside it.
 
-The twelve below are the **authored** starting set — enough to develop against
-before a captured trace exists, and each one exercises a named discriminator.
-They are not the acceptance bar; Section 8.2.1 is.
+The set below is the **authored** starting point — enough to develop against
+before a captured trace exists, and each case exercises a named discriminator.
+It is not the acceptance bar; §8.2.1 is.
 
 | # | Fixture | Expected | Exercises |
 |---|---|---|---|
-| 1 | Mass delete, one table, whole key range, single transaction | Finding, HIGH | Proportion, key-range shape |
+| 1 | Mass delete, one table, whole key range, single transaction | Finding, HIGH | Proportion, arbitrary row count |
 | 2 | Escalating delete across six tables, many transactions | Finding, HIGH | Blast radius, boundary across transactions |
 | 3 | Slow destruction, ~5% per hour over twelve hours | Finding, MEDIUM | Proportion trajectory |
 | 4 | TRUNCATE of several tables | Finding, HIGH | Truncate handling |
-| 5 | Delete followed by ransom-note insert | Finding, CRITICAL | Composite (roadmap, Section 9) |
-| 6 | **Nightly retention purge** | No finding | Key-range prefix, periodicity |
-| 7 | Quarterly partition drop | No finding | Periodicity, declared maintenance |
-| 8 | **GDPR erasure sweep** | No finding | Tenant correlation, low proportion |
-| 9 | ETL truncate-and-reload | No finding | Delete-then-refill |
-| 10 | Migration backfill (bulk UPDATE) | No finding | Operation mix |
-| 11 | Test-data reseed | No finding | Delete-then-refill, periodicity |
-| 12 | Duplicate delivery of fixture 1 | One finding, not two | Idempotency |
+| 5 | Delete followed by ransom-note insert | Finding, CRITICAL | Composite (roadmap, §10) |
+| 6 | Nightly retention purge, **batched, monotonic key** | No finding | Batch quantisation, key-range, polarity |
+| 7 | **Nightly retention purge, batched, UUIDv4 key** | No finding | **Batch quantisation alone — key-range gives the wrong answer here** |
+| 8 | **Nightly retention purge, unbatched: one transaction, millions of rows** | No finding | The PL/pgSQL commit trap; volumetrically identical to fixture 1 |
+| 9 | **Soft-delete to hard-delete sweep** | No finding | Periodicity and relation-set stability; keys scatter by construction |
+| 10 | GDPR erasure sweep | **See below** | Cascade fan-out ratio |
+| 11 | ETL truncate-and-reload, refill in the **same** transaction | No finding | Delete-then-refill |
+| 12 | ETL truncate-and-reload, refill in a **later** transaction | No finding | Delete-then-refill across the hold window |
+| 13 | Migration backfill (bulk UPDATE, no deletes) | No finding | Operation mix |
+| 14 | Test-data reseed | No finding | Delete-then-refill, periodicity |
+| 15 | Duplicate delivery of fixture 1 | One finding, not two | Idempotency |
+| 16 | **Partition drop: table size collapses, zero stream events** | Observation with an explicit gap, **not** a detection | The invisible path (§6.3) |
 
-Fixtures 6 and 8 are the ones that decide whether this product is viable. Build
-them first, and source them from a real DBA's description rather than imagination.
+Fixtures 7, 8 and 9 exist because the first version of this corpus encoded the
+friendly case of each: a batched purge on a monotonic key. Every discriminator
+looked strong against it. Fixtures 7 and 9 defeat key-range shape, and 8 defeats
+batch quantisation, which is the point of having them.
 
-Every fixture is hand-authored NDJSON. **The corpus and the harness need no
-database**, which is what lets evaluation proceed in parallel with connector work.
+**Fixture 10 has no expected outcome yet, deliberately.** On a default-configured
+database a right-to-erasure sweep and targeted destruction of one customer's data
+are the same shape (§6.4). Writing "no finding" would encode a discrimination we
+cannot perform. What this fixture measures is how close cascade fan-out ratio gets,
+and the answer decides whether the limitation is stated in the product or solved.
+
+**Fixture 16 is not a detection test.** It asserts that a size collapse with no
+stream evidence is *recorded as such* — a state, with the gap named. Asserting a
+finding there would be claiming visibility we do not have.
 
 ### 8.4 Beyond the corpus
 

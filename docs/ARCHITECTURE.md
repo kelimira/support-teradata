@@ -208,7 +208,7 @@ coverage, which it is not.
 | Attack or failure path | Primary evidence source | Quell |
 |---|---|---|
 | Committed destructive DML (`DELETE`, `TRUNCATE`, overwrite) | **Quell** | **Direct coverage** |
-| Schema or permission change (`DROP`, `GRANT`, `REVOKE`) | Database audit or catalog history | Roadmap — catalog comparison |
+| Schema or permission change (`DROP TABLE`, partition drop, `GRANT`) | Database audit or catalog history | **None from the stream — measured: zero events.** Size sampling can notice the collapse and report a gap |
 | Read-only theft (`SELECT`, `COPY TO`) | Audit, proxy, or network telemetry | **None** — the log carries writes |
 | Service stopped, files encrypted externally | File and block inspection, service health | **None directly** — but supplies the last clean committed transaction before the source fell silent |
 | Snapshot, backup, or cloud resource deletion | Cloud and backup control-plane audit | **None** |

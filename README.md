@@ -43,6 +43,12 @@ precisely. Widening the claim needs new evidence of the same quality.
   the database commits nothing and Quell sees nothing. That is filesystem and
   backup-scanning ground. Quell still contributes the last clean committed
   transaction before the source fell silent.
+- **Not able to see schema changes.** PostgreSQL does not replicate DDL, and the
+  logical replication protocol has no DDL message type. `DROP TABLE` and partition
+  drops are invisible: measured on a live database, a table went from 190 rows to
+  zero and produced **zero** events (`scripts/probe-partition-visibility.sql`).
+  Quell can notice that a table shrank, by sampling its size, but it cannot say
+  what happened. It reports that as a gap, never as a detection.
 - Not an attribution product. Actor is best-effort and reported as `unknown` when
   it is unknown, never guessed and never backfilled with the monitoring account.
 - Not automated response, restoration, or backup certification.
