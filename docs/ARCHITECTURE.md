@@ -67,6 +67,8 @@ MySQL a connector project rather than a second product.
 | Path | Role | Engine-specific? |
 |---|---|---|
 | `internal/evidence` | The envelope, identity, validation, wire format | **No** — nothing here may be |
+| `internal/ledger` | Accepted evidence, idempotent on `logical_id`; the sole authority on what may be acknowledged | No |
+| `internal/ledger/ledgertest` | Conformance suite every ledger implementation must pass | No |
 | `internal/source` | The `Source` interface: the boundary between Quell and an engine | No |
 | `internal/source/fixture` | Replays recorded envelopes. Implementation #1 | No |
 | `internal/source/postgres` | `pgoutput` decoder (M3) | Yes |

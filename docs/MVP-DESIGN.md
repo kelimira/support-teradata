@@ -254,17 +254,58 @@ hand-typed, so their bytes are canonical by construction: `make fixtures`.
 
 ### 6.2 Ledger
 
-Append-oriented, unique on `logical_id`, atomic per transaction — a transaction and
-all its changes land together or not at all.
+Append-oriented, unique on `logical_id`, atomic per transaction — a transaction
+and all its changes land together or not at all. **Implemented in
+`internal/ledger`.**
 
-Acknowledgement rule, stated once and enforced everywhere: **a source position is
-acknowledged only after the evidence is durably accepted.** WAL feedback, stream
-acknowledgement and checkpoints all derive from ledger acceptance, never from
-receipt. This is the single behaviour whose absence in the prototype makes an
-attacker-induced crash a free blind window.
+```go
+Accept(ctx, envelope) (isNew bool, err error)
+Get(ctx, logicalID) (envelope, found bool, err error)
+Since(ctx, sourceID, lineage, after Position, limit) ([]envelope, error)
+Accepted(ctx, sourceID, lineage) (Position, found bool, err error)
+```
 
-Partition by `source_id` from the start. It costs nothing now and removes a
-migration when a second engine instance is eventually needed.
+`Accepted` is the load-bearing method. **A source may acknowledge up to that
+position and never past it.** The prototype advanced its replication position on
+receipt instead, so a crash produced a silent gap — and an attacker able to crash
+the engine got a free blind window. Making the ledger the sole authority turns
+the invariant into something the types help enforce rather than something a
+future author has to remember.
+
+The second return value is not decoration: an empty ledger must report *nothing*
+rather than position zero, because a caller reading zero as "acknowledged up to
+zero" would advance a source past evidence that was never stored.
+
+#### Storage: in memory first
+
+M1 and M2 need no database, and the ledger's essential properties —
+idempotency, atomicity, commit-order retrieval, and the accepted position — are
+all fully testable in memory. Persistence is a different property and does not
+become load-bearing until M3, when a live source has to survive a restart. Taking
+on a SQLite dependency before then would also cut against single-binary
+distribution: the cgo driver breaks static cross-compilation, and the pure-Go one
+is a large transpiled dependency.
+
+What makes this sequencing rather than a shortcut is the **conformance suite** in
+`internal/ledger/ledgertest`. It is written once and every implementation runs
+it, so a persistent ledger added later is judged against exactly the properties
+the first one established and the two cannot quietly diverge. If that suite is
+thin, this decision was wrong.
+
+The in-memory implementation stores evidence in its canonical serialized form
+rather than as a struct. That costs a little CPU and buys two properties
+outright: a caller cannot mutate stored evidence by holding on to the maps it
+passed in, and anything retrieved re-marshals to exactly the bytes accepted.
+Evidence that can change after the fact is not evidence.
+
+#### A limit worth stating
+
+`Accepted` reports the *highest* accepted position. That is safe to acknowledge
+only because a `Source` delivers in commit order, which makes the highest
+accepted position also the watermark below which nothing is missing. **A ledger
+cannot detect a gap on its own** — it does not know what it was never sent. Gap
+detection belongs with a live source at M3, where the engine's own positions can
+be compared against what was accepted.
 
 ### 6.3 Enrichment — the denominator
 
