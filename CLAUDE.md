@@ -1,0 +1,290 @@
+# Quell — MVP workspace
+
+Live database threat detection for PostgreSQL, focused on one thing: **destructive
+change made through a running database, and the transaction where it began.**
+
+`github.com/kelimira/quell` · design stage · no production code yet
+
+## What this is, in one sentence
+
+> For one PostgreSQL database, produce a defensible record of every large deletion
+> — how many rows, which tables, what proportion of each table, when it began, and
+> whether it matches that database's known-legitimate bulk patterns.
+
+It is a **recorder with a discriminator**, not a detector. Every bulk deletion gets
+a record; only some get a finding. That distinction is load-bearing — the recovery
+boundary must exist whether or not detection fires, because the boundary is what
+the recovery side consumes.
+
+## Why this scope and not a broader one
+
+| Evidence | Source |
+|---|---|
+| "Sudden drops in row or table counts" is the **first** signal a funded competitor lists for database ransomware detection | Eon, 2026 |
+| Elastio's own scanning does **not** detect a large table deletion | Confirmed by the product owner, 2026-08-18 |
+| The write-ahead log can measure it **exactly** — no model, no heuristic | PostgreSQL logical replication protocol |
+
+A validated signal, a confirmed coverage gap, and telemetry that proves it exactly.
+Do not widen the claim without new evidence of the same quality.
+
+## Documents
+
+| Doc | What it carries |
+|---|---|
+| [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) | The design and the reasoning. Source of truth. |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | The picture, stage contracts, seams, concurrency. |
+| `README.md` | Earlier proposal draft. Superseded by the two above where they disagree. |
+
+Business positioning, the Elastio pitch, and the solution brief live outside this
+repo. **This repo is engineering.**
+
+## Invariants — never violate these
+
+Each one is either unrecoverable if retrofitted, or was a defect in the prototype.
+
+1. **Commit time governs ordering and windows. Never `time.Now()`.** If a commit
+   timestamp is available, nothing downstream may read a clock.
+2. **Unknown actor stays null.** Never backfill with the replication account.
+3. **`logical_id` is stable** across serialization, restart and replay. Duplicate
+   physical delivery is expected; duplicate logical evidence is a defect.
+4. **Acknowledge only after durable acceptance.** WAL feedback, transport
+   acknowledgement and checkpoints all derive from ledger acceptance, never from
+   receipt.
+5. **Single writer per source.** Parallelism across sources, never within one.
+   Commit order is what makes the boundary meaningful and replay deterministic.
+6. **Evidence is never silently dropped.** No bounded buffer may evict a record
+   without an explicit, surfaced error.
+7. **A suppressed finding still explains itself.** A discriminator that suppresses
+   keeps the observation and the reason. An unexplained suppressor cannot be
+   reviewed or corrected.
+8. **A row count without a denominator is not a signal.** Proportion of table is the
+   primary feature.
+
+## Design principle: simplest thing that can evolve
+
+**Build the seam. Put the simplest possible implementation behind it.**
+
+- One binary, one process. No agent/engine split.
+- No Redis. Transport is a channel; window state is a map.
+- SQLite ledger, single file. Behind `LedgerRepository`.
+- Rules in YAML, never hardcoded in Go.
+- No UI. JSON plus a CLI report.
+
+Two rules keep it honest:
+
+- A seam with one implementation is fine. **A seam with zero implementations is
+  speculation** — do not add an interface for a thing that does not exist.
+- **If removing a component does not fail a test, remove the component.**
+
+See `docs/MVP-DESIGN.md` §2 for the full seam table and when each thing returns.
+
+## Definition of done
+
+A change is not complete until all four are true. This is not aspirational — it is
+the bar, and "we can add tests later" has never once been followed by later.
+
+1. **Documentation updated in the same commit.** If behaviour, a contract, or an
+   invariant changed, the document describing it changed too — `docs/MVP-DESIGN.md`
+   for design decisions, `docs/ARCHITECTURE.md` for stage contracts and seams, this
+   file for working agreements, `README.md` for scope and the decision log.
+2. **Sufficient tests.** Happy path, edge cases, error conditions. For a rule or a
+   discriminator that means a positive fixture *and* a negative fixture. No
+   exceptions.
+3. **All existing tests pass** — not just the new ones. `make test` and `make corpus`
+   both green.
+4. **Testability gate honoured.** If something genuinely cannot be tested, say so
+   explicitly and label it "manual verification required" rather than implying
+   coverage. Never ship an untestable surface silently, and never claim a test
+   surface that does not exist.
+
+"I ran it manually" is not evidence. "It is obvious from the code" is not evidence.
+"Tests would be too hard here" means the design is wrong or the scope is.
+
+We are building a foundation for a product, not a demo. The prototype this replaces
+had 1,682 lines of test against 11,189 lines of code, with **zero** tests on capture,
+transport, persistence or configuration — the exact layers that had to be right. That
+is the specific failure this section exists to prevent.
+
+## Test layers
+
+| Layer | From | Covers |
+|---|---|---|
+| **Unit** | M1 | Stage logic in isolation |
+| **Property** | M1 | Envelope and ledger invariants under random duplication, reordering, restart |
+| **Corpus replay** | M1 | End-to-end detection behaviour, positive and negative together |
+| **Ablation** | M2 | Proves the discriminator is doing the work, not a threshold accident |
+| **Integration** | M3 | Real PostgreSQL, real replication slot |
+| **Fault injection** | M3 | Kill points, recovery, no loss or logical duplication |
+| **Operational** | M3 | Slot retention, failover, large-transaction rollback, backpressure |
+| **Performance** | M3 | Throughput and detection latency under adversarial load |
+| **UI** | When a UI exists | Playwright, scripted, in CI |
+
+## Testing
+
+**The fitness function:** replay the same fixtures with the same ruleset and get a
+byte-identical finding. One constraint, and it forces clock injection, the state
+interface, stable identifiers and versioned rules.
+
+Non-negotiable practices (`docs/MVP-DESIGN.md` §8.2):
+
+- **Paired positive and negative for every scenario.** A corpus of attacks alone
+  measures recall and says nothing about the half that decides usability.
+- **Expectations key on `(scenario_id, kind)`**, never on line or offset.
+- **Ablation on every run.** Corpus with each discriminator disabled, then enabled.
+  Identical results mean the discriminator is not doing the work.
+- **An absent negative case states why** (`no_negative: <reason>`).
+- **The benign half should be captured, not authored.** Point the collector at any
+  real PostgreSQL for a week. The acceptance bar is *zero high-severity findings
+  across a captured benign week*, not *zero findings on eleven fixtures*.
+
+Also required before a design partner: property tests over the ledger invariants,
+a fault-injection matrix, `-race` on shared state, and the operational tests —
+slot-retention safety, failover, large-transaction rollback, burst backpressure.
+
+### Performance testing
+
+Not premature optimization — the *harness* should exist as soon as the live path
+does, at M3. Four rules:
+
+- **The metric is p99 detection latency under burst, not steady-state throughput.**
+  The burst is the attack. A system that keeps up at average load and falls behind
+  during a mass deletion is blind at exactly the moment it matters.
+- **Load shape must be adversarial**: a step function, not a uniform rate.
+- **Record and version the baseline.** A performance number without a stored
+  baseline is not a measurement, and a regression nobody can see is a regression
+  nobody fixes.
+- **Never run a performance suite alongside another heavy suite.** Contention
+  produces phantom regressions that cost a day to chase.
+
+Targets come from the first design partner's actual write rate, not from a number
+we invented.
+
+### UI testing
+
+There is no UI yet, and there may not be one for a long time. When there is:
+
+- **Any user-visible surface must be driven in a real browser via Playwright before
+  it is called complete.** A passing build and green unit tests prove the code is
+  well-formed. They do not prove it renders, lays out, or responds.
+- Snapshot plus screenshot is the minimum. Click-through interaction is required
+  when the change touches behaviour.
+- Scripts live in this repo and run in CI. Ad-hoc manual clicking is not a test.
+- **If it cannot be verified, clear the blocker before declaring done.** Auth-gated
+  page, missing fixtures, sandbox restriction — resolve the verification path or
+  say explicitly that it is blocked. *Verified* and *honestly blocked* are the only
+  two valid end states.
+
+**Slot-retention safety is the one that gets the product uninstalled if wrong.** A
+stuck replication slot retains write-ahead log until the customer's `pg_wal` volume
+fills and their primary goes down. Bounded retention with a fail-safe that goes
+blind loudly rather than taking down the database.
+
+## Planned command surface
+
+Not yet implemented. Recorded here as the contract to build toward.
+
+```bash
+make build          # single binary
+make test           # unit + property tests
+make test-race      # -race over shared state
+make corpus         # replay the fixture corpus, emit a results table
+make corpus-ablate  # corpus with each discriminator disabled — the A/B
+make lint
+```
+
+## Conventions
+
+- **Go**, minimal dependencies, standard library first, single-binary distribution.
+  Same idiom as the sibling projects: no frameworks, YAML for config and rules.
+- **Every rule ships with a positive and a negative fixture.** No exceptions.
+- **Versioned everything**: envelope schema, feature set, ruleset. The version is
+  stamped on every finding.
+- Small commits, clear messages, branch and PR. Do not merge to `main` without CI
+  green — this repo is shared with the product owner and will be shared more widely.
+- Commit before idling. Work in progress that only exists on disk is work that can
+  be lost.
+
+## Relationship to the prototype
+
+The Go prototype lives at `~/personal/greg/seqql/dbwatch-go` and is **reference, not
+foundation**. It proved the end-to-end path works and it earned the conversation.
+Its detection layer does not survive contact with evidence: of 25 detectors, three
+ever fired in the demo and two of those fire on ordinary database activity by
+construction.
+
+Defects verified in it — do not reproduce any of these:
+
+| Defect | Where |
+|---|---|
+| `pgoutput` payload passed to the **text** `test_decoding` parser regardless of configured plugin | `pkg/connectors/postgres.go:262` |
+| Replication position advanced on **receipt**, fed back before evidence is durable | `postgres.go:259,214` |
+| Transport acknowledged on channel hand-off, before detection or persistence | `pkg/bus/redis_streams.go:166` |
+| Malformed messages never acknowledged and never reclaimed — permanent pending leak | `redis_streams.go:159` |
+| `MaxLen` on the stream **silently evicts evidence** under burst | `redis_streams.go:75` |
+| Window membership uses `time.Now()`; compound state ops are a pipeline, not a transaction | `pkg/detectors/rate_window.go` |
+| `RowCount = 1` unconditionally — "50 rows" actually means 50 events | `postgres.go:171` |
+| Correlation key carries no threat category, so unrelated signals inflate each other | `pkg/models/models.go:141` |
+| `PayloadBytes` = whole WAL message, attributed to every row in it | `postgres.go:173` |
+
+Reusable from it: the process/config shape, the incident model, and the demo
+harness. Not reusable: the detectors, the scoring engine, the Redis state layer.
+
+## What not to decide autonomously
+
+These belong to Gary and the product owner, not to an implementation session:
+
+- The product claim and what is in or out of scope.
+- Anything customer-visible: naming, severity semantics, the wording of a finding.
+- Compliance or regulatory mappings.
+- Commercial boundaries, pricing, or what is community versus paid.
+- Retention and redaction policy for customer data content.
+
+If a design question touches one of these, present options with a recommendation
+and stop. A capable agent left to choose will choose reasonably, and a reasonable
+unreviewed choice on a customer-visible surface is worse than a wrong one, because
+nobody notices.
+
+## Maintaining this file
+
+This file has a shelf life. It is written for the MVP phase, and parts of it will
+become **wrong** rather than merely incomplete. Stale guidance is worse than none,
+because it is followed.
+
+**Update it when:**
+
+| Trigger | What changes |
+|---|---|
+| A trap costs a session more than ~30 minutes | Write it down. Recording it always costs less than rediscovering it |
+| The same convention is violated twice | Codify it, and add a mechanical check if one is possible. A rule nobody enforces is a rule nobody follows |
+| A new invariant is discovered | Add it to the invariants list, together with the failure that motivated it |
+| The planned command surface becomes real | Replace "planned" with what exists |
+| Anything here becomes false | Fix it in the commit that made it false |
+| A phase boundary is crossed | Review every section — see below |
+
+**What to retire as the project matures:**
+
+| Section | Retire when |
+|---|---|
+| Relationship to the prototype | Nobody reaches for the prototype as a reference any more |
+| Planned command surface | The commands exist — then it is documentation, not a contract |
+| The scope statement | Scope legitimately widens with evidence. Change the decision log in `README.md` first; this file follows |
+| What not to decide autonomously | **Never.** This section grows rather than shrinks as more people touch the repo |
+
+**At a phase boundary** — MVP to design partner, design partner to general
+availability — ask three questions and answer them in writing:
+
+1. What in here is now false?
+2. What did we learn that is not written down?
+3. What is still here only because it used to be true?
+
+**Before this repository becomes public**, review `README.md`'s coverage-gap
+statement, the decision log, and anything sourced to an internal conversation.
+Those are appropriate in a private repository and are not appropriate in a public
+one.
+
+## GitHub
+
+```bash
+gh issue list -R kelimira/quell
+gh pr create --title "..." --body "..."
+```

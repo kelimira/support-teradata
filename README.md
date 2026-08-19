@@ -1,147 +1,143 @@
-# Quell database ransomware analysis MVP
+# Quell
 
-> Status: discussion draft, 2026-08-17. This is a proposal for review with the
-> original owner, not a committed roadmap or a claim about current capabilities.
+Live database threat detection for PostgreSQL.
 
-## Product hypothesis
+Quell watches a database's own record of committed changes and reports destructive
+activity as it happens — what was destroyed, how much of it, and **the exact
+transaction where the damage began**, so recovery is measured in seconds of lost
+work rather than in whichever backup happened to run last.
 
-For a PostgreSQL database affected by a destructive or encryption-like attack,
-Quell can identify the first suspicious transaction, explain the affected data
-and dependencies, and propose a defensible recovery boundary faster than a
-human can reconstruct the incident from database and backup logs.
+> **Status:** design stage. No production code yet. The design is settled enough to
+> build against; the claim is not yet validated by evidence.
 
-The MVP is a recovery decision-support product. Detection is necessary, but the
-distinctive output is the chain from suspicious mutation to blast radius to a
-candidate restore point. Quell must label that restore point as a recommendation,
-not certify that a backup is safe.
+## The claim
 
-## Proposed scope
+> For one PostgreSQL database, produce a defensible record of every large deletion
+> — how many rows, which tables, what proportion of each table, when it began, and
+> whether it matches that database's known-legitimate bulk patterns.
 
-### In scope
+Quell is a **recorder with a discriminator**, not a detector. Every bulk deletion
+produces a record; only some produce a finding. That distinction is deliberate: the
+recovery boundary has to exist whether or not detection fires, because the boundary
+is what the recovery side actually consumes.
 
-- PostgreSQL as the only acceptance-tested source.
-- Ordered, transaction-aware capture of INSERT, UPDATE, DELETE and TRUNCATE.
-- Four evidence-producing detector families:
-  - mass or accelerating mutation;
-  - entropy or structural shift in changed values;
-  - blast-radius expansion across tables and relationships;
-  - change-point analysis that nominates a first suspicious transaction.
-- A small schema/dependency graph based on catalogs and foreign keys.
-- Incident correlation with an evidence timeline and confidence/reason codes.
-- Import of backup metadata sufficient to place snapshots or recovery points on
-  the incident timeline.
-- A replayable evaluation corpus containing benign bulk jobs and malicious
-  mutation scenarios.
-- A read API and a minimal operator view or report for the incident narrative.
+## Why this scope
 
-### Explicitly deferred
+The scope is narrow on purpose. Three independent pieces of evidence converge on it:
 
-- MySQL as an MVP acceptance target. Keep the connector experimental if useful.
-- Read-only exfiltration and complete SELECT/COPY visibility.
-- The AppSec/vulnerability-analysis track described by the current API.
-- LLM participation in the streaming detection decision.
-- Automatic blocking, account disablement, IP blocking or restore execution.
-- Compliance reports as evidence of product effectiveness.
-- Precise client IP/application/session attribution until an audit telemetry
-  source is selected and validated.
+| Evidence | Source |
+|---|---|
+| "Sudden drops in row or table counts" is the **first** signal a competitor lists for detecting ransomware inside databases | Eon, 2026 (public) |
+| Existing file-level scanning does **not** detect a large table deletion — the files stay valid and unencrypted, so there is nothing for a scanner to find | Confirmed with the product owner, 2026-08-18 |
+| The write-ahead log measures it **exactly** — no model, no heuristic, no entropy guess | PostgreSQL logical replication protocol |
 
-## Proposed system boundary
+A validated signal, a confirmed coverage gap, and telemetry that can prove it
+precisely. Widening the claim needs new evidence of the same quality.
 
-```mermaid
-flowchart LR
-    PG[PostgreSQL WAL] --> C[Transaction-aware capture]
-    CAT[Catalog snapshot] --> G[Schema graph]
-    B[Backup metadata] --> T[Recovery timeline]
-    C --> L[Durable evidence ledger]
-    L --> F[Shared feature pipeline]
-    G --> F
-    F --> D[Focused detectors]
-    D --> I[Incident correlation]
-    I --> T
-    T --> API[API and operator report]
+## What it is not
+
+- Not multi-category. Data theft, insider misuse and posture drift are out of scope
+  — the replication record carries writes, not reads, and not identity.
+- **Not a detector for file-level encryption.** If an attacker stops the database
+  service and encrypts files on disk — which is what most ransomware does first —
+  the database commits nothing and Quell sees nothing. That is filesystem and
+  backup-scanning ground. Quell still contributes the last clean committed
+  transaction before the source fell silent.
+- Not an attribution product. Actor is best-effort and reported as `unknown` when
+  it is unknown, never guessed and never backfilled with the monitoring account.
+- Not automated response, restoration, or backup certification.
+
+## How it works
+
+Quell subscribes to PostgreSQL logical replication the way a read replica does —
+no agent, no plugin, nothing installed on the database host — and runs committed
+transactions through six stages:
+
+```text
+decode → ledger → enrich → features → rules → finding
 ```
 
-Redis Streams may remain the transport, and PostgreSQL may remain the incident
-store. The important boundary change is that source events must first become a
-durable, replayable evidence record. A transport acknowledgement must mean the
-event has either been durably processed or is recoverably pending.
+A second read-only connection supplies two side inputs: **table size**, because a
+row count without a denominator is not a signal, and **best-effort attribution**.
 
-## Current prototype versus MVP
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the diagram, the stage
+contracts, and where the seams are.
 
-| Area | Current Go prototype | MVP requirement | Status |
+## The hard part
+
+Detecting a large deletion is about forty lines of code. **Not firing on the fifty
+legitimate ones is the entire product.** Every one of these is also a large
+deletion:
+
+nightly retention purge · quarterly partition drop · GDPR erasure sweep ·
+ETL truncate-and-reload · migration backfill · test-data reseed
+
+Discrimination is where the design effort goes, and where the evaluation bar sits.
+See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and §6.4.
+
+## Documents
+
+| Document | What it carries |
+|---|---|
+| [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) | Design and reasoning. Source of truth. |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Diagram, stage contracts, seams, concurrency, deployment. |
+| [`CLAUDE.md`](CLAUDE.md) | Working agreement: invariants, definition of done, conventions. |
+
+## Getting started
+
+There is no code yet. This is the command surface being built toward:
+
+```bash
+make build          # single binary
+make test           # unit + property tests
+make test-race      # -race over shared state
+make corpus         # replay the fixture corpus, emit a results table
+make corpus-ablate  # corpus with each discriminator disabled — the A/B
+```
+
+## Milestones
+
+| Milestone | Contents | Exit gate | Needs a database? |
 |---|---|---|---|
-| Source capture | PostgreSQL `test_decoding` parser and MySQL binlog connector | Validated PostgreSQL transaction decoding with restart checkpoints | Rework proposed |
-| Event transport | Redis Streams consumer groups | At-least-once processing, pending recovery and idempotency | Rework proposed |
-| Detection | 25 detectors spanning ransomware, exfiltration, insider threat and posture | Four measurable ransomware/recovery detector families | Narrow proposed |
-| Baselines | Detector-local Redis state; profile store exists | Shared feature/profile contract used by the live pipeline | Integration proposed |
-| Evidence | Incidents and qualifying signals are stored | Raw/derived evidence sufficient for replay and explanation | Missing |
-| Recovery | Incident timeline API | Backup-correlated recovery boundary and uncertainty | Missing |
-| Attribution | Connector credentials populate actor; IP/application are not reliable | Clearly label unknown fields or add a validated audit source | Decision needed |
-| Product surface | Large REST API, reports and integrations | Small incident/evidence/recovery workflow | Narrow proposed |
+| **M1** | Transaction envelope, ledger, replay harness, fixture corpus | Replay is byte-stable; duplicate delivery yields one logical record | **No** |
+| **M2** | Features, rules, discriminators | Findings on every malicious fixture, none on the benign set, boundary error within one transaction | **No** |
+| **M3** | Live `pgoutput` decoder, durable acknowledgement, enrichment, health | Fault matrix passes; no loss or logical duplication; slot-retention valve fires | Yes |
+| **M4** | Backup metadata correlation, candidate recovery point | Fixture with backup metadata selects the expected pre-boundary candidate | Yes |
 
-## MVP outputs
+M1 and M2 need no database at all — fixtures are hand-authored NDJSON — so
+evaluation and connector work proceed in parallel rather than in series.
 
-For each evaluated incident, the product should return:
+**M2 is the decision point.** If bulk deletion cannot be separated from routine
+database operations at an acceptable rate, that is worth knowing after a few weeks
+rather than after a full build, and it is reached without writing a decoder.
 
-1. The nominated first suspicious transaction or a bounded uncertainty window.
-2. The mutation pattern and evidence that caused the nomination.
-3. Directly affected tables, estimated rows and graph-expanded dependencies.
-4. A time-ordered evidence trail with source positions/transaction identifiers.
-5. The latest candidate recovery point before the boundary, its provenance and
-   any validation still required.
-6. A machine-readable confidence score plus stable reason codes.
+## Decision log
 
-## Acceptance criteria under discussion
+Scope and design decisions are recorded here so this file stays a conversation
+artifact rather than silently becoming a specification. An open question stays open
+until an owner is named next to it.
 
-- A restart during ingest does not silently lose a committed source transaction.
-- Replaying identical evidence produces identical incident boundaries and does
-  not duplicate incidents or signals.
-- Every output can be traced to retained source or derived evidence.
-- The evaluation corpus measures detection delay, boundary error, recall and
-  false positives against agreed benign and malicious scenarios.
-- At least one benign bulk maintenance scenario is distinguishable from each
-  malicious scenario using documented evidence, not a demo-only exception.
-- A reviewer can reconstruct why a recovery point was proposed without reading
-  service logs or trusting an LLM summary.
-- Retention, redaction and access controls are documented for captured values.
-
-Numeric targets should be set only after the owner confirms the intended buyer,
-data sizes and recovery workflow. The replay baseline should then freeze those
-targets before implementation is declared complete.
-
-## Decisions to make with the owner
-
-| Question | Proposed starting position | Why it matters |
-|---|---|---|
-| Who is the MVP operator? | Incident responder or recovery operator | Determines the primary workflow and vocabulary |
-| Which PostgreSQL versions/topologies? | One supported major version, single primary | Controls the capture and test matrix |
-| Is a database extension acceptable? | Prefer external logical replication first | Changes deployability and telemetry quality |
-| May changed values be retained? | Configurable sampling/redaction, off by policy for sensitive columns | Entropy evidence competes with privacy constraints |
-| What backup system is first? | One provider with a small import adapter | Recovery-point value depends on real backup metadata |
-| What is an acceptable restore recommendation? | Candidate point plus uncertainty and validation checklist | Prevents an unsafe “known clean” claim |
-| Is MySQL part of the first customer trial? | No, unless a named design partner requires it | Avoids splitting correctness work across two CDC models |
-| What benign workloads must never page? | Obtain real bulk-load, migration and maintenance examples | Defines the false-positive bar |
-| Is `Quell` the product and `DBWatch` only a code name? | Rename after the scope decision | Avoids premature churn while ownership is unsettled |
-| What evidence retention is permissible? | Metadata by default; bounded encrypted samples by policy | Drives storage, privacy and explainability design |
-
-## Open technical spikes
-
-- Compare native `pgoutput` decoding with a deliberately supported alternative;
-  the current connector requests `pgoutput` but only implements a textual
-  `test_decoding` parser.
-- Prove restart behavior from a persisted LSN and Redis pending-entry recovery.
-- Establish what DDL and actor/session context needs an additional audit source.
-- Define a canonical transaction envelope before changing detector logic.
-- Obtain one real backup metadata sample and prove timeline correlation.
-- Turn the existing chaos workload into deterministic labeled replay fixtures.
-
-## Change protocol
-
-Open questions remain open until an owner is named next to the decision. Changes
-to scope or acceptance criteria should be recorded below, so this file stays
-useful as a conversation artifact rather than silently becoming a specification.
-
-| Date | Decision | Owner | Evidence or rationale |
+| Date | Decision | Owner | Rationale |
 |---|---|---|---|
-| 2026-08-17 | Initial PostgreSQL-first proposal created | Unassigned | Repository, solutions brief and prior vulnerability-analysis discussion |
-# quell
+| 2026-08-17 | PostgreSQL-first; MySQL deferred | Gary | Splitting correctness work across two change-data models before either is proven |
+| 2026-08-18 | Narrow the MVP to bulk deletion only | Gary, Greg | Competitor's first-listed signal, confirmed coverage gap, exactly measurable from the log |
+| 2026-08-18 | Recorder with a discriminator, not a detector | Gary | The recovery boundary must not depend on threshold tuning |
+| 2026-08-18 | Proportion of table is the primary feature | Gary | A row count without a denominator is not a signal |
+| 2026-08-19 | Simple first: one process, no Redis, SQLite ledger | Gary | The prototype's distributed-by-default shape is why it cannot be tested |
+| 2026-08-19 | Benign corpus captured from a real database, not authored | Gary | Synthetic benign fixtures encode what we imagine normal looks like, and discriminators get tuned to the imagination |
+| — | Which backup or PITR source integrates first | *unassigned* | Recovery-point value depends on real backup metadata |
+| — | Retention and redaction policy for captured values | *unassigned* | Content matching competes with privacy constraints |
+| — | Whether `Quell` is the product name and `DBWatch` only a code name | *unassigned* | Avoids premature churn while naming is unsettled |
+
+## Relationship to the prototype
+
+An earlier Go prototype (`dbwatch` / `seqql`) proved the end-to-end path works and
+is kept as **reference, not foundation**. Its capture and durability defects are
+catalogued in [`CLAUDE.md`](CLAUDE.md) as a do-not-reproduce list.
+
+## An honest note on maturity
+
+The design is settled; the claim is not validated. Nobody has yet shown that
+database change data can separate an attack from a database administrator doing
+their job at an acceptable false-positive rate. That is what M2 exists to find out,
+and a clear negative result reached in weeks is a good outcome.

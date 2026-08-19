@@ -1,0 +1,540 @@
+# Quell MVP — design
+
+> **Status:** design proposal, 2026-08-18
+> **Supersedes the scope in** `MVP.md` **and narrows** `RANSOMWARE-MVP-GAPS.md`
+> **Companion:** `QUELL-ELASTIO-POSITIONING.md` for why this scope and not a broader one
+> **Architecture:** [`MVP-DESIGN-ARCHITECTURE.md`](MVP-DESIGN-ARCHITECTURE.md) for detailed system, lifecycle, deployment, data, coverage, and evaluation diagrams
+
+---
+
+## 1 The claim
+
+One sentence, and the whole design serves it:
+
+> **For one PostgreSQL database, Quell produces a defensible record of every large
+> deletion — how many rows, which tables, what proportion of each table, when it
+> began, and whether it matches that database's known-legitimate bulk patterns.**
+
+Note the shape. This is a **recorder with a discriminator**, not a detector. Every
+bulk deletion produces a record; only some produce a finding. That distinction is
+load-bearing and Section 4 explains why.
+
+### 1.1 Why this scope
+
+Three independent pieces of evidence converge on it:
+
+| Evidence | Source |
+|---|---|
+| "Sudden drops in row or table counts" is the **first** signal a funded competitor lists for database ransomware detection | Eon, 2026 |
+| Elastio's own scanning does **not** detect a large table deletion |  Assumption |
+| The write-ahead log can measure it **exactly** — no model, no heuristic, no entropy guess | PostgreSQL logical replication protocol |
+
+A validated signal, a confirmed coverage gap, and telemetry that can prove it
+precisely. That is a better-evidenced MVP than the four-category scope in `MVP.md`,
+and narrower than MVP-D in the gaps document.
+
+### 1.2 What this MVP is not
+
+- Not multi-category. Exfiltration, insider misuse and posture drift are out.
+- Not a detector for file-level encryption. The engine must be running and
+  committing for Quell to see anything at all.
+- Not an attribution product. Actor is best-effort and reported as unknown when it
+  is unknown.
+- Not automated response, restoration, or backup certification.
+- Not MySQL yet. See Section 9.
+
+---
+
+## 2 Design principle: the simplest thing that can evolve
+
+The prototype is distributed by default — four process modes, Redis for transport
+and state, twenty-five detectors, a separate platform database. That shape is why
+it cannot be tested, and it was chosen before anything needed it.
+
+This design inverts that. **Build the seam now; put the simplest possible
+implementation behind it.** A seam is cheap to add early and expensive to retrofit.
+An implementation is cheap to replace at any time.
+
+| Decision | MVP | The seam that lets it grow | Add it when |
+|---|---|---|---|
+| **Process topology** | One binary, one process | Stages are already separable functions | A network zone actually requires a split collector |
+| **Transport** | An in-process channel | The pipeline consumes an iterator of envelopes | A second process exists |
+| **Redis** | **None** | State lives behind a `StateStore` interface | Multi-process state is genuinely needed |
+| **Ledger** | SQLite, single file, zero operations | `LedgerRepository` interface | A partner needs shared access, retention scale, or existing Postgres operations |
+| **Detector framework** | One rule family, plain functions | Features and rules are data, not code | A second family exists — and it will be data plus a small function, not a plugin registry |
+| **Discriminators** | Two: proportion, delete-then-refill | All five are features in the same shape | The corpus shows the other three are needed |
+| **Attribution** | Fields in the schema, always null | Enrichment is a separate stage | M3, when there is a live connection to sample |
+| **Output** | JSON plus a CLI report | The finding is a versioned struct | A partner asks for a UI |
+
+Two rules keep this honest:
+
+1. **A seam with one implementation is fine. A seam with zero implementations is
+   speculation.** Do not add an interface for a thing that does not exist yet.
+2. **If removing a component does not fail a test, remove the component.** The
+   twenty-five detectors, Redis, and the four process modes all pass that test
+   today.
+
+Redis deserves a specific note, because it is the largest deletion. In the
+prototype it is transport *and* window state. For a single source with a single
+writer, transport is a channel and window state is a map. Redis was solving
+multi-process coordination that this MVP does not have. It returns the moment a
+second process does — behind the `StateStore` interface, which is the only thing
+worth building now.
+
+---
+
+## 3 What makes this hard (and it is not the detection)
+
+Detecting a large deletion is trivial. Counting rows in a window and comparing to a
+threshold is roughly forty lines of code, and the existing prototype already does
+it. It fires constantly, because every one of these is also "a large deletion":
+
+| Legitimate pattern | Why it looks identical to an attack |
+|---|---|
+| Nightly retention purge | Millions of rows removed on a schedule |
+| Quarterly partition drop | An entire table's worth of data disappears |
+| **GDPR / right-to-erasure sweep** | **Targeted, multi-table, high-value rows — semantically identical to targeted destruction** |
+| ETL truncate-and-reload | Table emptied completely, then refilled |
+| Migration or backfill | Bulk rewrite across a whole table |
+| Test-data reseed | Delete everything, insert everything |
+| Soft-delete to hard-delete sweep | Bulk removal of previously flagged rows |
+
+**The product is the discrimination. The detection is a prerequisite for it.**
+
+Any design that treats "find big deletes" as the goal will reproduce the
+prototype's behaviour with better code. Section 6.4 is where the actual work is.
+
+---
+
+## 4 Recorder first, detector second
+
+Every bulk deletion writes an evidence record. A subset also raises a finding.
+
+This is not a stylistic preference. It has four consequences that matter:
+
+1. **The record is always correct.** It reports observed facts — rows, tables,
+   proportion, positions, timing. Intent is a separate, fallible judgement layered
+   on top. A mis-ranked deletion is a bad sort order, not a wrong answer.
+2. **The recovery boundary exists whether or not detection fires.** That is the
+   value Elastio consumes, and it must not depend on threshold tuning.
+3. **The ledger outlives the detectors.** Rules will be rewritten several times.
+   The evidence contract will not be, because retrofitting it is brutal.
+4. **A finding can be re-derived.** Same evidence plus same ruleset version yields
+   the same finding, which is what makes it auditable and testable.
+
+---
+
+## 5 Pipeline
+
+Named, separable stages. The pattern is deliberately the one AgentShield uses: each
+stage is independently testable, and a new signal is a new feature plus a new rule,
+never a new stage.
+
+```text
+PostgreSQL  (pgoutput logical replication)
+     |
+ [1] decode        bytes  ->  TransactionEnvelope        engine-specific
+     |
+ [2] ledger        durable, idempotent, append-only      engine-neutral
+     |
+ [3] enrich        table size, actor (best effort)       engine-specific adapters
+     |
+ [4] features      per-transaction and per-window        engine-neutral
+     |
+ [5] rules (YAML)  thresholds, windows, policy           engine-neutral
+     |
+ [6] finding       evidence + boundary + candidate RP    engine-neutral
+```
+
+**The extensibility test for this design:** adding any of Eon's remaining three
+signals must require changes only in stages 3–5. If adding schema-change detection
+forces a change to the envelope or the ledger, the contract is wrong. Section 9
+checks each roadmap item against this test.
+
+Only stage 1 and the adapters in stage 3 are PostgreSQL-specific. That is what makes
+MySQL a connector project rather than a second product.
+
+---
+
+## 6 The pieces
+
+### 6.1 TransactionEnvelope — the contract
+
+Versioned, engine-neutral, and the one artifact to get right before anything else.
+
+```text
+TransactionEnvelope
+  schema_version
+  source_id, source_type
+  xid                       transaction identifier from the stream
+  begin_lsn, commit_lsn     source positions
+  commit_timestamp          the database's commit time, never receipt time
+  changes[]                 ordered, with stable sequence numbers
+    seq, operation, schema, table, relation_oid
+    key_values              primary key or replica identity
+    old_values / new_values  present per policy and replica identity
+  capture_warnings[]        unchanged TOAST, unsupported type, truncated
+  actor { username, client_addr, application }   all nullable, never defaulted
+  logical_id                stable, derived from source + xid + commit_lsn
+```
+
+Three rules that must never be violated:
+
+1. **Commit time governs ordering and windows. Never `time.Now()`.**
+2. **Unknown actor stays null.** It is never backfilled with the replication account.
+3. **`logical_id` is stable across serialization, restart and replay.** Duplicate
+   physical delivery is expected; duplicate logical evidence is a defect.
+
+Identity fields are carried from day one even though attribution is best-effort.
+Adding an identity column to an evidence schema later is a migration across every
+stored record and every downstream consumer.
+
+### 6.2 Ledger
+
+Append-oriented, unique on `logical_id`, atomic per transaction — a transaction and
+all its changes land together or not at all.
+
+Acknowledgement rule, stated once and enforced everywhere: **a source position is
+acknowledged only after the evidence is durably accepted.** WAL feedback, stream
+acknowledgement and checkpoints all derive from ledger acceptance, never from
+receipt. This is the single behaviour whose absence in the prototype makes an
+attacker-induced crash a free blind window.
+
+Partition by `source_id` from the start. It costs nothing now and removes a
+migration when a second engine instance is eventually needed.
+
+### 6.3 Enrichment — the denominator
+
+**A row count without a table size is not a signal.** 400,000 rows deleted is 92% of
+one table and 0.4% of another, and those are entirely different findings.
+
+Table size comes from `pg_class.reltuples` or `pg_stat_user_tables.n_live_tup`,
+sampled over the read-only monitoring connection. Estimates are sufficient —
+proportion needs to be right to within a few percent, not exact — and it requires
+nothing installed on the host.
+
+Attribution shares that connection: sample `pg_stat_activity` for `backend_xid` and
+join it to the `xid` carried in the stream's Begin message. Best-effort by
+construction, and it fails in the right direction — long destructive transactions
+are the ones sampling catches. Never guessed, never defaulted.
+
+### 6.4 Features — where the discrimination lives
+
+**Volume features** (necessary, not sufficient):
+
+- rows deleted, inserted, updated; truncations
+- tables touched, per-table row counts
+- **proportion of each table removed** — the primary signal
+- rate and acceleration over a commit-time window
+
+**Discrimination features** (the actual work, all derivable from the stream):
+
+| Feature | What it separates | How |
+|---|---|---|
+| **Key-range shape** | Retention purge vs destruction | A retention purge removes the *oldest* rows: deleted keys form a low prefix of the key space. Destruction spans the whole range. Erasure sweeps are scattered. |
+| **Delete-then-refill** | ETL reload vs destruction | A truncate-and-reload is followed by bulk inserts into the same table inside a short window. Destruction is not. Hold a finding briefly and check. |
+| **Periodicity** | Scheduled jobs vs one-off | Retention and reseed jobs recur at a learned cadence and volume. Attacks do not match a schedule the database has seen before. |
+| **Tenant correlation** | GDPR erasure vs attack | An erasure sweep removes scattered rows correlated by a tenant or customer key across many tables, at low proportion per table. Destruction takes most of each table. |
+| **Proportion trajectory** | Slow destruction vs steady state | A healthy purged table oscillates around a stable size. Destruction is a monotonic collapse across a window, even when each transaction is small. |
+
+These five do more discrimination work than any threshold, they need no telemetry
+beyond what the stream already carries, and each maps to a fixture in Section 8.
+
+### 6.5 Rules
+
+YAML, not Go. Thresholds, windows, maintenance schedules and per-table policy vary
+per customer, and a rebuild per customer is fatal. The rule file is the DSL; grow
+its vocabulary case by case rather than hardcoding per-rule logic in the engine.
+
+Every rule set is versioned, and the version is stamped on every finding.
+
+### 6.6 Finding
+
+```text
+Finding
+  finding_id, ruleset_version, feature_version
+  source_id, tables[] { name, rows_removed, table_size, proportion }
+  boundary { xid, commit_lsn, commit_timestamp }  or  uncertainty_window
+  evidence_ids[]            -> ledger records
+  discrimination {
+    verdict
+    benign_patterns_checked[]   each with matched / not matched and why
+  }
+  actor { observed | unknown, reason }
+  candidate_recovery_point?   when backup metadata is available
+```
+
+`benign_patterns_checked` is not decoration. Showing a DBA that the system
+considered retention, reload and erasure — and why each was ruled out — is what
+earns trust after the first false positive. It is also a free test oracle.
+
+### 6.7 Concurrency
+
+Stated as a constraint, because getting it wrong is the one unrecoverable mistake
+in this design:
+
+> **Single writer per source. Parallelism across sources, never within one.**
+
+Commit order is what makes the boundary meaningful and replay deterministic.
+Parallelizing event processing inside a source destroys both and cannot be
+retrofitted without a rewrite.
+
+Where shared state exists it is behind an interface with an in-memory
+implementation for replay. Compound state operations are atomic — a Lua script or
+a transaction, never a pipeline, which batches but does not isolate.
+
+---
+
+## 7 Build now versus defer
+
+The split is **irreversible versus reversible**, not important versus unimportant.
+
+**Build now — brutal to retrofit:**
+
+- The envelope contract and `logical_id` scheme
+- Identity fields in the schema, even while attribution is best-effort
+- Determinism: injectable clock, in-memory state store, byte-stable output
+- Commit-order semantics and the single-writer constraint
+- Acknowledgement-after-durable-acceptance
+- Restart and recovery correctness
+- The replay harness and fixture corpus
+
+**Defer — cheap to add once the above exist:**
+
+- Horizontal scaling (partition by source now; that is the whole preparation)
+- High availability and multi-region
+- Storage backend changes (keep behind the interface)
+- Throughput optimization beyond the first design partner's actual write rate
+- A production UI
+
+Building enterprise scaling before the claim is validated is exactly the up-front
+design this project cannot afford. Building the evidence contract and the test
+harness late is the mistake that costs a rewrite.
+
+---
+
+## 8 Test framework
+
+### 8.1 The fitness function
+
+> **Replay the same fixture with the same ruleset and get a byte-identical finding.**
+
+One constraint, and it forces almost everything else: clock injection, the
+state-store interface, stable identifiers, and versioned rules. It is also what
+makes a finding defensible to an auditor, and it is the gate every change must pass.
+
+### 8.2 Corpus discipline
+
+These are established practices from detection engineering in adjacent fields —
+static analysis rule development in particular, where the same problem appears as
+"the rule looks perfect on the snippet and misfires on real code." Eight rules,
+each of which has a specific failure it prevents.
+
+| Practice | The failure it prevents |
+|---|---|
+| **Every scenario emits a paired positive and negative case** | A corpus of attacks alone measures recall and says nothing about false positives — which is the half that decides whether this product is usable |
+| **Expectations key on a stable logical id**, never on a position | Fixtures keyed by line or offset break every downstream expectation the moment a case is inserted above them. Use `(scenario_id, kind)` |
+| **An absent negative case must state why** | Silent omission is indistinguishable from an oversight. If a scenario has no benign counterpart, the record says `no_negative: <reason>` |
+| **Ablation on every run** | Run the corpus with each discriminator disabled and again with it enabled. A finding identical in both means the discriminator is not doing the work and the result is a threshold accident |
+| **Fixtures carry provenance** | Schema version, generator version, input hash, timestamp. A corpus result that cannot name the corpus that produced it is not a measurement |
+| **Realistic shape, not toy shape** | Real table names, realistic row counts, realistic key distributions. Toy fixtures make a detector look good for reasons that will not hold on a customer database |
+| **Graded confidence, and the weakest tier never suppresses** | A discriminator that matched only weakly must lower a finding's severity, never remove it. Weak evidence suppressing a real finding is the worst outcome available |
+| **A suppressed finding still explains itself** | When a discriminator suppresses, the record keeps the observation and the reason. A suppression that erases its own evidence cannot be reviewed, corrected, or trusted |
+
+The last two are the same lesson from opposite directions, and they are why
+`benign_patterns_checked` in Section 6.6 is a required field rather than a nicety.
+A discriminator is a suppressor, and an unexplained suppressor is how a detection
+product loses a user's trust permanently after one bad call.
+
+### 8.2.1 The benign half should be captured, not authored
+
+This is the single highest-leverage decision in the whole test strategy.
+
+Hand-written fixtures are snippets. They encode what we *imagine* a nightly purge
+looks like, and the discriminators will be tuned to that imagination. The result is
+a system that scores well on our corpus and fires on the first real database it
+sees — the classic failure of any detector validated only against synthetic input.
+
+The malicious half has to be synthetic; nobody has a labelled ransomware trace.
+**The benign half does not.** Point the collector at any real PostgreSQL database
+for a week and record the stream. No attack is required, no customer data needs to
+leave anywhere, and the recording is exactly the input the pipeline consumes.
+
+What that buys:
+
+- Real key distributions, real table sizes, real transaction shapes.
+- Purge jobs, migrations, reloads and reseeds as they actually occur, including
+  ones we would never have thought to write.
+- A meaningful denominator: **findings per database-week on known-benign traffic**
+  is a false-positive rate a design partner can understand, which "zero findings on
+  eleven fixtures" is not.
+
+The bar for the MVP should be stated in those terms: **zero high-severity findings
+across a captured benign week**, alongside findings on every malicious fixture in
+the same run.
+
+Any database will do to start — the prototype's own test instance under synthetic
+load is better than nothing, and a design partner's non-production database is the
+real target. This is also the cheapest possible first ask of a design partner: it
+requires no attack, no risk, and no interpretation on their side.
+
+### 8.3 Corpus
+
+Malicious and benign in the same harness, same run, reported together. A benign
+corpus producing zero findings proves nothing unless the malicious corpus produces
+findings beside it.
+
+The twelve below are the **authored** starting set — enough to develop against
+before a captured trace exists, and each one exercises a named discriminator.
+They are not the acceptance bar; Section 8.2.1 is.
+
+| # | Fixture | Expected | Exercises |
+|---|---|---|---|
+| 1 | Mass delete, one table, whole key range, single transaction | Finding, HIGH | Proportion, key-range shape |
+| 2 | Escalating delete across six tables, many transactions | Finding, HIGH | Blast radius, boundary across transactions |
+| 3 | Slow destruction, ~5% per hour over twelve hours | Finding, MEDIUM | Proportion trajectory |
+| 4 | TRUNCATE of several tables | Finding, HIGH | Truncate handling |
+| 5 | Delete followed by ransom-note insert | Finding, CRITICAL | Composite (roadmap, Section 9) |
+| 6 | **Nightly retention purge** | No finding | Key-range prefix, periodicity |
+| 7 | Quarterly partition drop | No finding | Periodicity, declared maintenance |
+| 8 | **GDPR erasure sweep** | No finding | Tenant correlation, low proportion |
+| 9 | ETL truncate-and-reload | No finding | Delete-then-refill |
+| 10 | Migration backfill (bulk UPDATE) | No finding | Operation mix |
+| 11 | Test-data reseed | No finding | Delete-then-refill, periodicity |
+| 12 | Duplicate delivery of fixture 1 | One finding, not two | Idempotency |
+
+Fixtures 6 and 8 are the ones that decide whether this product is viable. Build
+them first, and source them from a real DBA's description rather than imagination.
+
+Every fixture is hand-authored NDJSON. **The corpus and the harness need no
+database**, which is what lets evaluation proceed in parallel with connector work.
+
+### 8.4 Beyond the corpus
+
+- **Property tests** over the envelope and ledger invariants: random duplicate
+  delivery, out-of-order arrival, interleaved transactions, restart at arbitrary
+  points. Assert exactly-once logical outcome and commit-time ordering.
+- **Fault matrix**: terminate before publish, after publish, before ledger commit,
+  after ledger commit, before and after acknowledgement. Every committed fixture
+  appears exactly once logically after recovery.
+- **Concurrency**: `-race`, with N goroutines against shared window state asserting
+  exact final counts.
+- **Operational**, and absent from the earlier gap document because it was written
+  from a software rather than a database-operations perspective:
+  - **Slot retention safety.** Stop the engine, generate write-ahead log past the
+    configured threshold, assert the bounded-retention valve fires. A tool that can
+    fill a customer's `pg_wal` volume takes down their primary and never gets
+    installed twice.
+  - **Failover.** Promote a replica mid-scenario. Detection resumes or reports
+    degraded — never healthy while receiving nothing.
+  - **Large transaction rollback.** A large transaction that rolls back emits zero
+    evidence and does not exhaust memory.
+  - **Burst backpressure.** Step-function load, not steady rate. The metric is p99
+    detection latency under burst, and evidence must never be silently evicted.
+
+---
+
+## 9 Roadmap
+
+Each item is checked against the Section 5 extensibility test: does it change only
+stages 3–5?
+
+| Order | Capability | Eon signal | What it needs | Extensibility test |
+|---|---|---|---|---|
+| **MVP** | Bulk deletion and truncation | Sudden drops in row or table counts | Nothing beyond the pipeline | — |
+| **1** | **Ransom-note detection** | Ransomware notes embedded within stored datasets | Content matching on inserted values, plus an evidence policy | **Passes** — a feature and a rule |
+| **2** | Schema change and table disappearance | Unexpected schema changes | Catalog polling on the monitoring connection | **Passes** — an enrichment adapter |
+| **3** | Bulk overwrite / cardinality shift | Cardinality shifts caused by encrypted values | `REPLICA IDENTITY FULL` on monitored tables | **Passes** — a feature, gated on customer consent |
+| **4** | MySQL | — | A second decoder | **Passes** — stage 1 only |
+
+### 9.1 Ransom-note detection is the highest-value next item, not the fourth
+
+It is listed first in the roadmap deliberately, and it is worth understanding why it
+outranks the other three.
+
+**It is the signal that resolves the discrimination problem.** Section 3 is an
+argument that bulk deletion always carries legitimate confounders. Ransom-note
+insertion carries none. No retention purge, no erasure sweep and no ETL reload has
+ever inserted a payment address. The composite —
+
+> a large deletion, followed within the same window by inserts into a new,
+> tiny table whose text contains payment or contact markers
+
+— is close to zero-false-positive, and it converts "suspected destructive mutation"
+into a **confirmed ransomware finding**. That is also what justifies the word
+"ransomware" in the solution brief with evidence rather than as a category label.
+
+**It costs almost nothing to build.** The shape is: a relation not previously seen
+in the stream, a very small row count, and text values matching markers — payment
+addresses, `.onion` URLs, contact addresses, and recovery/payment vocabulary. It is
+a feature and a rule.
+
+**And it needs no customer configuration.** This is the part worth noticing:
+`REPLICA IDENTITY` governs *old* values on update and delete. **Insert messages
+always carry the new tuple.** So unlike bulk-overwrite detection, ransom-note
+detection works on a default PostgreSQL configuration with no write-volume cost and
+nothing to negotiate with the customer's DBA team.
+
+One design constraint attaches to it. Matching content means inspecting customer
+data, so: match in-stream, retain the matched pattern identifier and a bounded
+redacted excerpt, never the full row, and make the whole feature explicitly
+switchable. That respects the evidence policy and keeps the capability honest.
+
+### 9.2 MySQL
+
+Second engine, not a second product, provided the envelope stays engine-neutral.
+
+Row-based binary logging supplies committed inserts, updates and deletes with
+before and after images, transaction boundaries and commit timestamps, which maps
+onto the same envelope. Two differences are worth planning around:
+
+- **Schema changes are visible.** MySQL carries data-definition statements in the
+  binary log, which PostgreSQL does not replicate. Roadmap item 2 is therefore
+  *cheaper* on MySQL than on PostgreSQL — MySQL is not merely parity, it is where
+  the schema-change signal becomes close to free.
+- **Attribution is the same problem.** The binary log does not carry the user
+  either. The analogue of the `pg_stat_activity` correlation is polling
+  `performance_schema`, and the table-size denominator comes from
+  `information_schema`.
+
+The existing prototype has a MySQL connector, but it is unvalidated and its local
+setup is incomplete. Treat it as a starting point for stage 1, not as working
+coverage.
+
+---
+
+## 10 Milestones and exit gates
+
+| Milestone | Contents | Exit gate | Needs a database? |
+|---|---|---|---|
+| **M1 — Contract and harness** | Envelope, ledger schema, replay harness, all twelve fixtures | Replay is byte-stable; duplicate delivery yields one logical record | **No** |
+| **M2 — Discrimination** | Features, rule set, the five discriminators | Corpus results table: findings on 1–4, none on 6–11, boundary error within one transaction | **No** |
+| **M3 — Live ingest** | Real `pgoutput` decoder, durable acknowledgement, enrichment, health | Fault matrix passes; no loss or logical duplication; slot-retention valve fires | **Yes** |
+| **M4 — Recovery brief** | Backup metadata correlation, candidate recovery point | Fixture with backup metadata selects the expected pre-boundary candidate | Yes |
+
+M1 and M2 need no database at all, which is what allows evaluation and connector
+work to proceed in parallel rather than in series.
+
+**M2 is the decision point.** If the corpus shows that bulk deletion cannot be
+separated from routine database operations at an acceptable rate, that is a
+result worth having after a few weeks rather than after a full build — and it is
+reached without writing a decoder.
+
+---
+
+## 11 Open decisions
+
+Ours to make, not questions for anyone else.
+
+1. **Evidence retention for matched content.** Pattern identifier only, or a bounded
+   redacted excerpt? Proposal: excerpt, capped, redaction-on-by-default, feature
+   switchable.
+2. **Table-size source.** `reltuples` estimate versus exact counts. Proposal:
+   estimates, with staleness surfaced on the finding — exact counting on a large
+   table is an expensive scan we should never trigger.
+3. **Thresholds versus learned baselines for the first release.** Proposal: absolute
+   proportion thresholds plus the five discriminators, and defer learned baselines
+   until the corpus shows what they would add.
+4. **Where the discriminators run.** Proposal: inside the rule stage as first-class
+   features, so their outcome is visible in `benign_patterns_checked` rather than
+   silently suppressing a finding.

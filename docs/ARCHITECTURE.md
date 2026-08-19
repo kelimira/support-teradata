@@ -1,0 +1,180 @@
+# Quell — architecture
+
+> Companion to [`MVP-DESIGN.md`](MVP-DESIGN.md), which carries the reasoning.
+> This document is the picture and the component contracts.
+
+## One picture
+
+```text
+                        PostgreSQL primary
+                                │
+        logical replication     │     read-only SQL connection
+        (pgoutput)              │     (catalog + activity view)
+                                │
+            ┌───────────────────┴───────────────────┐
+            ▼                                       ▼
+      ┌───────────┐                          ┌─────────────┐
+      │ 1 decode  │  bytes -> envelope       │  side inputs │
+      └─────┬─────┘  ENGINE-SPECIFIC         │  table size  │
+            │                                │  actor (best │
+            ▼                                │   effort)    │
+      ┌───────────┐                          └──────┬───────┘
+      │ 2 ledger  │  durable, idempotent            │
+      └─────┬─────┘  append-only                    │
+            │                                       │
+            ▼                                       │
+      ┌───────────┐ ◄───────────────────────────────┘
+      │ 3 enrich  │  denominator + attribution
+      └─────┬─────┘
+            ▼
+      ┌───────────┐
+      │ 4 features│  proportion, key-range shape, trajectory
+      └─────┬─────┘
+            ▼
+      ┌───────────┐ ◄──── rules.yaml  (thresholds, windows, policy)
+      │ 5 rules   │
+      └─────┬─────┘
+            ▼
+      ┌───────────┐
+      │ 6 finding │  evidence + boundary + candidate recovery point
+      └─────┬─────┘
+            ▼
+      JSON  ·  CLI report  ·  (later) API
+```
+
+```mermaid
+flowchart TD
+    PG[(PostgreSQL primary)]
+    PG -->|pgoutput| D[1 decode<br/>engine-specific]
+    PG -->|read-only SQL| S[side inputs<br/>table size · actor]
+    D --> L[2 ledger<br/>durable · idempotent]
+    L --> E[3 enrich]
+    S --> E
+    E --> F[4 features]
+    F --> R[5 rules]
+    Y[/rules.yaml/] --> R
+    R --> O[6 finding<br/>evidence · boundary]
+    O --> OUT[JSON · CLI report]
+    FX[/fixtures NDJSON/] -.replay.-> L
+```
+
+Only stage 1 and the side-input adapters know they are talking to PostgreSQL.
+Everything downstream operates on the engine-neutral envelope, which is what makes
+MySQL a connector project rather than a second product.
+
+## Stages
+
+| # | Stage | In | Out | Engine-specific? |
+|---|---|---|---|---|
+| 1 | **decode** | replication byte stream | `TransactionEnvelope` | **Yes** |
+| 2 | **ledger** | envelope | accepted, deduplicated evidence | No |
+| 3 | **enrich** | evidence + side inputs | evidence with table size and actor | Adapters only |
+| 4 | **features** | evidence | `FeatureSnapshot` per transaction and window | No |
+| 5 | **rules** | features + `rules.yaml` | verdict with reason codes | No |
+| 6 | **finding** | verdict + evidence refs | `Finding` | No |
+
+**The extensibility test:** a new signal must land in stages 3–5 only. If it forces
+a change to the envelope or the ledger, the contract is wrong. Every roadmap item in
+`MVP-DESIGN.md` §10 is checked against this.
+
+## The two side inputs
+
+Both ride a single read-only SQL connection. Neither installs anything on the
+database host, which is what preserves the agentless story the product depends on.
+
+| Side input | Source | Answers | Failure mode |
+|---|---|---|---|
+| **Table size** | `pg_class.reltuples` / `pg_stat_user_tables.n_live_tup` | *What proportion of this table was removed?* | Estimate goes stale; surface staleness on the finding, never silently trust it |
+| **Attribution** | `pg_stat_activity.backend_xid` joined to the envelope's `xid` | *Who did it?* | Short transactions are missed. Report `unknown`, never guess |
+
+Proportion is the primary signal. **A row count without a denominator is not a
+signal** — 400,000 rows is 92% of one table and 0.4% of another.
+
+## The replay path
+
+Replay injects at the **envelope boundary**, bypassing stage 1 entirely:
+
+```text
+fixtures (NDJSON envelopes)
+        │
+        ▼
+   [2 ledger — in-memory]  ──►  [3 enrich — fixture-supplied]  ──►  [4] ──► [5] ──► [6]
+        │
+   injected clock (commit time from the fixture, never the wall clock)
+```
+
+Three consequences, and they are the reason the envelope is the first thing to
+freeze:
+
+1. **Detection work needs no database.** Milestones M1 and M2 run entirely on
+   fixtures, in parallel with connector work rather than behind it.
+2. **Determinism is structural, not aspirational.** The same fixtures plus the same
+   ruleset produce a byte-identical finding, because nothing downstream of stage 1
+   can read a clock or a network.
+3. **The envelope is the contract everything else negotiates through.** Get it
+   wrong and both the live path and the test path need reworking.
+
+## Concurrency
+
+```text
+source A ──► [decode → ledger → … → finding]   single writer, commit order preserved
+source B ──► [decode → ledger → … → finding]   independent, runs in parallel
+```
+
+**Single writer per source. Parallelism across sources, never within one.**
+
+Commit order is what makes the boundary meaningful and replay deterministic.
+Parallelizing inside a source destroys both, and cannot be retrofitted without a
+rewrite. This is the one constraint in the design that is not negotiable later.
+
+## Deployment shape
+
+**Today — one process, one binary:**
+
+```text
+┌──────────────────────────────────────────┐
+│  quell                                   │
+│    decode → ledger → enrich → features   │
+│           → rules → finding              │
+│                                          │
+│    ledger: SQLite (single file)          │
+│    state:  in-memory                     │
+└──────────────────────────────────────────┘
+```
+
+**Later, if a network zone or a second engine instance requires it** — the seams
+already exist, so this is a substitution rather than a redesign:
+
+```text
+┌────────────┐   envelopes    ┌──────────────────────┐
+│  collector │ ─────────────► │  engine              │
+│  (zone A)  │   transport    │  ledger: PostgreSQL  │
+└────────────┘                │  state:  shared      │
+                              └──────────────────────┘
+```
+
+What makes that substitution cheap: transport is already an iterator of envelopes,
+the ledger is already behind `LedgerRepository`, and state is already behind
+`StateStore`. What makes it unnecessary today: there is one source and one process,
+so transport is a channel and state is a map.
+
+See `MVP-DESIGN.md` §2 for the full seam table and the rule that governs it — build
+the seam, put the simplest implementation behind it, and never add an interface for
+a thing that does not exist yet.
+
+## Where the risk actually is
+
+Worth stating on the architecture page, because the diagram makes the pipeline look
+like the hard part and it is not.
+
+| Component | Difficulty | Why |
+|---|---|---|
+| decode | Medium | Protocol work, well-specified, testable against fixtures |
+| ledger | Medium | Idempotency and acknowledgement ordering must be exactly right |
+| features | **Low** | Arithmetic over evidence |
+| **rules / discriminators** | **High** | Separating an attack from a DBA doing their job is the entire product |
+| finding | Low | Serialization |
+
+Detecting a large deletion is roughly forty lines. **Not firing on the fifty
+legitimate ones is the work.** `MVP-DESIGN.md` §3 and §6.4 are the sections that
+matter most.
