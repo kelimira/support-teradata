@@ -113,7 +113,9 @@ Raise the floor when a discriminator earns it. Do not raise it by making a fixtu
 easier again.
 
 **The third outcome is now produced and graded.** `mal-16-partition-drop` loses
-690,400 rows to three dropped partitions and the stream carries nothing about it,
+**6,904** rows to three dropped partitions — the scenario describes 690,400 at full
+scale, and the committed fixture is generated at `corpus.Scale = 100` — and the
+stream carries nothing about it,
 because PostgreSQL does not replicate DDL. The rule stage previously answered
 "nothing was destroyed in this window", which asserts an absence. It now answers:
 

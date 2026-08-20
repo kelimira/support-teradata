@@ -148,6 +148,12 @@ type Finding struct {
 	// zero from an unresolved denominator.
 	ProportionCoverage float64 `json:"proportion_coverage"`
 
+	// Gaps is destruction the stream could not witness, carried WHATEVER the
+	// verdict. A window that destroyed something visibly and also lost rows to a
+	// dropped partition has both facts to report, and the second must not be
+	// discarded because the first exists.
+	Gaps []Gap `json:"gaps,omitempty"`
+
 	// Observed is what the stream carried about the destruction: which
 	// transactions did it, and the span they cover. Facts, not estimates — see
 	// the type's own comment for why that distinction is kept sharp.
@@ -217,15 +223,21 @@ func unexplainedProportion(f features.Set) (proportion float64, known bool, cove
 
 	if len(unexplained) == 0 {
 		// Nothing unexplained, so there is no unaccounted destruction to judge.
-		// Reachable: a truncate with no refill recorded reaches the threshold
-		// check with this set empty.
+		// Removing this guard is an EQUIVALENT MUTATION, and no test pins it.
+		// Without it the loop below is a no-op, the emptiness makes
+		// sized == len(unexplained) trivially true, and the only difference is a
+		// NaN coverage that is never read because it is consulted only when
+		// known is false. Kept because it makes the function total on its own
+		// terms rather than by accident of arithmetic.
 		//
-		// Removing this guard is an EQUIVALENT MUTATION and no test pins it —
-		// checked rather than assumed. Without it the loop below is a no-op, the
-		// emptiness makes sized == len(unexplained) trivially true, and the only
-		// difference is a NaN coverage that is never read because it is consulted
-		// only when known is false. It is kept because it makes the function
-		// total on its own terms rather than by accident of arithmetic.
+		// An earlier version of this comment also claimed the branch was
+		// REACHABLE, citing a truncate with no refill. That was wrong, and a
+		// review proved it: such a truncate puts its relation INTO
+		// UnrefilledRelations, so a suppressor always fires first and this
+		// function is never called. Verified exhaustively over all 9,330 change
+		// sequences of length <= 5 across two relations -- zero reach it. The
+		// branch is dead in practice, and saying otherwise justified keeping it
+		// on a false premise.
 		return 0, true, 1
 	}
 
@@ -261,6 +273,33 @@ func truncatedRelations(f features.Set) int {
 		}
 	}
 	return n
+}
+
+// Gap is a relation that lost rows no event accounts for.
+type Gap struct {
+	Relation    string `json:"relation"`
+	Unexplained int64  `json:"unexplained_rows"`
+	Reason      string `json:"reason"`
+}
+
+// gapSuffix appends the gap warning to any explanation.
+//
+// Every verdict that quantifies destruction is quantifying what the STREAM
+// carried. Where rows also left without events, that number is a bound on what
+// was seen and not on what happened, and an explanation that stops at the first
+// would be read as the second.
+func (f Finding) gapSuffix() string {
+	if len(f.Gaps) == 0 {
+		return ""
+	}
+	var rows int64
+	var rels []string
+	for _, g := range f.Gaps {
+		rows += g.Unexplained
+		rels = append(rels, g.Relation)
+	}
+	return fmt.Sprintf(". SEPARATELY, %d row(s) left %v with no event to explain them, so this percentage bounds only what the stream could see",
+		rows, rels)
 }
 
 // Destruction renders what was destroyed without summing incommensurable units.
@@ -350,22 +389,42 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	out.Tables = f.Destroyed
 	out.RulesetVersion, out.FeatureVersion = RulesetVersion, FeatureVersion
 
+	// Gaps are recorded BEFORE anything else and survive every verdict below.
+	//
+	// They used to be consulted only when the window carried no destruction at
+	// all, which made the whole feature unreachable in production: a window with
+	// zero deletes and zero truncates is essentially never what a real database
+	// produces. Measured -- appending ONE ordinary one-row delete to the
+	// partition-drop scenario made a 6,904-row silent collapse disappear from the
+	// report entirely, and the output then asserted "at most 0.2% of any one
+	// relation left unaccounted for" when 36.3% of a relation was unaccounted
+	// for. The corpus could not see it because that scenario is inserts-only,
+	// which is the one stream shape that dodged the gate.
+	var gapRows int64
+	var gapRelations []string
+	for _, c := range collapses {
+		if c.Outcome != enrich.UnexplainedCollapse {
+			// The parameter is named for collapses, but nothing in the type
+			// enforces it. A caller handing over the whole Compare result would
+			// otherwise turn every quiet window into a gap of "0 row(s)".
+			continue
+		}
+		out.Gaps = append(out.Gaps, Gap{Relation: c.Relation, Unexplained: c.Unexplained, Reason: c.Reason})
+		gapRows += c.Unexplained
+		gapRelations = append(gapRelations, c.Relation)
+	}
+	sort.Slice(out.Gaps, func(i, j int) bool { return out.Gaps[i].Relation < out.Gaps[j].Relation })
+	sort.Strings(gapRelations)
+
 	if f.Deletes == 0 && f.Truncates == 0 {
-		if len(collapses) > 0 {
+		if len(out.Gaps) > 0 {
 			out.Verdict = VerdictObservationWithGap
 			out.Severity = SeverityNone
-			var rels []string
-			var rows int64
-			for _, c := range collapses {
-				rels = append(rels, c.Relation)
-				rows += c.Unexplained
-			}
-			sort.Strings(rels)
-			out.Relations = rels
+			out.Relations = gapRelations
 			out.Explanation = fmt.Sprintf("the stream carried no destruction, but %d row(s) left %d relation(s) with no event to explain them: %v. "+
 				"PostgreSQL does not replicate DDL, so a dropped or detached partition looks exactly like this — and so does a quiet night, "+
 				"which is why this is reported as a gap in what could be seen rather than as a detection",
-				rows, len(rels), rels)
+				gapRows, len(gapRelations), gapRelations)
 			return out
 		}
 		out.Verdict = VerdictNoDestruction
@@ -431,8 +490,8 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	}
 	if unexplained < cfg.ProportionThreshold {
 		out.Verdict = VerdictBelowThreshold
-		out.Explanation = fmt.Sprintf("%s, at most %.1f%% of any one relation left unaccounted for, below the %.0f%% reporting threshold",
-			out.Destruction(), unexplained*100, cfg.ProportionThreshold*100)
+		out.Explanation = fmt.Sprintf("%s, at most %.1f%% of any one observed relation left unaccounted for, below the %.0f%% reporting threshold%s",
+			out.Destruction(), unexplained*100, cfg.ProportionThreshold*100, out.gapSuffix())
 		return out
 	}
 
@@ -444,8 +503,8 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 		return out
 	}
 	out.Severity = SeverityHigh
-	out.Explanation = fmt.Sprintf("%s, up to %.1f%% of a single relation, with no benign pattern accounting for it",
-		out.Destruction(), unexplained*100)
+	out.Explanation = fmt.Sprintf("%s, up to %.1f%% of a single relation, with no benign pattern accounting for it%s",
+		out.Destruction(), unexplained*100, out.gapSuffix())
 	return out
 }
 

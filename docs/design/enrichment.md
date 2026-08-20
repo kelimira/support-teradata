@@ -26,6 +26,31 @@ are the ones sampling catches. Never guessed, never defaulted.
 sampling half belongs to M3, because it needs a connection; the comparison is pure
 and testable without one, which is why it exists first.
 
+#### Two ways this was blind, both found by review
+
+**A dropped table read as "nothing was destroyed".** A relation present in the
+earlier sample and absent from the later one was reported as `Unknown`, and
+`Unknown` reaches no consumer — the rule stage sees only `Collapses()`, which
+filters it out. So `DROP TABLE`, which this document calls the attacker's free
+path precisely because it replicates nothing, produced *"nothing was destroyed in
+this window"* and exit 0. That is the exact sentence the third outcome exists to
+replace. A relation that was there and is not is now the strongest collapse, not
+an unmeasurable comparison.
+
+**One ordinary DELETE erased the whole gap report.** The rule stage consulted
+collapses only when the window carried no destruction at all, which made the
+feature unreachable in production: a window with zero deletes and zero truncates
+is essentially never what a real database produces. Measured — appending one
+one-row delete to the partition-drop scenario made a 6,904-row silent collapse
+vanish from the report, and the output then asserted *"at most 0.2% of any one
+relation left unaccounted for"* while 36.3% of a relation was unaccounted for.
+Gaps are now carried on every verdict, the percentage says *observed* relation,
+and a window with a gap exits 3 whatever the destruction verdict — a cron reading
+exit status should not be told there is nothing to look at.
+
+The corpus could not find either. `mal-16` is inserts-only, which is the one
+stream shape that dodged the gate, and no fixture drops a relation outright.
+
 #### Unexplained size collapse is a state, not an absence
 
 Sampling table size does something the change stream cannot: it notices data that

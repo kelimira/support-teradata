@@ -349,7 +349,8 @@ func TestAFindingNamesTheDestroyedRelationsNotEveryRelationTouched(t *testing.T)
 
 // THE THIRD OUTCOME.
 //
-// mal-16-partition-drop loses 690,400 rows and the stream carries nothing about
+// mal-16-partition-drop loses rows to dropped partitions and the stream carries
+// nothing about
 // it: PostgreSQL does not replicate DDL, so a dropped partition emits zero events.
 // Without enrichment the rule stage reported "nothing was destroyed in this
 // window", which asserts absence. Reporting a finding would claim a visibility we
@@ -549,5 +550,70 @@ func TestAFullyExplainedWindowReportsNumbersAndNotNaN(t *testing.T) {
 	}
 	if strings.Contains(string(b), "NaN") {
 		t.Errorf("NaN reached the JSON output: %s", b)
+	}
+}
+
+// A GAP MUST SURVIVE A WINDOW THAT ALSO DESTROYED SOMETHING VISIBLY.
+//
+// Gaps used to be consulted only when the window carried no destruction at all,
+// which made the feature unreachable in production: a window with zero deletes
+// and zero truncates is essentially never what a real database produces.
+// Measured — appending ONE ordinary one-row delete to the partition-drop
+// scenario made a 6,904-row silent collapse disappear from the report entirely,
+// and the output then asserted "at most 0.2% of any one relation left
+// unaccounted for" while 36.3% of a relation was unaccounted for.
+func TestAGapSurvivesAWindowThatAlsoDestroyedSomething(t *testing.T) {
+	visible := features.Set{
+		Deletes: 1, DistinctSizes: 1,
+		Relations:           []string{"public.orders"},
+		DestroyedRelations:  []string{"public.orders"},
+		UnrefilledRelations: []string{"public.orders"},
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.orders", RowsDeleted: 1, TableSize: 600, SizeKnown: true, Proportion: 0.002},
+		},
+		Proportion: 0.002, ProportionKnown: true, ProportionCoverage: 1,
+	}
+	collapses := []enrich.Delta{{
+		Relation: "public.orders_archive", Outcome: enrich.UnexplainedCollapse,
+		Before: 19000, After: 12096, Unexplained: 6904, Reason: "no event explains them",
+	}}
+
+	f := rules.EvaluateWithEnrichment(visible, collapses, rules.DefaultConfig())
+
+	if len(f.Gaps) != 1 {
+		t.Fatalf("the gap was discarded because the window also destroyed something: %+v", f.Gaps)
+	}
+	if f.Gaps[0].Unexplained != 6904 {
+		t.Errorf("gap reports %d rows, expected 6904", f.Gaps[0].Unexplained)
+	}
+	// The percentage must not be presented as a bound on what happened.
+	if !strings.Contains(f.Explanation, "SEPARATELY") {
+		t.Errorf("the explanation does not mention the gap: %q", f.Explanation)
+	}
+	if !strings.Contains(f.Explanation, "observed relation") {
+		t.Errorf("the explanation claims a bound it cannot support: %q", f.Explanation)
+	}
+	if !strings.Contains(rules.Report(f), "public.orders_archive") {
+		t.Error("the report does not name the relation that lost rows silently")
+	}
+}
+
+// The parameter is typed []enrich.Delta and named for collapses, but nothing in
+// the type enforces it. A caller handing over the whole Compare result would
+// otherwise turn every quiet window into a gap of "0 row(s)".
+func TestNonCollapseDeltasAreNotReportedAsGaps(t *testing.T) {
+	quiet := features.Set{Transactions: 3, Inserts: 10}
+	everything := []enrich.Delta{
+		{Relation: "a.grew", Outcome: enrich.Grew},
+		{Relation: "b.fine", Outcome: enrich.Accounted},
+		{Relation: "c.unknown", Outcome: enrich.Unknown},
+	}
+
+	f := rules.EvaluateWithEnrichment(quiet, everything, rules.DefaultConfig())
+	if len(f.Gaps) != 0 {
+		t.Errorf("non-collapse outcomes were reported as gaps: %+v", f.Gaps)
+	}
+	if f.Verdict != rules.VerdictNoDestruction {
+		t.Errorf("verdict is %q; a window with no collapses and no destruction is quiet", f.Verdict)
 	}
 }

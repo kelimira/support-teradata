@@ -140,7 +140,8 @@ func TestAgainstTheCorpus(t *testing.T) {
 			// Gradeable, and it must be graded, because the two ways of getting
 			// it wrong are both serious: reporting a finding claims a visibility
 			// the stream does not have, and reporting no_destruction asserts an
-			// absence when 690,400 rows left.
+			// absence when the rows left. (The fixture loses 6,904 at the committed scale;
+			// the scenario describes 690,400 unscaled.)
 			if f.Verdict == rules.VerdictObservationWithGap {
 				gaps++
 			} else {

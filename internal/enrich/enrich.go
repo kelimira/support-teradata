@@ -139,9 +139,29 @@ func Compare(before, after Snapshot, observedRemoved map[string]int64) []Delta {
 		d := Delta{Relation: rel, Before: b, After: a, ObservedRemoved: observed}
 
 		switch {
-		case !hadBefore || !hadAfter:
+		case hadBefore && !hadAfter:
+			// The relation was there and is not. That is not an unmeasurable
+			// comparison -- it is the strongest possible collapse, and it is the
+			// shape the design calls the attacker's free path: DROP TABLE
+			// replicates nothing at all.
+			//
+			// Reported as Unknown before, and Unknown has no consumer, so a
+			// dropped table produced "nothing was destroyed in this window" and
+			// exit 0 -- the exact sentence the third outcome exists to replace.
+			lost := b - observed
+			if lost <= 0 {
+				d.Outcome = Accounted
+				d.Reason = fmt.Sprintf("the relation is gone, and the stream carried %d removal(s), which accounts for its %d row(s)", observed, b)
+				break
+			}
+			d.Outcome = UnexplainedCollapse
+			d.After = 0
+			d.Unexplained = lost
+			d.Reason = fmt.Sprintf("the relation held %d row(s) and is no longer in the catalog; the stream carried %d removal(s), so %d row(s) went with it and no event explains them",
+				b, observed, lost)
+		case !hadBefore:
 			d.Outcome = Unknown
-			d.Reason = "no size for this relation in one of the two samples, so no comparison is possible"
+			d.Reason = "the relation was not in the earlier sample, so there is no size to compare against"
 		case a > b:
 			d.Outcome = Grew
 			d.Reason = fmt.Sprintf("grew by %d rows", a-b)

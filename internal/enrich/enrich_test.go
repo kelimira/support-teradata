@@ -115,19 +115,51 @@ func TestAPartiallyExplainedLossReportsOnlyTheRemainder(t *testing.T) {
 	}
 }
 
-// A relation missing from either sample cannot be compared, and saying so is not
-// the same as saying it held steady. A table that appeared or vanished from the
-// catalog between samples is exactly the interesting case.
-func TestAMissingSizeIsUnknownRatherThanUnchanged(t *testing.T) {
+// A RELATION THAT VANISHES FROM THE CATALOG IS THE STRONGEST COLLAPSE, NOT AN
+// UNMEASURABLE ONE.
+//
+// It was reported as Unknown, and Unknown reaches no consumer: Collapses filters
+// it out and the rule stage sees only Collapses. So DROP TABLE -- which the
+// design calls the attacker's free path, because it replicates nothing at all --
+// produced "nothing was destroyed in this window" and exit 0. That is the exact
+// sentence the third outcome exists to replace.
+func TestARelationGoneFromTheCatalogIsACollapse(t *testing.T) {
 	deltas := enrich.Compare(
 		snap(1, map[string]int64{"public.events": 500}),
-		snap(2, map[string]int64{}), // the relation is gone from the catalog
+		snap(2, map[string]int64{}), // dropped
 		map[string]int64{},
 	)
 	d := find(t, deltas, "public.events")
-	if d.Outcome == enrich.Accounted || d.Outcome == enrich.UnexplainedCollapse {
-		t.Fatalf("a relation with no second sample was scored %q", d.Outcome)
+	if d.Outcome != enrich.UnexplainedCollapse {
+		t.Fatalf("a dropped relation was scored %q; DROP TABLE would be invisible", d.Outcome)
 	}
+	if d.Unexplained != 500 {
+		t.Errorf("unexplained is %d, expected all 500 rows", d.Unexplained)
+	}
+	if len(enrich.Collapses(deltas)) != 1 {
+		t.Error("the dropped relation does not reach Collapses, so no consumer sees it")
+	}
+
+	// A relation dropped after the stream accounted for its rows is explained.
+	explained := enrich.Compare(
+		snap(1, map[string]int64{"public.events": 500}),
+		snap(2, map[string]int64{}),
+		map[string]int64{"public.events": 500},
+	)
+	if got := find(t, explained, "public.events"); got.Outcome != enrich.Accounted {
+		t.Errorf("a drop the stream fully accounted for was scored %q", got.Outcome)
+	}
+}
+
+// Unknown now means only what it can honestly mean: the relation was not in the
+// earlier sample, so there is nothing to compare against.
+func TestARelationAbsentFromTheEarlierSampleIsUnknown(t *testing.T) {
+	deltas := enrich.Compare(
+		snap(1, map[string]int64{}),
+		snap(2, map[string]int64{"public.fresh": 100}),
+		map[string]int64{},
+	)
+	d := find(t, deltas, "public.fresh")
 	if d.Outcome != enrich.Unknown {
 		t.Errorf("outcome is %q, expected %q", d.Outcome, enrich.Unknown)
 	}
@@ -239,8 +271,8 @@ func TestTheToleranceBoundaryFiresAtExactlyTheThreshold(t *testing.T) {
 // is how a blind spot stays invisible.
 func TestAnUnmeasurableRelationOutranksAWellBehavedOne(t *testing.T) {
 	deltas := enrich.Compare(
-		snap(1, map[string]int64{"a.fine": 100, "z.unmeasured": 500}),
-		snap(2, map[string]int64{"a.fine": 100}), // z vanished from the catalog
+		snap(1, map[string]int64{"a.fine": 100}),
+		snap(2, map[string]int64{"a.fine": 100, "z.unmeasured": 500}), // z has no earlier size
 		map[string]int64{},
 	)
 

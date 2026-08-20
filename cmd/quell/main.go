@@ -72,10 +72,15 @@ func main() {
 	// Exit status carries the verdict, so a CI job or a cron can act on it
 	// without parsing. Deliberately NOT "nonzero means error": an undecidable
 	// verdict and a crash are different things and must not share a code.
-	switch finding.Verdict {
-	case rules.VerdictFinding:
+	switch {
+	case finding.Verdict == rules.VerdictFinding:
 		os.Exit(2)
-	case rules.VerdictObservationWithGap, rules.VerdictUndecidable:
+	case finding.Verdict == rules.VerdictObservationWithGap,
+		finding.Verdict == rules.VerdictUndecidable,
+		// A gap is worth a human's attention WHATEVER the destruction verdict.
+		// Exiting 0 on a window whose tables lost thousands of rows to something
+		// the stream could not witness tells a cron there is nothing to look at.
+		len(finding.Gaps) > 0:
 		os.Exit(3)
 	}
 }

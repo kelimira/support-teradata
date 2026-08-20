@@ -55,6 +55,15 @@ func Report(f Finding) string {
 		fmt.Fprintln(&b)
 	}
 
+	if len(f.Gaps) > 0 {
+		fmt.Fprintf(&b, "  GAPS — rows that left with no event to explain them:\n")
+		for _, g := range f.Gaps {
+			fmt.Fprintf(&b, "    %-32s %d row(s)\n", g.Relation, g.Unexplained)
+			fmt.Fprintf(&b, "      %s\n", g.Reason)
+		}
+		fmt.Fprintf(&b, "    the stream saw none of this; PostgreSQL does not replicate DDL\n\n")
+	}
+
 	if o := f.Observed; o != nil {
 		fmt.Fprintf(&b, "  destruction observed in %d transaction(s)\n", o.Transactions)
 		if o.FirstDestructive != nil {
