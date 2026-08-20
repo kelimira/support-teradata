@@ -978,6 +978,22 @@ prose.
 The naive estimator is early by the entire baseline, because ordinary
 applications delete and a cancelled order is not an attack.
 
+**Read the second row as a fact about the number 20, not about the family.**
+Sweeping the threshold across its whole useful range shows `threshold-1`,
+`threshold-2` and `threshold-3` are *exact on both scenarios with zero late*.
+Three further families — baseline-max-exceeded, CUSUM, and
+first-purely-destructive — also reach error exactly 0; 15 of 20 parameterisations
+measured do. Quoting one parameter's miss as the family's ceiling understated what
+this estimator shape can do, and it is the reason M2's third clause looked harder
+than it is.
+
+**It is nonetheless unpassable, for a structural reason rather than a tuning one.**
+The gate also requires zero spurious nominations on benign scenarios. Zero
+spurious needs a threshold of at least 2000, because `ben-08-purge-unbatched`
+commits 2000 deletes in one transaction; nominating at all requires at most 540 on
+`mix-01` and 163 on `mix-02`. **The zero-spurious region and the nominating region
+do not intersect, so no fixed threshold passes at any tuning.** See #61.
+
 **And it cries wolf on nearly every benign scenario.** Once the benign half was
 allowed to reach the harness, `first-destructive` nominated a boundary on **ten
 of twelve** of them — which is the same fact from the other side: if any deletion is

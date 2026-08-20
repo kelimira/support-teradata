@@ -147,7 +147,7 @@ single tick would hide which one is missing.
 |---|---|
 | **None on the benign set** | **met** — 0 false positives across 11 benign scenarios (`make rules`) |
 | Findings on every malicious fixture | **6 of 9.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold |
-| Boundary error within one transaction | **not met.** `first-destructive` misses by −120 transactions; `threshold-20` by **+14 late**, and late is the failure the status quo does not have |
+| Boundary error within one transaction | **not met, and for a structural reason.** Several estimators hit error exactly 0 — the documented "+14 late" is a fact about one threshold value, not the family. But zero-spurious needs a threshold ≥ 2000 while nominating at all needs ≤ 540, so **no fixed threshold can pass at any tuning** (#61). The clause also rests on 2 scenarios, effectively 1 |
 
 The benign clause is the one that had to hold, and it does. The three missed
 malicious scenarios are a stated limitation rather than a tuning gap: `mal-03`
@@ -156,10 +156,14 @@ threshold divides them at any value. Separating those needs periodicity, which
 needs history the MVP does not keep. See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §6.8.
 
 No estimator is wired to a finding yet, so a `Finding` carries no recovery
-boundary. That is the next piece of work, and it matters more than the missed
-detections: the design's own position is that the boundary must exist **whether
-or not detection fires**, because the boundary is what the recovery side
-consumes.
+boundary. That matters more than the missed detections — the design's own position
+is that the boundary must exist **whether or not detection fires**, because the
+boundary is what the recovery side consumes.
+
+It is deliberately **not** the next piece of work. The fixture it would be graded
+against declares an onset its own stream contradicts (#60) and deletes 3.3× the
+rows its table holds (#59), so tuning an estimator now would be tuning against a
+broken target.
 
 M1 and M2 need no database at all — fixtures are hand-authored NDJSON — so
 evaluation and connector work proceed in parallel rather than in series. The
