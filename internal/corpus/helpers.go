@@ -21,8 +21,27 @@ func clockAt(base string, offsetSeconds int) string {
 }
 
 // erasureRelations is the account-to-detail cascade both erasure scenarios use.
-// Children are deleted before the parent, which is what a foreign-key cascade
-// produces and what a fan-out ratio would have to recognise.
+//
+// Children are deleted before the parent, which is what an APPLICATION-issued
+// cascade produces — an ORM walking its own dependency graph, `dependent:
+// :destroy` and its equivalents.
+//
+// It is NOT what a database-enforced `ON DELETE CASCADE` produces. Measured on
+// PostgreSQL 15, a three-level cascade emits the parent FIRST, then children,
+// then grandchildren grouped by parent rather than in key order:
+//
+//	BEGIN
+//	table public.cv_p: DELETE: id[bigint]:1          <- parent first
+//	table public.cv_c: DELETE: id[bigint]:1 / 2 / 3
+//	table public.cv_g: DELETE: id[bigint]:1, 4, 2, 5, 3, 6
+//	COMMIT
+//
+// Both orderings occur in real systems. An earlier version of this comment
+// claimed the fixture was the database-enforced shape, which it is not, so the
+// corpus covers one of the two real shapes while asserting it covered the other.
+// A fan-out feature that reads relation ordering, or key contiguity across a
+// cascade, sees only this shape. Whether the corpus should also carry the
+// database-enforced shape is #46.
 var erasureRelations = []struct {
 	schema, table string
 	rows          int
