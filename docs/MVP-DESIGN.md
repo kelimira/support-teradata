@@ -456,6 +456,38 @@ wrapped in a function, or driven through an ORM, is **one transaction of N milli
 rows** — volumetrically identical to an unbatched destructive delete. Both shapes
 need fixtures, or the discriminator gets tuned on the friendly one.
 
+#### The batching assumption, verified against a real database
+
+Batch quantisation is the discriminator most of the corpus rests on, and until
+now the shape it reads was an assumption about what PostgreSQL emits. Measured
+(`scripts/probe-batching-shape.sql`):
+
+```text
+batched, top-level DO with COMMIT, 1000 rows, batch 100
+  10 transactions   modal size 100   all 10 at modal   1 distinct size
+
+the same loop inside a FUNCTION, where COMMIT is not permitted
+  1 transaction of 1000 rows
+
+batched, 1037 rows, batch 100
+  11 transactions   2 distinct sizes   sizes 100 and 37
+```
+
+Both assumptions hold. A batched job does commit transactions of exactly the
+batch size, and the PL/pgSQL trap is real: the identical loop wrapped in a
+function is one transaction of every row, which is `ben-08` and is
+volumetrically indistinguishable from `mal-01`.
+
+**One refinement the measurement forced.** The partial tail is *incidental, not
+structural*. With 1000 rows and a batch of 100 there is no tail at all — the run
+is ten identical transactions. The tail appears only when the total is not a
+multiple of the batch, which is usual but not guaranteed.
+
+So **modal share is the robust half of the signal and the tail is not.** A
+discriminator requiring a single partial remainder would miss a job whose row
+count happened to divide evenly, and a retention window that removes a fixed
+count per night would divide evenly every time.
+
 #### Key-range shape: the assumption we failed to state
 
 The original form of this feature said a retention purge removes the *oldest* rows,
