@@ -67,6 +67,7 @@ MySQL a connector project rather than a second product.
 | Path | Role | Engine-specific? |
 |---|---|---|
 | `internal/evidence` | The envelope, identity, validation, wire format | **No** — nothing here may be |
+| `internal/capture` | Recorded `test_decoding` output to envelopes. **Measurement instrument, not the connector** | Yes, deliberately |
 | `internal/features` | Feature vectors from envelopes alone; the separation report | No |
 | `internal/boundary` | Boundary-error measurement; late is a hard gate, early is graded | No |
 | `internal/declared` | Matching a run against jobs the customer told us about | No |

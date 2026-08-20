@@ -456,6 +456,38 @@ wrapped in a function, or driven through an ORM, is **one transaction of N milli
 rows** — volumetrically identical to an unbatched destructive delete. Both shapes
 need fixtures, or the discriminator gets tuned on the friendly one.
 
+#### Capturing real traffic, and what it took to read it
+
+Every measurement above comes from fixtures authored by the same person who
+wrote the discriminators they test. §8.2.1 argues the benign half should be
+captured instead, and the batching probe demonstrated why: the corpus encodes a
+partial tail on every batched job, while a real job whose row count divides
+evenly has none — **the fixtures were easier than reality, in the direction that
+flatters the signal.**
+
+`internal/capture` turns recorded PostgreSQL output into envelopes so that claim
+can be checked against traffic nobody authored. **It is a measurement instrument,
+not the connector**: it reads the textual `test_decoding` plugin, which buys a
+real measurement today at the cost of a tool we intend to delete. The production
+path is `pgoutput` and belongs to M3. That distinction is stated twice in the
+package because the prototype shipped a connector that requested `pgoutput` and
+fed its bytes to a `test_decoding` text parser, and nobody noticed for months.
+
+**The grammar was measured, not assumed**, and two of its properties defeat the
+obvious regular expression — the one the prototype used. A value may contain a
+colon, and a value may contain an escaped quote, and both occur in ordinary
+data. `BEGIN` and `COMMIT` also carry the transaction id, which the prototype
+discarded — **which is why it had no transaction boundaries at all.**
+
+Commit time requires the `include-timestamp` option, and a capture without it is
+refused rather than defaulted: commit time governs ordering, so a capture
+missing it is not usable evidence.
+
+**First result, and it was not guaranteed:** 181 recorded lines from a live
+database produced 40 committed transactions and **zero rejected by the evidence
+contract**. Real traffic satisfies the envelope as specified. Had it not, that
+would have been a finding about the contract rather than about the traffic.
+
 #### The batching assumption, verified against a real database
 
 Batch quantisation is the discriminator most of the corpus rests on, and until
