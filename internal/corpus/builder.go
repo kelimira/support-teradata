@@ -1,0 +1,142 @@
+package corpus
+
+import (
+	"fmt"
+
+	"github.com/kelimira/quell/internal/evidence"
+)
+
+// Builder assembles a scenario's envelopes.
+//
+// Positions advance automatically, so a scenario reads as a sequence of
+// transactions at times rather than as bookkeeping. Commit time is given
+// explicitly for every transaction, because commit time governs ordering and
+// windows and a scenario about periodicity is a scenario about its timestamps.
+type Builder struct {
+	sourceID  string
+	lineage   string
+	ordinal   uint64
+	envelopes []evidence.Envelope
+
+	// tables records the row count each table held before the scenario ran.
+	// Proportion is the primary signal and a row count without a denominator is
+	// not a signal, so a scenario that omits this is incomplete.
+	tables map[string]int
+}
+
+func NewBuilder(sourceID string) *Builder {
+	return &Builder{
+		sourceID: sourceID,
+		lineage:  "1",
+		ordinal:  0x1000,
+		tables:   map[string]int{},
+	}
+}
+
+// Table declares how many rows a table held before the scenario. Deleting
+// 400,000 rows is 92% of one table and 0.4% of another.
+func (b *Builder) Table(schema, table string, rows int) *Builder {
+	b.tables[schema+"."+table] = rows
+	return b
+}
+
+// Tables returns the declared sizes, for the manifest.
+func (b *Builder) Tables() map[string]int { return b.tables }
+
+// Tx appends one committed transaction at the given commit time.
+func (b *Builder) Tx(commitTime string, fn func(*Tx)) *Builder {
+	ts, err := evidence.NewTimestampFromLayout(commitTime)
+	if err != nil {
+		panic(fmt.Sprintf("scenario commit time %q: %v", commitTime, err))
+	}
+
+	tx := &Tx{}
+	fn(tx)
+	if len(tx.changes) == 0 {
+		panic("scenario transaction produced no changes; an empty transaction is not evidence")
+	}
+
+	begin := b.ordinal
+	// One position unit per change plus a little, so begin and commit differ
+	// the way they would on a real source.
+	b.ordinal += uint64(len(tx.changes)) + 8
+
+	b.envelopes = append(b.envelopes, evidence.Envelope{
+		SchemaVersion:  evidence.SchemaVersion,
+		SourceID:       b.sourceID,
+		SourceType:     evidence.SourcePostgreSQL,
+		Lineage:        b.lineage,
+		TransactionRef: fmt.Sprintf("%d", 100000+len(b.envelopes)),
+		Begin:          position(begin),
+		Commit:         position(b.ordinal),
+		CommitTime:     ts,
+		Changes:        tx.changes,
+	})
+	return b
+}
+
+func (b *Builder) Envelopes() []evidence.Envelope { return b.envelopes }
+
+func position(ordinal uint64) evidence.Position {
+	return evidence.Position{
+		Raw:     fmt.Sprintf("%X/%X", ordinal>>32, ordinal&0xFFFFFFFF),
+		Ordinal: ordinal,
+	}
+}
+
+// Tx accumulates the changes of one transaction, in order.
+type Tx struct{ changes []evidence.Change }
+
+func (t *Tx) add(c evidence.Change) {
+	c.Seq = len(t.changes)
+	t.changes = append(t.changes, c)
+}
+
+// Delete removes rows by key. A delete carries only replica-identity columns on
+// a default-configured database, which is why no old values are supplied: the
+// corpus must not describe evidence the stream would not actually carry.
+func (t *Tx) Delete(schema, table string, keys []string) {
+	for _, k := range keys {
+		key := k
+		t.add(evidence.Change{
+			Operation: evidence.OpDelete, Schema: schema, Table: table,
+			Key: map[string]*string{"id": &key},
+		})
+	}
+}
+
+// Insert adds a row. Insert messages always carry the new tuple regardless of
+// replica identity, which is why value-based signals on inserts need no
+// customer-side configuration.
+func (t *Tx) Insert(schema, table string, row map[string]string) {
+	values := make(map[string]*string, len(row))
+	for k, v := range row {
+		value := v
+		values[k] = &value
+	}
+	key := row["id"]
+	t.add(evidence.Change{
+		Operation: evidence.OpInsert, Schema: schema, Table: table,
+		Key: map[string]*string{"id": &key},
+		New: values,
+	})
+}
+
+// Update rewrites a column. Old values are supplied only when the scenario is
+// explicitly about a table configured to publish them.
+func (t *Tx) Update(schema, table string, keys []string, column, value string) {
+	for _, k := range keys {
+		key, v := k, value
+		t.add(evidence.Change{
+			Operation: evidence.OpUpdate, Schema: schema, Table: table,
+			Key: map[string]*string{"id": &key},
+			New: map[string]*string{"id": &key, column: &v},
+		})
+	}
+}
+
+// Truncate empties a table. It carries no rows and no count: the stream reports
+// that a table was truncated, never how much it held.
+func (t *Tx) Truncate(schema, table string) {
+	t.add(evidence.Change{Operation: evidence.OpTruncate, Schema: schema, Table: table})
+}
