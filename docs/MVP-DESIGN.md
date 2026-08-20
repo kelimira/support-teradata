@@ -27,12 +27,50 @@ Three independent pieces of evidence converge on it:
 | Evidence | Source |
 |---|---|
 | "Sudden drops in row or table counts" is the **first** signal a funded competitor lists for database ransomware detection | Eon, 2026 |
-| Elastio's own scanning does **not** detect a large table deletion |  Assumption |
+| Elastio's own scanning does **not** detect a large table deletion | **Measured, 2026-08-20** — see §1.1.1 |
 | The write-ahead log can measure it **exactly** — no model, no heuristic, no entropy guess | PostgreSQL logical replication protocol |
 
-A validated signal, a confirmed coverage gap, and telemetry that can prove it
+A validated signal, a **measured** coverage gap, and telemetry that can prove it
 precisely. That is a better-evidenced MVP than the four-category scope in `MVP.md`,
 and narrower than MVP-D in the gaps document.
+
+#### 1.1.1 The false clean, measured
+
+The middle row was an assumption until 2026-08-20, and it was the load-bearing
+one: if existing file-level scanning already caught a mass deletion, the entire
+scope is redundant. It has now been tested rather than argued.
+
+**Method.** Two PostgreSQL snapshots were taken, one before and one after a mass
+deletion, and both were submitted to Elastio's own scan.
+
+**Result.** The scan reported **clean**. It did not detect the deletion.
+
+That is the false clean, demonstrated on the actual product rather than reasoned
+from how file scanners work. The mechanism is the one §1.1 assumed: a logical
+deletion leaves the database files structurally valid and unencrypted, so there is
+no entropy anomaly, no corrupted header and no ransom note for a file scanner to
+find. The snapshot is scored clean, and — this is the part that matters for the
+product — it therefore *qualifies as a proven clean recovery point while containing
+the damage*.
+
+**Why this specific result is worth more than the reasoning it replaces.** A
+coverage gap argued from first principles invites the answer "your model of our
+scanner is wrong." A coverage gap measured on the vendor's own scan does not.
+
+**What is deliberately not recorded here, because it was not measured.** A claim
+this load-bearing should carry its parameters, and these are unknown to this
+document:
+
+- the size of the deletion, and what proportion of the table it removed
+- which Elastio scan path was exercised (Deep File Inspection, Hunt, or another)
+- the product version and whether the scan was hosted or on-premises
+- whether a *smaller* deletion was also tested, which would establish where the
+  detection floor sits rather than only that one point is above it
+
+Until those are filled in, the defensible statement is the narrow one: **one mass
+deletion, on one pair of snapshots, was not detected.** That is sufficient to
+justify the scope and insufficient to characterise the gap's boundaries. Anyone
+repeating this externally should say the narrow version.
 
 ### 1.2 What this MVP is not
 

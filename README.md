@@ -7,8 +7,11 @@ activity as it happens — what was destroyed, how much of it, and **the exact
 transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
-> **Status:** design stage. No production code yet. The design is settled enough to
-> build against; the claim is not yet validated by evidence.
+> **Status:** M1 and M2 in progress. Nine packages, 23 corpus scenarios and three
+> commands exist; the connector does not. The coverage gap the scope rests on is
+> now measured rather than assumed (§1.1.1 of the design), but the central claim —
+> that bulk deletion can be separated from routine database work at an acceptable
+> false-positive rate — is still what M2 exists to find out.
 
 ## The claim
 
@@ -28,11 +31,17 @@ The scope is narrow on purpose. Three independent pieces of evidence converge on
 | Evidence | Source |
 |---|---|
 | "Sudden drops in row or table counts" is the **first** signal a competitor lists for detecting ransomware inside databases | Eon, 2026 (public) |
-| Existing file-level scanning does **not** detect a large table deletion — the files stay valid and unencrypted, so there is nothing for a scanner to find | Confirmed with the product owner, 2026-08-18 |
+| Existing file-level scanning does **not** detect a large table deletion — the files stay valid and unencrypted, so there is nothing for a scanner to find | **Measured, 2026-08-20**: snapshots taken before and after a mass deletion were submitted to Elastio's own scan, which reported clean |
 | The write-ahead log measures it **exactly** — no model, no heuristic, no entropy guess | PostgreSQL logical replication protocol |
 
-A validated signal, a confirmed coverage gap, and telemetry that can prove it
+A validated signal, a **measured** coverage gap, and telemetry that can prove it
 precisely. Widening the claim needs new evidence of the same quality.
+
+The middle row is the load-bearing one — if file scanning already caught a mass
+deletion, this scope would be redundant — and it was an assumption until it was
+tested. The defensible statement is the narrow one: **one mass deletion, on one
+pair of snapshots, was not detected.** That justifies the scope; it does not yet
+characterise where the detection floor sits. See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §1.1.1.
 
 ## What it is not
 
@@ -91,14 +100,22 @@ See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and §6.4.
 
 ## Getting started
 
-There is no code yet. This is the command surface being built toward:
+```bash
+make check          # docs checks + test + test-race, the gate CI runs
+make test           # unit and property tests
+make corpus         # replay the fixture corpus, emit a results table
+make separation     # which features separate which scenario pairs, and by how much
+make boundary       # recovery-boundary accuracy against declared onsets
+```
+
+Two measurement instruments need a live PostgreSQL and are not part of `make check`:
 
 ```bash
-make build          # single binary
-make test           # unit + property tests
-make test-race      # -race over shared state
-make corpus         # replay the fixture corpus, emit a results table
-make corpus-ablate  # corpus with each discriminator disabled — the A/B
+# capture a real stream and compare it against the authored corpus
+scripts/capture-stream.sh <container> <db> <user> <slot> | go run ./cmd/quell-capture -against testdata/corpus
+
+# does a batched job's quantisation survive being measured inside a real stream?
+scripts/probe-stream-dilution.sh <container> <db> <user>
 ```
 
 ## Milestones
