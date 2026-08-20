@@ -1004,6 +1004,67 @@ Where shared state exists it is behind an interface with an in-memory
 implementation for replay. Compound state operations are atomic — a Lua script or
 a transaction, never a pipeline, which batches but does not isolate.
 
+### 6.5 Published evidence that a time-of-day baseline would learn a pattern most databases do not have
+
+Open question 3 in §11 proposes absolute thresholds plus discriminators for the
+first release, deferring learned baselines. That was a last-responsible-moment
+judgement with nothing behind it. There is published evidence, and it points the
+same way — strongly enough to record before someone proposes time-of-day
+normalisation as an obvious improvement.
+
+Two Microsoft papers measured periodicity across large managed-database fleets:
+
+| Source | Population | Follows a clear daily/weekly pattern |
+|---|---|---|
+| Seagull, PVLDB 14(2), 2021 | tens of thousands of Azure PostgreSQL/MySQL servers, 4 regions, 1 month | **0.2%** |
+| Moneyball, PVLDB 15(6), 2022 | tens of thousands of Azure SQL serverless databases, ~6 months | **3%** follow any pattern; strictly daily/weekly "negligible" |
+
+Moneyball is corroboration rather than restatement: it classifies pause/resume
+events where Seagull classifies load magnitude.
+
+**Three caveats, all cutting against over-reading these numbers.** They are
+recorded because this project's recurring failure is publishing a figure without
+the definition that makes it meaningful.
+
+1. Seagull's 0.2% is the **residual of a hierarchical classification**. Servers
+   are tested for stability first and 53.5% are absorbed there, so a database
+   with a mild diurnal swing that stays inside the acceptance band is counted
+   stable, not daily. The figure means *strictly and strongly periodic*, not
+   *shows any diurnal variation*.
+2. Both measure **CPU load and pause/resume, not transaction rate.** A database
+   whose transaction mix shifts overnight without moving CPU would not appear.
+3. **Periodic databases are few but large.** Seagull notes hundreds of
+   top-revenue customers fall into this class, and an OSDI 2016 study of
+   Microsoft datacenters found periodic tenants a small minority by tenant count
+   but roughly **40% of servers**. Rare by count, common by capacity.
+
+**What this changes.** It does not say diurnality is irrelevant — for the large
+user-facing databases a design partner is most likely to point at us, it is real.
+It says a time-of-day baseline **cannot be a precondition for detecting
+anything**, because on the median database there is no stable daily shape to
+learn, and a discriminator requiring one would be inert there while looking
+sophisticated. Absolute proportion plus the structural discriminators degrade to
+something still useful on a database with no diurnal pattern at all, which is the
+common case. Open question 3's proposal stands, now for a stated reason.
+
+A related negative result bounds what any future baseline could learn: **no
+published measurement of rows-touched-per-transaction as a function of
+hour-of-day in a production SQL database appears to exist.** The adjacent
+evidence contradicts itself — a Facebook Memcached study found request size
+explicitly independent of time of day while the rate varied about twofold,
+whereas a Twitter study found object-size distributions that do shift diurnally,
+driven by which timezone's users are awake. A release wanting to normalise
+transaction *size* by hour would be doing so without literature to lean on, and
+should measure it on a design partner's database first.
+
+One caution on reading any of this literature: **the peak-to-trough ratio is a
+property of the aggregation level, not of databases.** Published figures run from
+1.34x for a whole multi-tenant cloud fleet to over 10x for a single e-commerce
+microservice, and the spread is almost entirely how much timezone and tenant
+diversity was averaged together. A per-database number and a per-fleet number
+differ by roughly eightfold, so a quoted ratio without its aggregation level is
+not usable.
+
 ---
 
 ## 7 Build now versus defer
@@ -1361,7 +1422,10 @@ Ours to make, not questions for anyone else.
    table is an expensive scan we should never trigger.
 3. **Thresholds versus learned baselines for the first release.** Proposal: absolute
    proportion thresholds plus the five discriminators, and defer learned baselines
-   until the corpus shows what they would add.
+   until the corpus shows what they would add. **Now evidence-backed rather than a
+   hunch** — published fleet measurements put strictly periodic databases at 0.2%
+   to 3%, so a time-of-day baseline would learn a shape the median database does
+   not have. See §6.5.
 4. **Where the discriminators run.** Proposal: inside the rule stage as first-class
    features, so their outcome is visible in `benign_patterns_checked` rather than
    silently suppressing a finding.
