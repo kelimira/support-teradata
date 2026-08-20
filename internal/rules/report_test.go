@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kelimira/quell/internal/enrich"
+
 	"github.com/kelimira/quell/internal/features"
 	"github.com/kelimira/quell/internal/rules"
 )
@@ -106,5 +108,67 @@ func TestASuppressedFindingStillReportsWhatWasDestroyed(t *testing.T) {
 	r := rules.Report(f)
 	if !strings.Contains(r, "public.orders") || !strings.Contains(r, "572") {
 		t.Errorf("a suppressed finding dropped the evidence it observed:\n%s", r)
+	}
+}
+
+// A GAP IS PART OF A FINDING'S IDENTITY.
+//
+// Measured before the fix: a window with one row deleted, with and without a
+// 1,000-row silent collapse beside it, produced the SAME finding id — same
+// verdict, same tables — while exiting 0 and 3. Deduplicating on that id
+// collapses a gap report into a no-gap report, which is the one direction that
+// loses evidence nobody else can supply.
+func TestAGapChangesTheFindingIdentity(t *testing.T) {
+	small := features.Set{
+		Deletes: 1, DistinctSizes: 1,
+		Relations:           []string{"public.orders"},
+		DestroyedRelations:  []string{"public.orders"},
+		UnrefilledRelations: []string{"public.orders"},
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.orders", RowsDeleted: 1, TableSize: 600, SizeKnown: true, Proportion: 0.002},
+		},
+		Proportion: 0.002, ProportionKnown: true, ProportionCoverage: 1,
+	}
+	collapse := func(rows int64) []enrich.Delta {
+		return []enrich.Delta{{
+			Relation: "public.archive", Outcome: enrich.UnexplainedCollapse,
+			Before: 1000, After: 1000 - rows, Unexplained: rows, Reason: "no event explains them",
+		}}
+	}
+
+	none := rules.EvaluateWithEnrichment(small, nil, rules.DefaultConfig()).WithIdentity("db-1")
+	gap := rules.EvaluateWithEnrichment(small, collapse(1000), rules.DefaultConfig()).WithIdentity("db-1")
+
+	if none.Verdict != gap.Verdict {
+		t.Fatalf("the verdicts differ (%s vs %s); this test only means something when they match",
+			none.Verdict, gap.Verdict)
+	}
+	if none.FindingID == gap.FindingID {
+		t.Errorf("a 1,000-row silent collapse did not change the finding id (%s); deduplicating would discard the gap",
+			none.FindingID)
+	}
+
+	// The SIZE of the gap is part of it too — otherwise a collapse growing
+	// between runs looks like the same finding already seen.
+	smaller := rules.EvaluateWithEnrichment(small, collapse(10), rules.DefaultConfig()).WithIdentity("db-1")
+	if smaller.FindingID == gap.FindingID {
+		t.Error("a 10-row and a 1,000-row collapse produced the same finding id")
+	}
+
+	// The RELATION is part of it too. Two different tables losing the same number
+	// of rows are two different findings, and hashing only the count would merge
+	// them.
+	other := []enrich.Delta{{
+		Relation: "public.ledger", Outcome: enrich.UnexplainedCollapse,
+		Before: 1000, After: 0, Unexplained: 1000, Reason: "no event explains them",
+	}}
+	if elsewhere := rules.EvaluateWithEnrichment(small, other, rules.DefaultConfig()).WithIdentity("db-1"); elsewhere.FindingID == gap.FindingID {
+		t.Error("the same collapse on a different relation produced the same finding id")
+	}
+
+	// And identity is still stable across replays of the same evidence.
+	again := rules.EvaluateWithEnrichment(small, collapse(1000), rules.DefaultConfig()).WithIdentity("db-1")
+	if again.FindingID != gap.FindingID {
+		t.Errorf("the same evidence produced two ids: %s and %s", again.FindingID, gap.FindingID)
 	}
 }

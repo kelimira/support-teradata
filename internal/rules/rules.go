@@ -197,6 +197,25 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 	for _, t := range f.Tables {
 		fmt.Fprintf(h, "%s\x00%d\x00%t\x00%d\x00%t\x00", t.Relation, t.RowsDeleted, t.Truncated, t.TableSize, t.SizeKnown)
 	}
+
+	// Gaps are part of the identity, and leaving them out was a real collision.
+	// Measured: a window with one row deleted, with and without a 1,000-row
+	// silent collapse beside it, produced the SAME id -- same verdict, same
+	// tables -- while exiting 0 and 3. Deduplicating on that id collapses a gap
+	// report into a no-gap report, which is the one direction that loses the
+	// evidence nobody else can supply.
+	//
+	// The separator is defensive rather than load-bearing, and removing it is an
+	// EQUIVALENT mutation today -- checked, not assumed. A table entry always
+	// writes five fields and a gap two, so a gaps-list cannot be read as a
+	// tables-list at the current arities. It is kept because that argument
+	// depends on field counts nobody is obliged to preserve: add a field to Gap,
+	// or drop one from the table entry, and the separator becomes the only thing
+	// preventing a collision.
+	fmt.Fprint(h, "\x01gaps\x00")
+	for _, g := range f.Gaps {
+		fmt.Fprintf(h, "%s\x00%d\x00", g.Relation, g.Unexplained)
+	}
 	f.FindingID = hex.EncodeToString(h.Sum(nil))[:16]
 	return f
 }
