@@ -90,6 +90,36 @@ messages of protocol version 1 (`Type`, `Origin`, `Message`) now decode and are
 ignored by the stream; genuinely unknown types remain an error, because a
 protocol this decoder does not understand is one it must not pretend to.
 
+**The source, and the one irreversible act.** `pgoutput.Source` implements both
+`source.Source` and `source.Checkpointer`, and keeping them separate is the whole
+safety property. Streaming emits evidence and **never** tells the server it may
+release WAL. Only `Acknowledge` does that, and only the pipeline calls it, after
+the ledger has durably accepted what was emitted.
+
+Two acknowledgements are refused, and both prevent permanent loss rather than
+untidiness:
+
+- **Past what was emitted.** Releasing WAL for transactions nobody has seen
+  leaves a gap that is silent and — unlike almost every other defect here —
+  cannot be repaired afterwards, because the WAL is gone.
+- **Backwards.** PostgreSQL would ignore it, but a caller that believes it has
+  rewound is mistaken about what is retained, and silence would confirm the
+  mistake. Re-acknowledging the *same* position is a no-op rather than an error:
+  a pipeline retrying after a crash should not be punished for it.
+
+A failed confirmation does not advance the record of what is confirmed. If it
+did, the next acknowledgement would skip the position the server never heard, and
+the retained WAL would be shorter than we believe.
+
+The connection sits behind a `Transport` interface. That keeps the source
+testable without a database — the same reason M1 and M2 need none — and keeps the
+PostgreSQL driver decision out of everything above it.
+
+One property worth recording rather than rediscovering: an envelope's `Begin`
+position equals its `Commit` position on this protocol. pgoutput's Begin message
+carries the transaction's *final* LSN, which is its commit LSN, and the protocol
+has no separate begin position.
+
 **What the protocol still cannot give**, unchanged by the move: `TRUNCATE`
 carries relation OIDs and **no row count**, so the size of a truncation remains a
 catalog question; and a `DELETE` under the default replica identity carries only
