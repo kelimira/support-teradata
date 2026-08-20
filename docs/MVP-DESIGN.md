@@ -504,6 +504,59 @@ ratio may partially substitute — an erasure queue produces repeated transactio
 with a similar parent-to-child row ratio — but that is a hypothesis for the corpus
 to test, not a discriminator we can claim.
 
+### 6.4.1 What the corpus measured, before any rule existed
+
+`internal/features` computes a feature vector from envelopes alone and reports
+whether the corpus's hard pairs differ at all. It contains no thresholds and
+reaches no verdicts: the question is whether a signal exists, not whether a line
+can be drawn through it. `make separation`.
+
+Five of the six risky pairs separate. Three results change the design.
+
+#### The unbatched purge and a mass deletion separate only on history
+
+`ben-08` is a benign purge written inside a function, so it commits once.
+`mal-01` is destruction. They were built to be volumetrically identical, and
+every within-run feature agrees — including **prefix extent, which §6.4 expected
+to carry this pair**. They differ only in that one has four nights of history
+and the other has one event.
+
+The reason prefix extent fails is worth stating, because it generalises: **a job
+that only deletes never reveals how far its relation's keys actually reach**, so
+its deleted range looks like the whole table. The feature carries an
+`extent_observed` flag for exactly this, and it is false here.
+
+Consequence: **on a new source's first day these two are indistinguishable.**
+That is the cold-start problem, measured rather than predicted, and it is the
+strongest argument that a new source's first week is a learning posture rather
+than a detector pretending to knowledge it lacks.
+
+#### The erasure sweep and its mimic separate only on timing
+
+`ben-10` and `mal-10a` agree on every structural feature — same relations, same
+cascade order, same fan-out — and differ only in `span_seconds` and
+`median_gap`, by about a hundredfold.
+
+**Timing is the one thing an attacker changes for free.** Pacing the same work
+over four business days instead of six minutes erases the only signal. So the
+§6.4 limitation stands as written: on a default-configured database, a
+right-to-erasure sweep and targeted destruction of one customer are the same
+shape, and cascade fan-out ratio does not rescue it.
+
+`mal-10b`, the per-relation sweep, separates cleanly — which is what makes the
+`mal-10a` result meaningful rather than a broken measurement.
+
+#### Key features are not merely wrong on UUID keys, they are inapplicable
+
+`ben-07` reports `key_density: 0` and `prefix_extent: 0`, because neither means
+anything when keys carry no order. A binary feature reading zero as "scattered"
+would give the destruction answer for a routine nightly purge.
+
+This confirms the tri-state requirement — matched, not matched, **not
+applicable** — with the not-applicable state gated on an observed test of
+whether keys are numeric and ordered. It is now measured rather than argued,
+which is why it is being adopted rather than assumed.
+
 ### 6.5 Rules
 
 YAML, not Go. Thresholds, windows, maintenance schedules and per-table policy vary

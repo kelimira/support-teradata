@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus corpus-gen check-docs check
+.PHONY: help build test test-race fixtures corpus corpus-gen separation check-docs check
 
 help:
 	@echo "Quell - available targets"
@@ -12,6 +12,7 @@ help:
 	@echo ""
 	@echo "  corpus        replay the behavioural corpus and print the result"
 	@echo "  corpus-gen    regenerate testdata/corpus, then show the diff"
+	@echo "  separation    feature table per scenario, and whether the risky pairs differ"
 	@echo ""
 	@echo "Arriving with M2:"
 	@echo "  corpus-ablate corpus with each discriminator disabled"
@@ -43,6 +44,10 @@ corpus:
 corpus-gen:
 	go test ./internal/corpus -run TestCorpusMatchesDisk -update-corpus
 	@git --no-pager diff --stat -- testdata/corpus || true
+
+# No thresholds, no verdicts. Asks only whether a signal exists.
+separation:
+	go run ./cmd/quell-separation
 
 check-docs:
 	@python3 scripts/check-text.py --self-test

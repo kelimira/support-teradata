@@ -1,0 +1,129 @@
+package features
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+)
+
+// Pair is two scenarios the corpus puts under maximum pressure, and the reason
+// they are hard.
+type Pair struct {
+	A, B string
+	Why  string
+}
+
+// RiskyPairs are the comparisons the product hypothesis actually rests on.
+//
+// If a pair does not separate on any feature, that is the answer to the
+// hypothesis rather than a defect to tune away — and it is far cheaper to learn
+// here than after a detector has been built on the assumption that it does.
+var RiskyPairs = []Pair{
+	{"ben-08-purge-unbatched", "mal-01-mass-delete",
+		"volumetrically identical by construction: one transaction, an arbitrary count, no batching, no tail"},
+	{"ben-06-purge-monotonic-key", "mal-06-evasion-shaped-like-a-purge",
+		"the evasion borrows the purge's batching, hour and key direction wholesale"},
+	{"ben-10-gdpr-erasure", "mal-10a-erasure-mimic",
+		"same relations, same cascade order, same fan-out; only timing differs, and a patient attacker removes that"},
+	{"ben-10-gdpr-erasure", "mal-10b-per-relation-sweep",
+		"the control: if fan-out cannot separate this, it cannot separate anything"},
+	{"mal-05-ransom-note", "ben-05n-ransom-text-in-tickets",
+		"identical text, different structure: content matching alone must not decide"},
+	{"ben-06-purge-monotonic-key", "ben-07-purge-uuid-key",
+		"the same job on a UUID key, where the key-shape features stop meaning anything"},
+}
+
+// Difference is one feature on which two scenarios differ.
+type Difference struct {
+	Feature string  `json:"feature"`
+	A       string  `json:"a"`
+	B       string  `json:"b"`
+	Ratio   float64 `json:"ratio,omitempty"`
+}
+
+// Separation is the comparison of one pair.
+type Separation struct {
+	A           string       `json:"a"`
+	B           string       `json:"b"`
+	Why         string       `json:"why"`
+	Separates   bool         `json:"separates"`
+	Differences []Difference `json:"differences"`
+}
+
+// Separate reports every feature on which two sets differ, most discriminating
+// first.
+//
+// "Differ" is deliberately generous here. This stage is asking whether a signal
+// exists at all, not whether a threshold can be drawn — a feature that differs
+// by a hair still tells us where to look, and one that does not differ at all
+// tells us not to bother.
+func Separate(a, b Set, meta Pair) Separation {
+	out := Separation{A: meta.A, B: meta.B, Why: meta.Why}
+
+	num := func(name string, x, y float64) {
+		if x == y {
+			return
+		}
+		d := Difference{Feature: name, A: fmt.Sprintf("%g", x), B: fmt.Sprintf("%g", y)}
+		if lo, hi := math.Min(x, y), math.Max(x, y); lo > 0 {
+			d.Ratio = float64(int64(hi/lo*100+0.5)) / 100
+		}
+		out.Differences = append(out.Differences, d)
+	}
+	str := func(name, x, y string) {
+		if x != y {
+			out.Differences = append(out.Differences, Difference{Feature: name, A: x, B: y})
+		}
+	}
+
+	num("prefix_extent", a.PrefixExtent, b.PrefixExtent)
+	num("refill_ratio", a.RefillRatio, b.RefillRatio)
+	num("distinct_days", float64(a.DistinctDays), float64(b.DistinctDays))
+	num("modal_share", a.ModalShare, b.ModalShare)
+	num("destructive_share", a.DestructiveShare, b.DestructiveShare)
+	num("key_density", a.KeyDensity, b.KeyDensity)
+	num("median_gap", a.MedianGap, b.MedianGap)
+	num("span_seconds", a.SpanSeconds, b.SpanSeconds)
+	num("transactions", float64(a.Transactions), float64(b.Transactions))
+	num("relations_hit", float64(a.RelationsHit), float64(b.RelationsHit))
+	num("distinct_sizes", float64(a.DistinctSizes), float64(b.DistinctSizes))
+	str("numeric_keys", fmt.Sprintf("%t", a.NumericKeys), fmt.Sprintf("%t", b.NumericKeys))
+	str("extent_observed", fmt.Sprintf("%t", a.ExtentObserved), fmt.Sprintf("%t", b.ExtentObserved))
+	str("relation_set", a.RelationSet, b.RelationSet)
+
+	// Ordered by ratio so the strongest signal reads first, with a stable tie
+	// break: the report is an artifact and must not depend on sort instability.
+	sort.SliceStable(out.Differences, func(i, j int) bool {
+		if out.Differences[i].Ratio != out.Differences[j].Ratio {
+			return out.Differences[i].Ratio > out.Differences[j].Ratio
+		}
+		return out.Differences[i].Feature < out.Differences[j].Feature
+	})
+
+	out.Separates = len(out.Differences) > 0
+	return out
+}
+
+// Table renders a feature set as aligned text for a human reading the report.
+func (s Set) Table() string {
+	var b strings.Builder
+	row := func(k string, v interface{}) { fmt.Fprintf(&b, "  %-18s %v\n", k, v) }
+	row("transactions", s.Transactions)
+	row("deletes", s.Deletes)
+	row("inserts", s.Inserts)
+	row("updates", s.Updates)
+	row("truncates", s.Truncates)
+	row("destructive_share", s.DestructiveShare)
+	row("relations_hit", s.RelationsHit)
+	row("modal_size", s.ModalSize)
+	row("modal_share", s.ModalShare)
+	row("distinct_sizes", s.DistinctSizes)
+	row("numeric_keys", s.NumericKeys)
+	row("prefix_extent", s.PrefixExtent)
+	row("key_density", s.KeyDensity)
+	row("refill_ratio", s.RefillRatio)
+	row("distinct_days", s.DistinctDays)
+	row("span_seconds", s.SpanSeconds)
+	return b.String()
+}

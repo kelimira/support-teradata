@@ -188,6 +188,7 @@ make test-race      # race detector
 make fixtures       # regenerate golden envelope fixtures, then show the diff
 make corpus         # replay the behavioural corpus and print the result
 make corpus-gen     # regenerate testdata/corpus, then show the diff
+make separation     # feature table per scenario, and whether the risky pairs differ
 make check-docs     # self-test the checkers, then scan the tree
 make check          # everything CI runs
 ```
