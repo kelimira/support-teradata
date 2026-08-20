@@ -14,10 +14,12 @@ work rather than in whichever backup happened to run last.
 > The central claim — that bulk deletion can be separated from routine database
 > work at an acceptable false-positive rate — has a **first answer, and it is
 > encouraging rather than settled**: zero false positives across eleven benign
-> scenarios, catching six of nine malicious ones. Both halves of that carry
+> scenarios, catching five of nine malicious ones. Both halves of that carry
 > caveats worth reading before quoting it (§6.8). The corpus is authored and the
 > threshold is fitted to it, so the false-positive rate is a statement about this
-> corpus, not a prediction about production.
+> corpus, not a prediction about production. The fifth-of-nine figure was six
+> until #59 made `mix-02`'s deletion physically possible and exposed a suppressor
+> that fires on ordinary traffic (#65).
 
 ## The claim
 
@@ -150,7 +152,7 @@ single tick would hide which one is missing.
 | Clause | Status |
 |---|---|
 | **None on the benign set** | **met** — 0 false positives across 11 benign scenarios (`make rules`) |
-| Findings on every malicious fixture | **6 of 9.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold |
+| Findings on every malicious fixture | **5 of 9.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold; `mix-02` is **suppressed by a refill that refilled nothing** — 0 of its 383 deleted keys came back, and the discriminator counts rows rather than identities. `make rules` fails on it, deliberately (#65, §6.8) |
 | Boundary error within one transaction | **not met, and for a structural reason.** Several estimators hit error exactly 0 — the documented "+14 late" is a fact about one threshold value, not the family. But zero-spurious needs a threshold ≥ 2000 while nominating at all needs ≤ 540, so **no fixed threshold can pass at any tuning** (#61). The clause also rests on 2 scenarios, effectively 1 |
 
 The benign clause is the one that had to hold, and it does. The three missed
@@ -165,9 +167,11 @@ is that the boundary must exist **whether or not detection fires**, because the
 boundary is what the recovery side consumes.
 
 It is deliberately **not** the next piece of work. The fixture it would be graded
-against declares an onset its own stream contradicts (#60) and deletes 3.3× the
-rows its table holds (#59), so tuning an estimator now would be tuning against a
-broken target.
+against still declares an onset its own stream contradicts (#60), so tuning an
+estimator now would be tuning against a broken target. It no longer deletes 3.3×
+the rows its table holds: #59 sized the ramp against the table, and the corpus
+generator now refuses any scenario that destroys rows the manifest says are not
+there.
 
 M1 and M2 need no database at all — fixtures are hand-authored NDJSON — so
 evaluation and connector work proceed in parallel rather than in series. The

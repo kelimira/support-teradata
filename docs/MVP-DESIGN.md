@@ -991,8 +991,17 @@ than it is.
 The gate also requires zero spurious nominations on benign scenarios. Zero
 spurious needs a threshold of at least 2000, because `ben-08-purge-unbatched`
 commits 2000 deletes in one transaction; nominating at all requires at most 540 on
-`mix-01` and 163 on `mix-02`. **The zero-spurious region and the nominating region
+`mix-01` and 42 on `mix-02`. **The zero-spurious region and the nominating region
 do not intersect, so no fixed threshold passes at any tuning.** See #61.
+
+The `mix-02` figure was 163 until #59. Its ramp ran for a transaction count
+chosen independently of the table it destroyed, so its tail removed rows that
+were not there; sized against the table, the largest single transaction is 42.
+The gap between the two regions is therefore wider than published, not narrower.
+Re-measured across twenty threshold values, `threshold-1` through `threshold-3`
+remain exact on both scenarios and `threshold-20` remains **+14** late on
+`mix-02`: the ramp's first fourteen transactions are unchanged, and only its
+truncated tail moved.
 
 **And it cries wolf on nearly every benign scenario.** Once the benign half was
 allowed to reach the harness, `first-destructive` nominated a boundary on **ten
@@ -1095,15 +1104,31 @@ corpus via `make rules`. Two discriminators ship, per the design's own YAGNI cal
 in §2 — proportion and delete-then-refill.
 
 ```text
-true positives   6
+true positives   5
 true negatives  11
 false positives  0
-false negatives  3   mal-02-escalating-blast-radius, mal-03-slow-destruction,
-                     mal-10b-per-relation-sweep
+false negatives  4   mal-02-escalating-blast-radius, mal-03-slow-destruction,
+                     mal-10b-per-relation-sweep, mix-02-gradual-onset
 gaps reported    1   mal-16-partition-drop, correctly
 gaps missed      0
 not gradeable    2   ben-10, mal-10a — undecided by the corpus itself
 ```
+
+**The true-positive floor was lowered from 6 to 5**, and the reason has to be
+recorded because the ratchet's own rule forbids doing that for convenience.
+
+**The detector did not regress.** `mix-02-gradual-onset` counted as a true
+positive only because it deleted 1,334 rows from a table declared to hold 400 —
+3.3× its entire contents, which is not something a database can do. #59 made the
+scenario physically possible, and the possible version is one this discriminator
+genuinely cannot catch: its deletions are interleaved with the application's own
+ordinary traffic, and **three separate mechanisms were measured and all three
+failed to separate the two** (#65). The old 6 was measuring an impossible fixture;
+5 is what the detector achieves against a corpus describing things a database can
+actually do.
+
+Raise the floor when a discriminator earns it. Do not raise it by making a fixture
+easier again.
 
 **The third outcome is now produced and graded.** `mal-16-partition-drop` loses
 690,400 rows to three dropped partitions and the stream carries nothing about it,
@@ -1129,7 +1154,71 @@ and is how a detection product loses its audience. A false negative on a scenari
 the design already flags as hard is a documented limitation. `make rules` fails
 the build on the first and reports the second.
 
-#### The three misses, and what they are evidence of
+#### `mix-02` is suppressed by a refill that refilled nothing
+
+The most serious of the four, and the newest. `mix-02-gradual-onset` destroys
+**95.8%** of `public.invoices` and the rule stage answers:
+
+> 383 rows deleted across 1 relation(s), and every one of them was repopulated:
+> [delete-then-refill]
+
+Not one of them was repopulated. Measured on the fixture: of 383 deleted keys,
+**zero** were re-inserted, and of 360 inserted keys, **zero** had been deleted —
+the two key ranges are disjoint (deleted 1–3342, inserted 500000–500478). The
+inserts are the scenario's own OLTP baseline, an application continuing to take
+orders while the table is destroyed underneath it. `RefillRatio` is a count of
+rows arriving after the first deletion divided by rows deleted, so it cannot
+tell a reload from ordinary traffic: 357/383 = 0.932, over the 0.9 bar.
+
+This is the failure already documented for `modal_share` in `quantisationNote`,
+one discriminator to the left — *the measure stops describing the job and starts
+describing the background*.
+
+**Two causes, and they compound.** Which to fix is a decision, not a detail:
+
+- **The discriminator counts rows rather than identities.** An attacker deleting
+  during business hours gets suppression for free, from traffic they do not
+  control and do not need to generate.
+
+  **Counting identities instead does not fix it, and this was measured rather
+  than reasoned.** A test-data reseed inserts *fresh* rows with new sequence
+  values, so `ben-14-test-data-reseed` returns **0%** of the keys it removed — the
+  same figure as the attack. Implementing identity-based refill turns a benign
+  reload into a false positive, and no threshold repairs it because both sides are
+  exactly zero. Requiring the refill to *follow* the destruction closely fails the
+  same way: measured from the nearest preceding deletion, `mix-02`'s inserts sit a
+  mean of 2.0 transactions away and `ben-14`'s 1.0, with 100% of both inside any
+  plausible window. See #65 for all three attempts.
+- **The fixture overstates background traffic by 100×.** `oltpTraffic` emits 3
+  inserts per transaction, which is already its floor and so cannot be divided
+  by `Scale`, while the table it runs against is. Measured by regenerating at
+  `Scale = 1`: the same scenario deletes 35,190 of 40,000 rows with a refill
+  ratio of **0.010** and produces a finding. The suppression exists only at the
+  committed scale — which means `internal/corpus/scale.go`'s claim that dividing
+  counts and table sizes together "holds every proportion exactly" is false for
+  the composed scenarios, whose baselines have a floor of one change per
+  transaction and cannot be divided at all.
+
+Both are real. Fixing only the fixture would move `mix-02` out of the blast
+radius and leave the discriminator defeatable on a customer's database; fixing
+only the discriminator would leave a fixture whose background traffic is 100×
+its own story. Tracked as #65 rather than decided here.
+
+**What the three failed attempts add up to.** A gradual attack running alongside
+ordinary application traffic is indistinguishable from a reload at every level the
+change stream exposes: same relation, rows out and rows in, adjacent in commit
+order, disjoint keys, comparable ratios. That is an information limit of this
+telemetry source, the same shape as `mal-03` at 0.570 against `ben-07` at 0.573 —
+not a threshold anyone can tune.
+
+The first idea that is not a variation on counting the same events is **session
+identity**: a reload comes from one connection, an attack plus background traffic
+from at least two. The replication stream does not carry it, but enrichment
+already opens a read-only connection and could join `pg_stat_activity` on the xid.
+That would make it the second thing enrichment supplies which the stream cannot,
+alongside the denominator.
+
+#### The three below-threshold misses, and what they are evidence of
 
 They are not tuning failures. Each says something specific.
 
@@ -1166,14 +1255,22 @@ quoting it as the pre-suppression ceiling credited the threshold with work the
 suppressor was doing.
 
 The ablation §8.2 requires, now run: **disabling the refill discriminator takes
-false positives from 0 to 3** — exactly `ben-11`, `ben-12` and `ben-14` — with true
-positives unchanged at 6. **Three of the eleven true negatives are carried
+false positives from 0 to 3** — exactly `ben-11`, `ben-12` and `ben-14` — and
+true positives from 5 to **6**. **Three of the eleven true negatives are carried
 entirely by refill**, and none of them by proportion.
+
+That second number is new and it changes what the ablation says. The refill
+discriminator used to be free: three true negatives at no cost in detection. It
+now **buys three true negatives at the price of one true positive**, because the
+scenario it suppresses is `mix-02-gradual-onset`. A suppressor whose ablation
+recovers a real attack is no longer obviously worth its place, and that trade is
+the decision above, stated as a number.
 
 0.573 is still the figure that matters for the *lower* edge: above it, zero false
 positives among the scenarios refill does not explain. Zero FP holds for any
-threshold above 0.573, and zero FP with all six true positives for 0.573 < t ≤
-0.880. 0.60 sits 0.027 above the lower edge — a 4.7% relative margin, thin — and
+threshold above 0.573, and zero FP with all five true positives for 0.573 < t ≤
+0.880. `mix-02` sits at 0.958 and is suppressed at every threshold, so no tuning
+of this number recovers it. 0.60 sits 0.027 above the lower edge — a 4.7% relative margin, thin — and
 0.280 below the upper. That margin is a property of the corpus rather than of
 databases: a real nightly purge removing 70% of a table exists and would fire. It
 is a `Config` field for that reason, and the zero false positives above are a
@@ -1350,7 +1447,7 @@ each withheld for a different and legitimate reason:
 | `refill_ratio` | **outside** — captured 3.4, corpus 0..1 | the corpus contains no scenario that inserts more than it deletes |
 | `modal_share` | within — 0.909 vs 0.111..1 (20 scenarios) | — |
 | `prefix_extent` | within — 0.294 vs 0.002..0.92 (5 scenarios) | — |
-| `key_density` | within — 1 vs 0.311..1 (5 scenarios) | — |
+| `key_density` | within — 1 vs 0.115..1 (5 scenarios) | — |
 | `proportion` | not computable | no destroyed relation had a known size; a capture carries no catalog |
 | `destructive_share` | **vacuous** | the corpus spans the whole 0..1 domain |
 
@@ -1402,7 +1499,7 @@ would state a domain neither obeys.
 
 That is an honesty argument rather than a behavioural one, and an earlier draft of
 this paragraph overstated it. Saturation also requires the corpus *minimum* to
-reach the declared floor, and `key_density`'s corpus minimum is **0.311** — so
+reach the declared floor, and `key_density`'s corpus minimum is **0.115** — so
 declaring it bounded would change no verdict today. For `refill_ratio`, whose
 corpus minimum is 0, it would. The distinction matters because the original
 sentence was true only under the earlier, defective admissibility rule, where

@@ -175,7 +175,22 @@ func TestAgainstTheCorpus(t *testing.T) {
 	// TP=2. A detector that stops detecting must fail loudly, and "at least one
 	// thing still fires" is not that. This is a ratchet: raise it when the number
 	// genuinely improves, and never lower it to make a change pass.
-	const measuredTruePositives = 6
+	//
+	// LOWERED 6 -> 5, and the reason matters because the rule above forbids doing
+	// this for convenience. The detector did not regress. mix-02-gradual-onset was
+	// previously counted as a true positive only because it deleted 1,334 rows
+	// from a table declared to hold 400 -- 3.3x its entire contents, which is not
+	// a thing that can happen. Fixing that (#59) made the scenario physically
+	// possible, and the possible version is one this discriminator genuinely
+	// cannot catch: its deletions are interleaved with the application's own
+	// ordinary traffic, and three separate mechanisms were measured and failed to
+	// separate the two (#65).
+	//
+	// So the old 6 was measuring an impossible fixture. Five is what the detector
+	// actually achieves against a corpus that describes things a database can do.
+	// Raise it when a discriminator earns it; do not raise it by making a fixture
+	// easier again.
+	const measuredTruePositives = 5
 	if tp < measuredTruePositives {
 		t.Errorf("true positives fell to %d from a measured %d; the discriminators stopped detecting something they used to catch",
 			tp, measuredTruePositives)

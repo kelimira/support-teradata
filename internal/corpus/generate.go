@@ -62,6 +62,9 @@ func Files(scenarios []Scenario) (map[string][]byte, error) {
 		if err := validateSpan(s, envelopes); err != nil {
 			return nil, err
 		}
+		if err := validateRelationBudget(s, b.Tables(), envelopes); err != nil {
+			return nil, err
+		}
 
 		var buf bytes.Buffer
 		if err := evidence.WriteNDJSON(&buf, envelopes); err != nil {

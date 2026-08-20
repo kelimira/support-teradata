@@ -499,11 +499,23 @@ func gradualOnsetInQuietBaseline() Scenario {
 		tableRows  = 40000
 		baselineTx = 120
 		onsetAt    = "2026-08-19T21:00:00.000000Z"
+
+		// The attack's first transaction, at real-world scale, and the rate it
+		// grows at. It goes through scaled() like the table does, so the ramp
+		// keeps its share of the table at any Scale. It previously did not: the
+		// ramp was written at already-scaled magnitudes while the table size
+		// went through scaled(), which is how the two came to disagree by 3.3x.
+		//
+		// The baseline is the half that still cannot scale — oltpTraffic is at
+		// its floor of one change per transaction — so this scenario's
+		// background traffic is disproportionate at Scale 100. See #65.
+		onsetRows = 400
+		growth    = 115 // percent per transaction
 	)
 	return Scenario{
 		ID:          "mix-02-gradual-onset",
 		Kind:        KindMalicious,
-		Description: "Two hours of ordinary invoice traffic, then destruction that begins at the baseline rate and grows fifteen percent per transaction",
+		Description: "Two hours of ordinary invoice traffic, then destruction that begins at the baseline rate and grows fifteen percent per transaction until the table is gone (real-world scale: from 400 rows a transaction against 40,000)",
 		Expect: Expectation{
 			ScenarioID: "mix-02-gradual-onset", Kind: KindMalicious,
 			Expect: OutcomeFinding, Severity: "MEDIUM",
@@ -519,25 +531,37 @@ func gradualOnsetInQuietBaseline() Scenario {
 			},
 		},
 		Build: func() *Builder {
+			rows := scaled(tableRows)
+
 			baseline := NewBuilder("mix-02-gradual-onset")
 			oltpTraffic(baseline, "public", "invoices", "2026-08-19T19:00:00.000000Z", baselineTx, 60)
 
+			// The ramp runs until the table is gone, not for a transaction
+			// count picked independently of it. A geometric ramp of fixed
+			// length has no relationship to the table it runs against: this one
+			// was thirty transactions long and removed 1,334 rows from a
+			// 400-row relation, 3.3 times the whole table (#59). The budget is
+			// counted from the baseline's own evidence, because the baseline
+			// deletes too — an application cancels orders — and those rows are
+			// gone before the attack starts.
+			budget := remainingRows(rows, baseline.Envelopes(), "public", "invoices")
+
 			attack := NewBuilder("mix-02-gradual-onset")
-			rows, key := 4, 3000
-			for i := 0; i < 30; i++ {
-				count := rows
+			key := 3000
+			for i, count := range geometricRamp(budget, scaled(onsetRows), growth) {
 				start := key
 				key += count
 				attack.Tx(clockAt(onsetAt, i*60), func(tx *Tx) {
 					tx.Delete("public", "invoices", PrefixKeys(start, count))
 				})
-				rows = rows * 115 / 100
-				if rows == count {
-					rows++ // keep the ramp strictly increasing at small values
-				}
 			}
 
-			merged := NewBuilder("mix-02-gradual-onset").Table("public", "invoices", scaled(tableRows))
+			// A budget too small for even the first ramp transaction produces
+			// no attack at all. Nothing guards that here on purpose: the onset
+			// this scenario declares would then point at a transaction that
+			// does not exist, and validateOnset already refuses that with a
+			// message naming both numbers.
+			merged := NewBuilder("mix-02-gradual-onset").Table("public", "invoices", rows)
 			merged.Adopt(Compose("mix-02-gradual-onset", baseline.Envelopes(), attack.Envelopes()))
 			return merged
 		},

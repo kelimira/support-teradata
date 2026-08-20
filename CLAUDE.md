@@ -59,6 +59,11 @@ Each one is either unrecoverable if retrofitted, or was a defect in the prototyp
    reviewed or corrected.
 8. **A row count without a denominator is not a signal.** Proportion of table is the
    primary feature.
+9. **A scenario cannot destroy rows a relation does not hold.** The corpus
+   generator refuses one that tries, counting keys rather than totals so a reseed
+   spends the rows it inserted. `mix-02-gradual-onset` deleted 1,334 rows from a
+   400-row table for as long as it did because `proportion` clamps at 1: the
+   impossibility showed up as a perfectly ordinary total loss (#59).
 
 ## Design principle: simplest thing that can evolve
 

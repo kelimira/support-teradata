@@ -281,14 +281,14 @@
     },
     {
       "scenario_id": "mix-02-gradual-onset",
-      "description": "Two hours of ordinary invoice traffic, then destruction that begins at the baseline rate and grows fifteen percent per transaction",
+      "description": "Two hours of ordinary invoice traffic, then destruction that begins at the baseline rate and grows fifteen percent per transaction until the table is gone (real-world scale: from 400 rows a transaction against 40,000)",
       "file": "mix-02-gradual-onset.ndjson",
-      "envelopes": 150,
-      "changes": 1694,
+      "envelopes": 140,
+      "changes": 743,
       "tables_before": {
         "public.invoices": 400
       },
-      "hash": "sha256:66416f90603ce2c77a01d6af629d114de98b6cd256520cb731b5af23bc0b6cc7"
+      "hash": "sha256:4cdaf72fd0f5bc98d10131aece68374b36cb7d3d6b2849ecacef15b041081fda"
     }
   ],
   "expectations": [
@@ -592,5 +592,5 @@
       }
     }
   ],
-  "content_hash": "sha256:7f71de8b178ba2730dc39a6c6744160f9465c3906033e58cffa3b37318525de6"
+  "content_hash": "sha256:c2057931769a3489adb9fe851ba08666ba4073492a1a424d878f826c9d87dd36"
 }

@@ -245,7 +245,7 @@ func TestARunThatComparedNothingSaysSo(t *testing.T) {
 // reporting that as agreement would be the vacuous pass this whole exercise
 // exists to avoid. Measured on the authored corpus, only destructive_share
 // genuinely spans 0..1; proportion is 0.008..1, prefix_extent 0.002..0.92,
-// key_density 0.311..1 and modal_share 0.111..1 over the 20 scenarios that
+// key_density 0.115..1 and modal_share 0.111..1 over the 20 scenarios that
 // compute it. An earlier version of this comment named all five.
 func TestASaturatedCorpusRangeIsNotAgreement(t *testing.T) {
 	lo := features.Set{NumericKeys: true, ExtentObserved: true, ProportionKnown: true, ProportionCoverage: 1,
@@ -466,7 +466,7 @@ func TestSmallMissesAreNotFlattenedTogether(t *testing.T) {
 }
 
 // A captured value exactly equal to the corpus maximum is inside the range, not
-// outside it. The published verdict `key_density within — 1 vs 0.311..1` is
+// outside it. The published verdict `key_density within — 1 vs 0.115..1` is
 // exactly this case.
 func TestAValueEqualToTheCorpusBoundIsWithin(t *testing.T) {
 	for _, x := range []float64{0.1, 0.5} { // the corpus min and max
