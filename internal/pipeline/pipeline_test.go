@@ -1,0 +1,468 @@
+package pipeline_test
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kelimira/quell/internal/evidence"
+	"github.com/kelimira/quell/internal/ledger"
+	"github.com/kelimira/quell/internal/pgoutput"
+	"github.com/kelimira/quell/internal/pipeline"
+)
+
+// event records what happened and in what order. The ORDER is the contract.
+type event struct {
+	kind string // "accept" or "acknowledge"
+	id   string
+}
+
+type recordingLedger struct {
+	log     *[]event
+	inner   ledger.Ledger
+	failOn  string
+	failErr error
+}
+
+func (r *recordingLedger) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
+	if r.failOn != "" && e.LogicalID() == r.failOn {
+		return false, r.failErr
+	}
+	*r.log = append(*r.log, event{"accept", e.LogicalID()})
+	return r.inner.Accept(ctx, e)
+}
+func (r *recordingLedger) Get(ctx context.Context, id string) (evidence.Envelope, bool, error) {
+	return r.inner.Get(ctx, id)
+}
+func (r *recordingLedger) Since(ctx context.Context, s, l string, a evidence.Position, n int) ([]evidence.Envelope, error) {
+	return r.inner.Since(ctx, s, l, a, n)
+}
+func (r *recordingLedger) Accepted(ctx context.Context, s, l string) (evidence.Position, bool, error) {
+	return r.inner.Accepted(ctx, s, l)
+}
+
+// recordingSource emits envelopes and records acknowledgements.
+type recordingSource struct {
+	envs      []evidence.Envelope
+	log       *[]event
+	ackErr    error
+	failOn    string
+	streamErr error
+}
+
+func (s *recordingSource) ID() string { return "src" }
+
+func (s *recordingSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-chan error) {
+	out := make(chan evidence.Envelope)
+	errs := make(chan error, 1)
+	go func() {
+		defer close(out)
+		defer close(errs)
+		for _, e := range s.envs {
+			select {
+			case out <- e:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if s.streamErr != nil {
+			errs <- s.streamErr
+		}
+	}()
+	return out, errs
+}
+
+func (s *recordingSource) Acknowledge(ctx context.Context, pos evidence.Position) error {
+	if s.failOn != "" && pos.Raw == s.failOn {
+		return s.ackErr
+	}
+	*s.log = append(*s.log, event{"acknowledge", pos.Raw})
+	return nil
+}
+
+func (s *recordingSource) Close() error { return nil }
+
+func env(n int) evidence.Envelope {
+	id := fmt.Sprintf("%d", n)
+	k := id
+	return evidence.Envelope{
+		SchemaVersion: evidence.SchemaVersion,
+		SourceID:      "src", SourceType: evidence.SourcePostgreSQL, Lineage: "1",
+		TransactionRef: id,
+		Begin:          evidence.Position{Raw: id, Ordinal: uint64(n)},
+		Commit:         evidence.Position{Raw: id, Ordinal: uint64(n)},
+		CommitTime:     evidence.NewTimestamp(time.Date(2026, 8, 20, 2, n, 0, 0, time.UTC)),
+		Changes: []evidence.Change{{
+			Seq: 0, Operation: evidence.OpDelete, Schema: "public", Table: "t",
+			Key: map[string]*string{"id": &k},
+		}},
+	}
+}
+
+// THE RULE THE PACKAGE EXISTS FOR.
+//
+// A source may never acknowledge a position whose evidence is not durably
+// accepted. PostgreSQL frees the WAL behind an acknowledged position, so getting
+// this backwards loses evidence permanently — no retry recovers it, and nothing
+// downstream can tell a dropped transaction from one that never happened.
+func TestNothingIsAcknowledgedBeforeItIsAccepted(t *testing.T) {
+	var log []event
+	src := &recordingSource{envs: []evidence.Envelope{env(1), env(2), env(3)}, log: &log}
+	led := &recordingLedger{log: &log, inner: ledger.NewMemory()}
+
+	p := pipeline.New(src, led)
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(log) != 6 {
+		t.Fatalf("recorded %d events, expected 3 accepts and 3 acknowledgements: %v", len(log), log)
+	}
+	// Strictly alternating, accept first, and each acknowledgement naming the
+	// transaction just accepted.
+	for i := 0; i < len(log); i += 2 {
+		if log[i].kind != "accept" {
+			t.Errorf("event %d is %s, expected an accept", i, log[i].kind)
+		}
+		if log[i+1].kind != "acknowledge" {
+			t.Errorf("event %d is %s, expected an acknowledgement", i+1, log[i+1].kind)
+		}
+		// The acknowledgement names the position the LEDGER reports as accepted,
+		// which for an in-order stream is the transaction just stored. The
+		// accept records a logical id and the acknowledgement a raw position;
+		// they identify the same transaction in different terms.
+		want := fmt.Sprintf("%d", i/2+1)
+		if log[i+1].id != want {
+			t.Errorf("acknowledged %s, expected the position of the transaction just accepted (%s)", log[i+1].id, want)
+		}
+	}
+
+	accepted, dup, acked := p.Stats()
+	if accepted != 3 || dup != 0 || acked != 3 {
+		t.Errorf("stats are accepted=%d duplicate=%d acked=%d, expected 3/0/3", accepted, dup, acked)
+	}
+}
+
+// A failed accept stops the run, and NOTHING is acknowledged past it. Continuing
+// would acknowledge a position whose evidence was never stored.
+func TestAFailedAcceptAcknowledgesNothingFurther(t *testing.T) {
+	var log []event
+	src := &recordingSource{envs: []evidence.Envelope{env(1), env(2), env(3)}, log: &log}
+	led := &recordingLedger{
+		log: &log, inner: ledger.NewMemory(),
+		failOn: env(2).LogicalID(), failErr: errors.New("disk full"),
+	}
+
+	err := pipeline.New(src, led).Run(context.Background())
+	if err == nil {
+		t.Fatal("a failed accept did not stop the run")
+	}
+	if !strings.Contains(err.Error(), "accepting") {
+		t.Errorf("stopped for the wrong reason: %v", err)
+	}
+
+	for _, e := range log {
+		if e.kind == "acknowledge" && e.id != "1" {
+			t.Errorf("acknowledged %s after the accept of transaction 2 failed", e.id)
+		}
+	}
+}
+
+// An acknowledgement failure stops the run rather than being retried silently. A
+// source that believes it has checkpointed further than it has resumes from the
+// wrong place, and the gap between the two is evidence nobody will look for.
+func TestAFailedAcknowledgementStopsTheRun(t *testing.T) {
+	var log []event
+	src := &recordingSource{
+		envs: []evidence.Envelope{env(1), env(2), env(3)}, log: &log,
+		failOn: "2", ackErr: errors.New("connection reset"),
+	}
+	led := &recordingLedger{log: &log, inner: ledger.NewMemory()}
+
+	p := pipeline.New(src, led)
+	err := p.Run(context.Background())
+	if err == nil {
+		t.Fatal("a failed acknowledgement did not stop the run")
+	}
+	if !strings.Contains(err.Error(), "after accepting it") {
+		t.Errorf("the error does not say the evidence was stored: %v", err)
+	}
+	if _, _, acked := p.Stats(); acked != 1 {
+		t.Errorf("acknowledged %d, expected only the first", acked)
+	}
+	if p.AcknowledgedThrough().Raw != "1" {
+		t.Errorf("acknowledged through %q, expected 1", p.AcknowledgedThrough().Raw)
+	}
+}
+
+// Redelivery is expected, not an error: the ledger reports it as "not new" and
+// the position is still acknowledged, because the evidence IS durably held.
+func TestRedeliveryIsAcknowledgedAndCountedSeparately(t *testing.T) {
+	var log []event
+	led := &recordingLedger{log: &log, inner: ledger.NewMemory()}
+	src := &recordingSource{envs: []evidence.Envelope{env(1), env(1), env(2)}, log: &log}
+
+	p := pipeline.New(src, led)
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	accepted, dup, acked := p.Stats()
+	if accepted != 2 || dup != 1 {
+		t.Errorf("accepted=%d duplicate=%d, expected 2 and 1", accepted, dup)
+	}
+	if acked != 3 {
+		t.Errorf("acknowledged %d; a redelivered transaction is durably held and may be acknowledged", acked)
+	}
+}
+
+// A source with no checkpoint still has its evidence stored. Checkpointer is a
+// separate interface precisely so a fixture source does not need a method that
+// exists only to return nil.
+func TestASourceThatCannotCheckpointStillStoresEvidence(t *testing.T) {
+	var log []event
+	led := &recordingLedger{log: &log, inner: ledger.NewMemory()}
+
+	p := pipeline.New(plainSource{envs: []evidence.Envelope{env(1), env(2)}}, led)
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	accepted, _, acked := p.Stats()
+	if accepted != 2 {
+		t.Errorf("accepted %d, expected 2", accepted)
+	}
+	if acked != 0 {
+		t.Errorf("acknowledged %d on a source with no checkpoint", acked)
+	}
+}
+
+type plainSource struct{ envs []evidence.Envelope }
+
+func (plainSource) ID() string { return "plain" }
+func (s plainSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-chan error) {
+	out := make(chan evidence.Envelope)
+	errs := make(chan error, 1)
+	go func() {
+		defer close(out)
+		defer close(errs)
+		for _, e := range s.envs {
+			out <- e
+		}
+	}()
+	return out, errs
+}
+func (plainSource) Close() error { return nil }
+
+// A stream error surfaces even after everything already sent was stored.
+func TestAStreamErrorIsReported(t *testing.T) {
+	var log []event
+	src := &recordingSource{
+		envs: []evidence.Envelope{env(1)}, log: &log,
+		streamErr: errors.New("decoding message: unknown type"),
+	}
+	led := &recordingLedger{log: &log, inner: ledger.NewMemory()}
+
+	p := pipeline.New(src, led)
+	err := p.Run(context.Background())
+	if err == nil {
+		t.Fatal("a stream error was not reported")
+	}
+	if !strings.Contains(err.Error(), "unknown type") {
+		t.Errorf("the cause is lost: %v", err)
+	}
+	// What arrived before the failure is still stored and acknowledged.
+	if accepted, _, acked := p.Stats(); accepted != 1 || acked != 1 {
+		t.Errorf("accepted=%d acked=%d; evidence received before the error is still evidence", accepted, acked)
+	}
+}
+
+// laggingLedger accepts everything but reports a lower accepted position than the
+// transaction just stored — the shape of a ledger whose durable write has not
+// completed for later transactions, or one recovering from a partial batch.
+type laggingLedger struct {
+	inner  ledger.Ledger
+	lag    uint64
+	last   evidence.Position
+	first  uint64
+	broken bool
+}
+
+func (l *laggingLedger) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
+	l.last = e.Commit
+	if l.first == 0 {
+		l.first = e.Commit.Ordinal
+	}
+	return l.inner.Accept(ctx, e)
+}
+func (l *laggingLedger) Get(ctx context.Context, id string) (evidence.Envelope, bool, error) {
+	return l.inner.Get(ctx, id)
+}
+func (l *laggingLedger) Since(ctx context.Context, s, ln string, a evidence.Position, n int) ([]evidence.Envelope, error) {
+	return l.inner.Since(ctx, s, ln, a, n)
+}
+func (l *laggingLedger) Accepted(ctx context.Context, s, ln string) (evidence.Position, bool, error) {
+	if l.broken {
+		// Models a ledger that accepted something and reports nothing — which
+		// its own contract forbids, and which the pipeline must refuse to guess
+		// past.
+		return evidence.Position{}, false, nil
+	}
+	if l.first == 0 {
+		return evidence.Position{}, false, nil
+	}
+	behind := l.last.Ordinal - l.lag
+	if behind < l.first {
+		behind = l.first
+	}
+	return evidence.Position{Raw: fmt.Sprintf("%d", behind), Ordinal: behind}, true, nil
+}
+
+// THE POSITION COMES FROM THE LEDGER, NOT FROM THE ENVELOPE IN HAND.
+//
+// Acknowledging env.Commit assumes the accept covered exactly that and that
+// nothing earlier is outstanding. When the ledger reports less than the envelope
+// just handed over, acknowledging the envelope releases WAL for evidence the
+// ledger does not claim to hold — which is the defect the Ledger interface's own
+// comment records the prototype shipping: advancing the replication position on
+// receipt, so a crash produced a silent gap.
+func TestTheAcknowledgedPositionComesFromTheLedger(t *testing.T) {
+	var log []event
+	src := &recordingSource{envs: []evidence.Envelope{env(1), env(2), env(3)}, log: &log}
+	led := &laggingLedger{inner: ledger.NewMemory(), lag: 1}
+
+	p := pipeline.New(src, led)
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var acked []string
+	for _, e := range log {
+		if e.kind == "acknowledge" {
+			acked = append(acked, e.id)
+		}
+	}
+	// The ledger reports one behind the transaction just accepted, floored at the
+	// first thing it holds.
+	want := []string{"1", "1", "2"}
+	if len(acked) != len(want) {
+		t.Fatalf("acknowledged %v, expected %v — the envelope's own position was used instead of the ledger's", acked, want)
+	}
+	for i := range want {
+		if acked[i] != want[i] {
+			t.Errorf("acknowledgement %d is %s, expected %s", i, acked[i], want[i])
+		}
+	}
+	if p.AcknowledgedThrough().Ordinal != 2 {
+		t.Errorf("acknowledged through %d, expected 2 — one behind the last transaction accepted", p.AcknowledgedThrough().Ordinal)
+	}
+}
+
+// A ledger reporting nothing accepted immediately after accepting is broken, and
+// acknowledging on a guess is how WAL gets released for evidence that is not
+// there. The flag exists so an empty ledger cannot be misread as "acknowledged
+// up to position zero".
+func TestALedgerReportingNothingAcceptedStopsTheRun(t *testing.T) {
+	var log []event
+	src := &recordingSource{envs: []evidence.Envelope{env(1)}, log: &log}
+	led := &laggingLedger{inner: ledger.NewMemory(), broken: true}
+
+	err := pipeline.New(src, led).Run(context.Background())
+	if err == nil {
+		t.Fatal("a ledger reporting nothing accepted did not stop the run")
+	}
+	if !strings.Contains(err.Error(), "nothing accepted") {
+		t.Errorf("stopped for the wrong reason: %v", err)
+	}
+	for _, e := range log {
+		if e.kind == "acknowledge" {
+			t.Errorf("acknowledged %s while the ledger reported nothing accepted", e.id)
+		}
+	}
+}
+
+// End to end with the real decode path: recorded PostgreSQL bytes through the
+// pgoutput source, into the ledger, with acknowledgement gated on durability.
+func TestTheRealSourceAcknowledgesOnlyWhatTheLedgerHolds(t *testing.T) {
+	msgs := loadCaptureHex(t, "../../testdata/pgoutput/capture.hex")
+	tr := &countingTransport{msgs: msgs}
+	src := pgoutput.NewSource("qw", "1", tr)
+	led := ledger.NewMemory()
+
+	p := pipeline.New(src, led)
+	if err := p.Run(context.Background()); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("run: %v", err)
+	}
+
+	accepted, _, acked := p.Stats()
+	if accepted != 5 {
+		t.Errorf("accepted %d transactions, expected 5", accepted)
+	}
+	if acked != 5 {
+		t.Errorf("acknowledged %d, expected 5", acked)
+	}
+
+	// The server was told exactly what the ledger holds, and never more.
+	held, ok, err := led.Accepted(context.Background(), "qw", "1")
+	if err != nil || !ok {
+		t.Fatalf("ledger reports nothing accepted: ok=%v err=%v", ok, err)
+	}
+	if last := tr.lastConfirmed(); last != held.Ordinal {
+		t.Errorf("confirmed %d to the server, ledger holds through %d", last, held.Ordinal)
+	}
+	for _, c := range tr.confirmed {
+		if c > held.Ordinal {
+			t.Errorf("confirmed %d, past what the ledger holds (%d)", c, held.Ordinal)
+		}
+	}
+}
+
+type countingTransport struct {
+	msgs      [][]byte
+	pos       int
+	confirmed []uint64
+}
+
+func (c *countingTransport) Next(ctx context.Context) ([]byte, error) {
+	if c.pos >= len(c.msgs) {
+		return nil, io.EOF
+	}
+	m := c.msgs[c.pos]
+	c.pos++
+	return m, nil
+}
+func (c *countingTransport) Confirm(ctx context.Context, lsn uint64) error {
+	c.confirmed = append(c.confirmed, lsn)
+	return nil
+}
+func (c *countingTransport) Close() error { return nil }
+func (c *countingTransport) lastConfirmed() uint64 {
+	if len(c.confirmed) == 0 {
+		return 0
+	}
+	return c.confirmed[len(c.confirmed)-1]
+}
+
+func loadCaptureHex(t *testing.T, path string) [][]byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out [][]byte
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		b, err := hex.DecodeString(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, b)
+	}
+	return out
+}

@@ -149,6 +149,33 @@ evidence and is not.
   short record this stage exists to prevent, and the defeat of the reason a
   truncate expands one-to-many at all.
 
+**Durable acknowledgement**, in `internal/pipeline`. It joins a source to the
+ledger and exists for one rule:
+
+> A source may never acknowledge a position whose evidence is not durably
+> accepted.
+
+Get it backwards and the failure is silent and permanent — PostgreSQL frees the
+WAL behind an acknowledged position, so evidence not already stored is gone, with
+no later run that can recover it and nothing downstream able to tell a dropped
+transaction from one that never happened.
+
+**The acknowledged position comes from the ledger, not from the envelope in
+hand.** Acknowledging the envelope assumes the accept covered exactly it and that
+nothing earlier is outstanding; asking the ledger removes the assumption. Its
+contract already returns a flag that is false when nothing is accepted,
+specifically so "an empty ledger cannot be misread as acknowledged up to position
+zero" — the defect that comment records the prototype shipping, where the
+replication position advanced on receipt and a crash produced a silent gap that
+anyone able to crash the engine could arrange.
+
+An acknowledgement failure stops the run rather than being retried quietly: a
+source that believes it has checkpointed further than it has resumes from the
+wrong place, and the gap between the two is evidence nobody will look for. A
+redelivered transaction *is* acknowledged, because it is durably held — the
+ledger reports redelivery as "not new" rather than as an error, which is what
+makes that distinction available at all.
+
 **What the protocol still cannot give**, unchanged by the move: `TRUNCATE`
 carries relation OIDs and **no row count**, so the size of a truncation remains a
 catalog question; and a `DELETE` under the default replica identity carries only
