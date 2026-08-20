@@ -18,6 +18,7 @@ func main() {
 	source := flag.String("source", "captured-01", "source id to stamp on captured evidence")
 	lineage := flag.String("lineage", "1", "lineage to stamp on captured evidence")
 	out := flag.String("out", "", "write the envelopes as NDJSON to this path")
+	against := flag.String("against", "", "compare the captured features against the authored corpus in this directory")
 	flag.Parse()
 
 	envelopes, err := capture.Parse(os.Stdin, *source, *lineage)
@@ -57,7 +58,23 @@ func main() {
 	}
 
 	fmt.Printf("captured %d committed transactions, %d rejected by the contract\n\n", len(envelopes), invalid)
-	fmt.Print(features.Compute(envelopes, nil).Table())
+	captured := features.Compute(envelopes, nil)
+	fmt.Print(captured.Table())
+
+	// The comparison is the point of capturing at all: a feature value real
+	// traffic reaches that no authored fixture reaches means a discriminator
+	// tuned on the corpus was tuned on an imagination. Features the capture
+	// could not compute, and features whose corpus range spans their whole
+	// domain, are reported as such rather than counted as agreement.
+	if *against != "" {
+		corpusFeatures, err := capture.LoadCorpusFeatures(*against)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "quell-capture: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("\nAgainst the authored corpus in %s (%d scenarios):\n\n", *against, len(corpusFeatures))
+		fmt.Print(capture.Report(capture.Compare(captured, corpusFeatures), corpusFeatures))
+	}
 
 	if invalid > 0 {
 		os.Exit(1)

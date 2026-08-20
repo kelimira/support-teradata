@@ -1,0 +1,157 @@
+package capture_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/kelimira/quell/internal/capture"
+	"github.com/kelimira/quell/internal/corpus"
+	"github.com/kelimira/quell/internal/evidence"
+)
+
+const corpusDir = "../../testdata/corpus"
+
+func TestTheAuthoredCorpusLoadsAndCoversFeatures(t *testing.T) {
+	sets, err := capture.LoadCorpusFeatures(corpusDir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(sets) < 20 {
+		t.Errorf("loaded %d scenarios; the corpus has more than that", len(sets))
+	}
+
+	// Which features the corpus can actually be compared on is a property worth
+	// pinning: a feature no scenario computes is one this comparison is blind
+	// to, and that should surface as a decision rather than as silence.
+	for name, r := range capture.Ranges(sets) {
+		t.Logf("%-18s %d admissible / %d not, range %g..%g", name, r.Scenarios, r.Inadmissible, r.Min, r.Max)
+	}
+}
+
+// An empty corpus must be refused, not silently agreed with.
+//
+// The first version of this test passed a bare t.TempDir(), which has no
+// manifest.json, so LoadManifest failed first and the refusal it is named for
+// was never reached — deleting that refusal entirely left this test green. The
+// manifest is written here so the guard is what actually runs.
+func TestACorpusWithAManifestButNoScenariosIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeManifest(t, dir, 0)
+
+	_, err := capture.LoadCorpusFeatures(dir)
+	if err == nil {
+		t.Fatal("a corpus with no scenario files loaded without error")
+	}
+	if !strings.Contains(err.Error(), "no scenarios") {
+		t.Errorf("refused for the wrong reason, so the empty-corpus guard was not what ran: %v", err)
+	}
+}
+
+// A missing manifest is a different refusal, and both must exist.
+func TestADirectoryWithNoManifestIsRefused(t *testing.T) {
+	if _, err := capture.LoadCorpusFeatures(t.TempDir()); err == nil {
+		t.Fatal("a directory with no manifest loaded without error")
+	}
+}
+
+// A partial corpus is more dangerous than an empty one: it still produces a
+// confident-looking report, and every difference in it is an artefact of the
+// scenarios that are missing. Measured before this guard existed: a directory
+// holding the full manifest and one scenario file yielded four OUTSIDE verdicts
+// and exit 0.
+func TestAPartialCorpusIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeManifest(t, dir, 3)
+	writeScenario(t, dir, "s0")
+
+	_, err := capture.LoadCorpusFeatures(dir)
+	if err == nil {
+		t.Fatal("a corpus with 1 of 3 scenario files loaded without error")
+	}
+	if !strings.Contains(err.Error(), "manifest lists 3") {
+		t.Errorf("the refusal does not say how many scenarios are missing: %v", err)
+	}
+}
+
+// The manifest supplies the table sizes that make `proportion` computable.
+// Dropping that wiring silently turns proportion from 20-admissible to
+// 0-admissible on the real corpus, and nothing noticed.
+func TestTableSizesFromTheManifestReachTheFeatures(t *testing.T) {
+	sets, err := capture.LoadCorpusFeatures(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := capture.Ranges(sets)["proportion"]
+	if r.Scenarios == 0 {
+		t.Fatal("no scenario computed a proportion; the manifest's table sizes are not reaching features.Compute")
+	}
+	if r.Scenarios < 20 {
+		t.Errorf("only %d scenarios computed a proportion; expected at least 20", r.Scenarios)
+	}
+}
+
+// A corpus that loads fewer scenarios than it should must not pass silently.
+func TestTheCorpusLoadsEveryScenarioTheManifestLists(t *testing.T) {
+	manifest, err := corpus.LoadManifest(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sets, err := capture.LoadCorpusFeatures(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sets) != len(manifest.Scenarios) {
+		t.Errorf("loaded %d scenarios, manifest lists %d", len(sets), len(manifest.Scenarios))
+	}
+}
+
+func writeManifest(t *testing.T, dir string, scenarios int) {
+	t.Helper()
+	var m corpus.Manifest
+	m.SchemaVersion = "1"
+	for i := 0; i < scenarios; i++ {
+		m.Scenarios = append(m.Scenarios, corpus.Entry{ScenarioID: fmt.Sprintf("s%d", i)})
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeScenario(t *testing.T, dir, id string) {
+	t.Helper()
+	env := evidence.Envelope{}
+	var buf bytes.Buffer
+	if err := evidence.WriteNDJSON(&buf, []evidence.Envelope{env}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id+".ndjson"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A scenario file that cannot be read must fail the load, not be skipped. A
+// silently skipped file is a partial corpus, and a partial corpus produces
+// differences that are artefacts of what is missing.
+func TestABrokenScenarioFileIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeManifest(t, dir, 2)
+	writeScenario(t, dir, "s0")
+	if err := os.WriteFile(filepath.Join(dir, "s1.ndjson"), []byte("{not json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := capture.LoadCorpusFeatures(dir); err == nil {
+		t.Fatal("a corpus with an unreadable scenario file loaded without error")
+	} else if !strings.Contains(err.Error(), "s1.ndjson") {
+		t.Errorf("the error does not name the file that failed: %v", err)
+	}
+}
