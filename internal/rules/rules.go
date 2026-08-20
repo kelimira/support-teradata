@@ -24,6 +24,7 @@ import (
 	"sort"
 
 	"github.com/kelimira/quell/internal/enrich"
+	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/features"
 )
 
@@ -147,6 +148,11 @@ type Finding struct {
 	// zero from an unresolved denominator.
 	ProportionCoverage float64 `json:"proportion_coverage"`
 
+	// Observed is what the stream carried about the destruction: which
+	// transactions did it, and the span they cover. Facts, not estimates — see
+	// the type's own comment for why that distinction is kept sharp.
+	Observed *Observed `json:"observed,omitempty"`
+
 	// Checks is every discriminator that was considered. Named
 	// benign_patterns_checked in the design: the point is that a suppressed
 	// finding explains itself.
@@ -155,6 +161,20 @@ type Finding struct {
 	// Explanation is one human sentence. Not a template over the checks — a
 	// reader should not have to reconstruct the reasoning from a list.
 	Explanation string `json:"explanation"`
+}
+
+// WithObserved attaches what the stream carried about the destruction.
+//
+// Separate from Evaluate because the rule stage judges a feature SET, which has
+// already discarded the individual transactions. A caller holding the envelopes
+// can supply them; one holding only features cannot, and must not be made to
+// invent them.
+func (f Finding) WithObserved(envelopes []evidence.Envelope) Finding {
+	o := Observe(envelopes)
+	if o.Transactions > 0 {
+		f.Observed = &o
+	}
+	return f
 }
 
 // WithIdentity stamps the finding with its source and a derived id.

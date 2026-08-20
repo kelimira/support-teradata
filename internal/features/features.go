@@ -207,22 +207,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	// slice position would satisfy the first and break the second, which is the
 	// same defect that once made `span` report a negative value on a shuffled
 	// replay. The package's own permutation test catches it, and did.
-	//
-	// Ties break on Commit.Ordinal, not on stability. Two transactions committing
-	// in the same microsecond are common, and a stable sort resolves them by
-	// INPUT order — which is delivery order, exactly what this is avoiding. The
-	// ordinal is intrinsic to the evidence, so the result is the same whichever
-	// way the envelopes arrived.
-	ordered := make([]evidence.Envelope, len(envelopes))
-	copy(ordered, envelopes)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		a, b := ordered[i].CommitTime.Time(), ordered[j].CommitTime.Time()
-		if !a.Equal(b) {
-			return a.Before(b)
-		}
-		return ordered[i].Commit.Ordinal < ordered[j].Commit.Ordinal
-	})
-	envelopes = ordered
+	envelopes = evidence.SortedByCommit(envelopes)
 
 	relations := map[string]struct{}{}
 	days := map[string]struct{}{}

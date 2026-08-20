@@ -1059,10 +1059,21 @@ earns trust after the first false positive. It is also a free test oracle.
 **Built**, as `cmd/quell`: evidence on stdin, a finding on stdout as a report or
 as JSON. Present today: `finding_id`, `ruleset_version`, `feature_version`,
 `source_id`, the per-table array, and `discrimination` with every
-`benign_patterns_checked` entry. Absent and deferred with a reason: `boundary`
-(no estimator is wired, and the fixture that would grade one is broken — #59,
-#60), `evidence_ids` (needs ledger integration), `actor` (M3, needs a live
-connection to sample), `candidate_recovery_point` (M4).
+`benign_patterns_checked` entry. Also present: `evidence_ids`, and an `observed` block carrying the span in which
+destruction was seen.
+
+**That block is deliberately not a boundary, and the distinction is the reason it
+could ship while `boundary` could not.** *Which transactions removed data* is a
+fact — read off the stream, true whatever any discriminator concludes. *Where the
+attack began* is an estimate, and a poor one today: no estimator is wired, and
+both fixtures that would grade one are broken (#60, #67). Reporting the observed
+span gives a recovery operator the xid, the log position and the commit time of
+the first and last destructive transactions, which is most of what they need,
+without dressing a guess as a reading. The report says so in those words rather
+than leaving the misreading available.
+
+Still absent, each deferred with a reason: `boundary` (above), `actor` (M3, needs
+a live connection to sample), `candidate_recovery_point` (M4).
 
 **The per-table array is the part that had to exist rather than being deferred.**
 A window-level aggregate cannot answer "how much of *which* table", and trying to

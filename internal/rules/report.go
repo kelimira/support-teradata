@@ -55,6 +55,17 @@ func Report(f Finding) string {
 		fmt.Fprintln(&b)
 	}
 
+	if o := f.Observed; o != nil {
+		fmt.Fprintf(&b, "  destruction observed in %d transaction(s)\n", o.Transactions)
+		if o.FirstDestructive != nil {
+			fmt.Fprintf(&b, "    first  %s\n", describe(*o.FirstDestructive))
+			fmt.Fprintf(&b, "    last   %s\n", describe(*o.LastDestructive))
+		}
+		// Said plainly, because "the attack started here" is the natural
+		// misreading and it is a claim this cannot support.
+		fmt.Fprintf(&b, "    this is where destruction was SEEN, not where it began — no onset estimate is made\n\n")
+	}
+
 	// Always printed, including when nothing suppressed and including when a
 	// check could not run. A discriminator that appears only when it fires makes
 	// a missing finding indistinguishable from one never generated.
@@ -78,6 +89,23 @@ func Report(f Finding) string {
 		fmt.Fprintln(&b)
 	}
 	return b.String()
+}
+
+func describe(p Point) string {
+	parts := []string{}
+	if p.CommitTime != "" {
+		parts = append(parts, p.CommitTime)
+	}
+	if p.TransactionRef != "" {
+		parts = append(parts, "xid "+p.TransactionRef)
+	}
+	if p.CommitPosition != "" {
+		parts = append(parts, "at "+p.CommitPosition)
+	}
+	if len(parts) == 0 {
+		return "(no position recorded)"
+	}
+	return strings.Join(parts, "  ")
 }
 
 func firstNonEmpty(a, b string) string {

@@ -56,6 +56,7 @@ func main() {
 	}
 
 	finding := rules.EvaluateWithEnrichment(f, collapses, rules.Config{ProportionThreshold: *threshold}).
+		WithObserved(envelopes).
 		WithIdentity(*source)
 
 	if *asJSON {
