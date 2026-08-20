@@ -13,7 +13,7 @@ import (
 // CAPTURE is what each test isolates.
 func authored() map[string]features.Set {
 	base := features.Set{
-		NumericKeys: true, ExtentObserved: true, ProportionKnown: true, ProportionCoverage: 1,
+		KeyShapeKnown: true, KeyShapeCoverage: 1, ProportionKnown: true, ProportionCoverage: 1,
 		Deletes: 10, DistinctSizes: 1,
 	}
 	a, b, mid := base, base, base
@@ -31,8 +31,20 @@ func authored() map[string]features.Set {
 
 func admissibleCapture() features.Set {
 	return features.Set{
-		NumericKeys: true, ExtentObserved: true, ProportionKnown: true, ProportionCoverage: 1,
+		KeyShapeKnown: true, KeyShapeCoverage: 1, ProportionKnown: true, ProportionCoverage: 1,
 		Deletes: 10, DistinctSizes: 1,
+	}
+}
+
+// deletedRelation builds the per-relation record a capture would carry, so a
+// test can withhold key shape for the reason it means to withhold it for. The
+// withheld REASON is derived from these, and reporting the wrong cause is the
+// defect this file exists for.
+func deletedRelation(rel string, numeric, observed bool) features.RelationDestruction {
+	return features.RelationDestruction{
+		Relation: rel, RowsDeleted: 10,
+		KeysNumeric: numeric, ExtentObserved: observed,
+		KeyShapeKnown: numeric && observed,
 	}
 }
 
@@ -89,7 +101,9 @@ func TestAValueBeyondTheCorpusRangeIsAFinding(t *testing.T) {
 // infers the key from the column name.
 func TestAFeatureTheCaptureCouldNotComputeIsNeverScored(t *testing.T) {
 	blind := admissibleCapture()
-	blind.ExtentObserved = false // a deleted relation was never seen another way
+	// The only relation that lost rows was never seen another way.
+	blind.KeyShapeKnown, blind.KeyShapeCoverage = false, 0
+	blind.Destroyed = []features.RelationDestruction{deletedRelation("public.orders", true, false)}
 
 	v := find(t, capture.Compare(blind, authored()), "prefix_extent")
 	if v.Status == capture.Outside || v.Status == capture.Within {
@@ -101,11 +115,43 @@ func TestAFeatureTheCaptureCouldNotComputeIsNeverScored(t *testing.T) {
 	if v.Reason == "" {
 		t.Error("a feature reported as not computable must say why")
 	}
+	if !strings.Contains(v.Reason, "deletion artefact") {
+		t.Errorf("the reason does not name the cause that held: %q", v.Reason)
+	}
 
 	nonNumeric := admissibleCapture()
-	nonNumeric.NumericKeys = false
-	if got := find(t, capture.Compare(nonNumeric, authored()), "key_density"); got.Status != capture.NotComputable {
+	nonNumeric.KeyShapeKnown, nonNumeric.KeyShapeCoverage = false, 0
+	nonNumeric.Destroyed = []features.RelationDestruction{deletedRelation("qw.sessions", false, true)}
+	got := find(t, capture.Compare(nonNumeric, authored()), "key_density")
+	if got.Status != capture.NotComputable {
 		t.Errorf("key_density from non-numeric keys was scored %q", got.Status)
+	}
+	// The two causes are different and must not be reported as one another: an
+	// unordered key is a permanent property of the schema, an unobserved key
+	// range is a property of what else the window contained.
+	if !strings.Contains(got.Reason, "single numeric keys") {
+		t.Errorf("the reason does not name the cause that held: %q", got.Reason)
+	}
+}
+
+// #54. One UUID-keyed relation beside numeric ones must not withhold key shape
+// for the whole capture — that condition is the DEFAULT on a real database, and
+// under it both features were unavailable in every one of the twenty stream
+// captures §8.2.2 reports.
+func TestOneUnorderedRelationDoesNotWithholdKeyShapeForTheCapture(t *testing.T) {
+	mixed := admissibleCapture()
+	mixed.PrefixExtent, mixed.KeyDensity = 0.4, 0.5
+	mixed.KeyShapeKnown, mixed.KeyShapeCoverage = false, 0.5
+	mixed.Destroyed = []features.RelationDestruction{
+		deletedRelation("qw.events", true, true),    // bigserial
+		deletedRelation("qw.sessions", false, true), // uuid
+	}
+
+	for _, name := range []string{"prefix_extent", "key_density"} {
+		v := find(t, capture.Compare(mixed, authored()), name)
+		if v.Status == capture.NotComputable {
+			t.Errorf("%s was withheld from a capture that measured one of two relations: %q", name, v.Reason)
+		}
 	}
 }
 
@@ -128,8 +174,8 @@ func TestAnUnknownDenominatorMakesProportionNotComputable(t *testing.T) {
 // value must not be scored against a range built from nothing.
 func TestACorpusWithNoAdmissibleValueYieldsNoRange(t *testing.T) {
 	blindCorpus := map[string]features.Set{
-		"a": {NumericKeys: false, PrefixExtent: 0.2, Deletes: 1, DistinctSizes: 1},
-		"b": {NumericKeys: false, PrefixExtent: 0.6, Deletes: 1, DistinctSizes: 1},
+		"a": {PrefixExtent: 0.2, Deletes: 1, DistinctSizes: 1},
+		"b": {PrefixExtent: 0.6, Deletes: 1, DistinctSizes: 1},
 	}
 	v := find(t, capture.Compare(admissibleCapture(), blindCorpus), "prefix_extent")
 	if v.Status != capture.NotCovered {
@@ -208,7 +254,9 @@ func TestCountsAreNotCompared(t *testing.T) {
 
 func TestTheReportStatesWhatEachOutcomeMeans(t *testing.T) {
 	c := admissibleCapture()
-	c.DestructiveShare, c.ExtentObserved = 0.9, false
+	c.DestructiveShare = 0.9
+	c.KeyShapeKnown, c.KeyShapeCoverage = false, 0
+	c.Destroyed = []features.RelationDestruction{deletedRelation("public.orders", true, false)}
 
 	report := capture.Report(capture.Compare(c, authored()), authored())
 	for _, want := range []string{
@@ -244,11 +292,12 @@ func TestARunThatComparedNothingSaysSo(t *testing.T) {
 // comparison is not passing on that feature — it is incapable of failing, and
 // reporting that as agreement would be the vacuous pass this whole exercise
 // exists to avoid. Measured on the authored corpus, only destructive_share
-// genuinely spans 0..1; proportion is 0.008..1, prefix_extent 0.002..0.92,
-// key_density 0.115..1 and modal_share 0.111..1 over the 20 scenarios that
-// compute it. An earlier version of this comment named all five.
+// genuinely spans 0..1; proportion is 0.008..1 over 21 scenarios, prefix_extent
+// 0.002..0.92 and key_density 0.115..1 over the 6 that compute them, and
+// modal_share 0.111..1 over 21. An earlier version of this comment named all
+// five.
 func TestASaturatedCorpusRangeIsNotAgreement(t *testing.T) {
-	lo := features.Set{NumericKeys: true, ExtentObserved: true, ProportionKnown: true, ProportionCoverage: 1,
+	lo := features.Set{KeyShapeKnown: true, KeyShapeCoverage: 1, ProportionKnown: true, ProportionCoverage: 1,
 		Deletes: 10, DistinctSizes: 1}
 	hi := lo
 	mid := lo
@@ -309,7 +358,7 @@ func TestARunThatDestroyedNothingCharacterisesNoDestruction(t *testing.T) {
 	// 100 inserts, five transactions, zero deletions — an ordinary benign run.
 	insertsOnly := features.Set{
 		Transactions: 5, Inserts: 100,
-		NumericKeys: true, ProportionKnown: true, ProportionCoverage: 1,
+		ProportionKnown: true, ProportionCoverage: 1,
 	}
 
 	for _, name := range []string{"modal_share", "refill_ratio", "prefix_extent", "key_density"} {
@@ -334,7 +383,7 @@ func TestARunThatDestroyedNothingCharacterisesNoDestruction(t *testing.T) {
 // nothing was deleted at all; reporting the first cause for the second states a
 // fact that does not exist.
 func TestTheWithheldReasonNamesTheConditionThatHeld(t *testing.T) {
-	nothingDestroyed := features.Set{Transactions: 5, Inserts: 100, NumericKeys: true}
+	nothingDestroyed := features.Set{Transactions: 5, Inserts: 100}
 	v := find(t, capture.Compare(nothingDestroyed, authored()), "prefix_extent")
 	if strings.Contains(v.Reason, "never seen another way") {
 		t.Errorf("the reason claims a deleted relation existed when none did: %q", v.Reason)
@@ -405,7 +454,7 @@ func TestARunWithNoChangesHasNoShareOfThem(t *testing.T) {
 func TestATruncateOnlyRunCannotCharacteriseRefillOrKeyShape(t *testing.T) {
 	etl := features.Set{
 		Transactions: 6, Truncates: 6, Inserts: 5053, DistinctSizes: 1,
-		NumericKeys: true, ProportionKnown: true, ProportionCoverage: 1,
+		ProportionKnown: true, ProportionCoverage: 1,
 	}
 
 	for _, name := range []string{"refill_ratio", "prefix_extent", "key_density"} {
@@ -467,7 +516,8 @@ func TestSmallMissesAreNotFlattenedTogether(t *testing.T) {
 
 // A captured value exactly equal to the corpus maximum is inside the range, not
 // outside it. The published verdict `key_density within — 1 vs 0.115..1` is
-// exactly this case.
+// exactly this case, and it is now reachable on live traffic: the stream capture
+// of ben-06 reports key_density 1 against that range (§8.2.2).
 func TestAValueEqualToTheCorpusBoundIsWithin(t *testing.T) {
 	for _, x := range []float64{0.1, 0.5} { // the corpus min and max
 		c := admissibleCapture()

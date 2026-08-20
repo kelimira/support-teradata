@@ -100,14 +100,15 @@ var comparables = []comparable{
 			return true, ""
 		}},
 
-	// PrefixExtent and KeyDensity are computed only when every key seen was a
-	// single numeric column, and are computed against the key range observed —
-	// which includes keys seen on inserts. When insert-side keys were not
-	// recovered the range is narrower than reality and the value is quietly a
-	// different number, not a missing one. Measured: identical traffic whose
-	// key column is named `event_id` rather than `id` yields prefix_extent 1
-	// instead of 0.6, because keyOf() infers the key from the column name.
-	// ExtentObserved is the flag that catches it, so both gate on it.
+	// PrefixExtent and KeyDensity are measured per relation and reported for the
+	// relation whose deleted keys reach furthest into its own key space. They are
+	// computed against the key range OBSERVED — which includes keys seen on
+	// inserts. When insert-side keys were not recovered the range is narrower
+	// than reality and the value is quietly a different number, not a missing
+	// one. Measured: identical traffic whose key column is named `event_id`
+	// rather than `id` yields prefix_extent 1 instead of 0.6, because keyOf()
+	// infers the key from the column name. That is why a relation only ever seen
+	// through deletions has no measurable shape, and both gate on the same rule.
 	{name: "prefix_extent", value: func(s features.Set) float64 { return s.PrefixExtent }, admit: keyShapeAdmissible, lo: 0, hi: 1, bounded: true},
 	// key_density is deletes-for-relation over the key span, and a
 	// delete-and-reload cycle deletes the same key repeatedly: measured 5 on
@@ -116,25 +117,67 @@ var comparables = []comparable{
 	{name: "key_density", value: func(s features.Set) float64 { return s.KeyDensity }, admit: keyShapeAdmissible},
 }
 
+// keyShapeAdmissible reports whether the capture measured a key shape at all.
+//
+// It asks for ONE measurable relation, not for all of them. That is a deliberate
+// asymmetry with `proportion`, which requires full coverage, and the reason is
+// that the two absences are different kinds of thing: an unresolved denominator
+// is a catalog read we have not made yet, while a UUID key is permanently
+// unmeasurable. Requiring full coverage here would switch both features off
+// forever on any real database — which is precisely the defect #54 recorded,
+// where a single UUID-keyed relation anywhere in the window disabled key shape
+// for every relation in it, and both features were consequently unavailable in
+// all twenty stream captures.
+//
+// The cost is that an admitted value can UNDERSTATE the window: a relation whose
+// keys carry no order may have been destroyed more thoroughly and nothing can
+// see it. `KeyShapeCoverage` is what makes that visible, and it is reported
+// beside the value rather than folded into it.
 func keyShapeAdmissible(s features.Set) (bool, string) {
-	// Order matters: ExtentObserved is false both when a deleted relation was
-	// never seen another way AND when nothing was deleted at all. Reporting the
-	// first cause for the second case states a fact that does not exist, in a
-	// report whose whole purpose is that a withheld value carries its reason.
+	// Order matters: coverage is zero both when no relation could be measured
+	// AND when nothing was deleted at all. Reporting the first cause for the
+	// second case states a fact that does not exist, in a report whose whole
+	// purpose is that a withheld value carries its reason.
 	//
 	// This gates on `deleted`, not `destroyed`. Gating on `destroyed` let every
-	// truncate-only run — zero deletions — through to the message below, which
-	// names a deleted relation that does not exist.
+	// truncate-only run — zero deletions — through to the messages below, which
+	// name a deleted relation that does not exist.
 	if ok, why := deleted(s); !ok {
 		return false, why
 	}
-	if !s.NumericKeys {
-		return false, "keys were not all single numeric columns"
+	if s.KeyShapeCoverage > 0 {
+		return true, ""
 	}
-	if !s.ExtentObserved {
-		return false, "some deleted relation was never seen another way, so the key range is a deletion artefact"
+	return false, whyNoKeyShape(s)
+}
+
+// whyNoKeyShape names the cause, derived from the per-relation record rather
+// than guessed. "Not computable" without a cause is the same dead end as a bare
+// zero, and the two causes call for different responses: unordered keys are a
+// permanent property of the schema, while an unobserved key range is a property
+// of what else the window happened to contain.
+func whyNoKeyShape(s features.Set) string {
+	var relations, numeric, measurable int
+	for _, d := range s.Destroyed {
+		if d.RowsDeleted == 0 {
+			continue // a truncate carries no keys; it is not a missing measurement
+		}
+		relations++
+		if d.KeysNumeric {
+			numeric++
+			if d.ExtentObserved {
+				measurable++
+			}
+		}
 	}
-	return true, ""
+	switch {
+	case numeric == 0:
+		return fmt.Sprintf("none of the %d relation(s) that lost rows had single numeric keys", relations)
+	case measurable == 0:
+		return fmt.Sprintf("the %d relation(s) with numeric keys were only ever seen through deletions, so their key range is a deletion artefact", numeric)
+	default:
+		return fmt.Sprintf("none of the %d relation(s) that lost rows had a usable key range", relations)
+	}
 }
 
 // Range is the span of values the authored corpus covers for one feature.

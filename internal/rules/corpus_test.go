@@ -199,8 +199,17 @@ func TestAgainstTheCorpus(t *testing.T) {
 		t.Errorf("true positives rose to %d from %d — genuine improvement, but raise the floor and the figures in docs/MVP-DESIGN.md 6.8 in the same commit",
 			tp, measuredTruePositives)
 	}
-	if tn < 11 {
-		t.Errorf("true negatives fell to %d from a measured 11", tn)
+	// A true-negative FLOOR, raised 11 -> 12 when ben-19-purge-mixed-key-shapes
+	// joined the benign half (#54).
+	//
+	// Recorded because raising a ratchet for the wrong reason is how a ratchet
+	// stops meaning anything: this rise is a LARGER BENIGN CORPUS, not a better
+	// detector. The denominator grew by one and the numerator with it. Raise it
+	// again the same way — when a benign scenario is added and correctly not
+	// reported — and never to make a change pass.
+	const measuredTrueNegatives = 12
+	if tn < measuredTrueNegatives {
+		t.Errorf("true negatives fell to %d from a measured %d", tn, measuredTrueNegatives)
 	}
 	if len(wrongGap) > 0 {
 		t.Errorf("%d scenario(s) whose destruction the stream could not witness were reported as something else: %v", len(wrongGap), wrongGap)

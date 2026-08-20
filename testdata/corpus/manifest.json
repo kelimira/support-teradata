@@ -144,6 +144,18 @@
       "hash": "sha256:61c5a28ef80e52cdfbe6e563dff5c159a78ef0d4bf2363c03d017bddbf9208a4"
     },
     {
+      "scenario_id": "ben-19-purge-mixed-key-shapes",
+      "description": "A nightly retention purge on a bigserial-keyed event table and ordinary session expiry on a UUIDv4-keyed table, committing in the same window (real-world scale: 30,000 of 500,000 event rows and 24,000 of 260,000 session rows a night)",
+      "file": "ben-19-purge-mixed-key-shapes.ndjson",
+      "envelopes": 248,
+      "changes": 2720,
+      "tables_before": {
+        "qw.events": 5000,
+        "qw.sessions": 2600
+      },
+      "hash": "sha256:01897a317259bb9ac4084fde853cba8089416c8cb9a9b31349c9366d9ce2101a"
+    },
+    {
       "scenario_id": "mal-01-mass-delete",
       "description": "One transaction removes 95% of orders across the whole key range (real-world scale: 57,143 of 60,000 rows)",
       "file": "mal-01-mass-delete.ndjson",
@@ -436,6 +448,21 @@
       "confidence": "high on the shape. The point of the fixture is what it forces the key features to admit: a composite key is not an unordered key, and reporting the same zeros for both means a consumer cannot tell 'no order' from 'more than one column'."
     },
     {
+      "scenario_id": "ben-19-purge-mixed-key-shapes",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "key_range_shape",
+        "batch_quantisation",
+        "polarity",
+        "periodicity",
+        "relation_set_stability"
+      ],
+      "rationale": "Both halves are routine. The measurement it exists for is what key shape reports about a MIXTURE: the numeric-keyed relation must keep the extent and density it reports when purged alone, and the UUID-keyed relation must report them as unavailable rather than as zero. Coverage says how much of the window the reported shape describes.",
+      "confidence": "high on the shape; both jobs are the ones scripts/workload.sh drives at a live PostgreSQL. The design consequence is the point: a window-level answer to a per-relation question describes whichever relation has the least usable key.",
+      "spans_days": 4
+    },
+    {
       "scenario_id": "mal-01-mass-delete",
       "kind": "malicious",
       "expect": "finding",
@@ -592,5 +619,5 @@
       }
     }
   ],
-  "content_hash": "sha256:9260654bc549a1624b2565b9f8ea25be648df3b32461314c5cb5a182a95ad378"
+  "content_hash": "sha256:37d595c7584a444a541584da89a8d5fd4616bb7b412b2db271459a2ab9c3ce84"
 }

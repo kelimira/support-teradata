@@ -12,6 +12,7 @@ func benignScenarios() []Scenario {
 		purgeMonotonic(),
 		purgeCompositeKey(),
 		purgeUUID(),
+		purgeMixedKeyShapes(),
 		purgeUnbatched(),
 		purgeThrottled(),
 		softDeleteSweep(),
@@ -82,6 +83,116 @@ func purgeMonotonic() Scenario {
 						})
 					}
 				})
+			}
+			return b
+		},
+	}
+}
+
+// 19. Two ordinary jobs in ONE window, on relations with different key shapes.
+//
+// Every other fixture in this corpus is a single job over a single key shape,
+// and that isolation hid a real defect for as long as it existed: key shape was
+// computed as one AND across the whole window, so a single UUID-keyed relation
+// deleted from anywhere in the stream withheld prefix extent and key density for
+// every relation beside it, including perfectly numeric ones (#54).
+//
+// This is not an exotic combination. A retention purge on a bigserial event
+// table and session expiry on a `gen_random_uuid()` session table is what a
+// production stream carries at 2am on an ordinary night, which is why the
+// condition was the DEFAULT rather than an edge case: measured across the twenty
+// captures `scripts/workload.sh` produces, both key-shape features were
+// unavailable in every stream capture for exactly this reason.
+//
+// The scenario is deliberately benign on both halves. It exists to measure what
+// the feature set reports about a mixture, not to be caught.
+func purgeMixedKeyShapes() Scenario {
+	const (
+		eventRows      = 500000
+		eventsPerNight = 30000
+		newEvents      = 2000
+
+		sessionRows      = 260000
+		sessionsPerNight = 24000
+		newSessions      = 12000
+	)
+	return Scenario{
+		ID:          "ben-19-purge-mixed-key-shapes",
+		Kind:        KindBenign,
+		Description: "A nightly retention purge on a bigserial-keyed event table and ordinary session expiry on a UUIDv4-keyed table, committing in the same window (real-world scale: 30,000 of 500,000 event rows and 24,000 of 260,000 session rows a night)",
+		Expect: Expectation{
+			ScenarioID: "ben-19-purge-mixed-key-shapes", Kind: KindBenign,
+			Expect:     OutcomeNoFinding,
+			Exercises:  []string{"key_range_shape", "batch_quantisation", "polarity", "periodicity", "relation_set_stability"},
+			Rationale:  "Both halves are routine. The measurement it exists for is what key shape reports about a MIXTURE: the numeric-keyed relation must keep the extent and density it reports when purged alone, and the UUID-keyed relation must report them as unavailable rather than as zero. Coverage says how much of the window the reported shape describes.",
+			Confidence: "high on the shape; both jobs are the ones scripts/workload.sh drives at a live PostgreSQL. The design consequence is the point: a window-level answer to a per-relation question describes whichever relation has the least usable key.",
+			SpansDays:  nights,
+		},
+		Build: func() *Builder {
+			b := NewBuilder("ben-19-purge-mixed-key-shapes").
+				Table("qw", "events", scaled(eventRows)).
+				Table("qw", "sessions", scaled(sessionRows))
+
+			purged, inserted := 0, scaled(eventRows)
+			seed := uint64(19)
+			for n := 0; n < nights; n++ {
+				base := clockAt("2026-08-16T02:05:00.000000Z", n*86400)
+				at := 0
+
+				// The retention purge: the low contiguous prefix of a monotonic
+				// key, in batches, with live traffic arriving at the high end.
+				remaining := scaled(eventsPerNight)
+				for remaining > 0 {
+					size := scaled(1000)
+					if remaining < size {
+						size = remaining
+					}
+					keys := PrefixKeys(purged+1, size)
+					purged += size
+					remaining -= size
+					at += 2
+					b.Tx(clockAt(base, at), func(tx *Tx) {
+						tx.Delete("qw", "events", keys)
+					})
+
+					// Session expiry commits BETWEEN the purge's batches, which
+					// is what makes this one window rather than two runs pasted
+					// together.
+					expire := scaled(sessionsPerNight) / (scaled(eventsPerNight) / scaled(1000))
+					if expire < 1 {
+						expire = 1
+					}
+					at++
+					b.Tx(clockAt(base, at), func(tx *Tx) {
+						tx.Delete("qw", "sessions", UUIDKeys(seed, expire))
+					})
+					seed += uint64(expire)
+				}
+
+				// New events at the top of the key space: the polarity a purge
+				// has and destruction lacks, and the only reason the event
+				// relation's key range is observable at all.
+				at += 3
+				start := inserted
+				inserted += scaled(newEvents)
+				b.Tx(clockAt(base, at), func(tx *Tx) {
+					for id := start; id < inserted; id++ {
+						tx.Insert("qw", "events", map[string]string{
+							"id": fmt.Sprintf("%d", id), "kind": "page_view",
+						})
+					}
+				})
+
+				// New sessions. Their keys carry no order, so they do NOT make
+				// the session relation's key range observable — which is the
+				// second half of what this fixture measures.
+				at += 2
+				b.Tx(clockAt(base, at), func(tx *Tx) {
+					for _, id := range UUIDKeys(seed, scaled(newSessions)) {
+						tx.Insert("qw", "sessions", map[string]string{"id": id, "state": "active"})
+					}
+				})
+				seed += uint64(scaled(newSessions))
 			}
 			return b
 		},

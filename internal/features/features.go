@@ -103,24 +103,73 @@ type Set struct {
 	ModalShare     float64 `json:"modal_share"`
 	DistinctSizes  int     `json:"distinct_sizes"`
 
-	// Key shape. Assumption: keys are numeric and ordered. NumericKeys records
-	// whether that held, because on a UUID key neither of the next two means
-	// anything — which is the whole reason ben-07 exists.
-	NumericKeys bool `json:"numeric_keys"`
-
-	// CompositeKeys records that at least one relation was keyed on more than
-	// one column.
+	// CompositeKeys records that at least one relation the window touched was
+	// keyed on more than one column.
 	//
-	// Without it, a composite key reported exactly what a UUID key reports —
-	// numeric_keys false, extent and density zero — and those zeros were
+	// Without it, a composite key reported exactly what a UUID key reports — no
+	// usable numeric key, extent and density zero — and those zeros were
 	// documented as meaning "the keys carry no order". For a composite key they
 	// mean the opposite: the keys may be perfectly ordered and this code cannot
 	// say which column orders them. Composite keys are the norm on partitioned
 	// and multi-tenant tables, so conflating the two was a live misreading, not
 	// a hypothetical one.
-	CompositeKeys bool    `json:"composite_keys"`
-	PrefixExtent  float64 `json:"prefix_extent"`
-	KeyDensity    float64 `json:"key_density"`
+	//
+	// It stays a window-level OR because "at least one" cannot be diluted by
+	// company: adding relations can only make it true, never false. That is the
+	// property the two key-shape numbers below did NOT have, which is what #54
+	// was about.
+	CompositeKeys bool `json:"composite_keys"`
+
+	// Key shape. Whether a relation's keys carry usable order is a property of
+	// THAT RELATION, so the measurement lives per relation in Destroyed[] and
+	// these three fields are an aggregate over it.
+	//
+	// It was previously a single window-level AND — `sawNumeric &&
+	// !sawNonNumeric && !sawComposite` — so one UUID or composite key anywhere
+	// in the stream disabled both numbers for every relation in it, including
+	// perfectly numeric ones. Measured (#54): the same purge over a numeric-keyed
+	// relation computes an extent of 0.283 alone and nothing at all once a
+	// UUID-keyed relation is deleted from in the same window. Every real database
+	// has a UUID or composite key somewhere, so that condition was the default
+	// rather than an edge case.
+	//
+	// AGGREGATION, stated because an undocumented one is how `proportion` ended
+	// up describing the wrong relation: PrefixExtent and KeyDensity are the
+	// shape of ONE relation — the relation whose deleted keys reach FURTHEST
+	// into its own key space, ties broken by relation name so the choice is
+	// deterministic. KeyShapeRelation names it.
+	//
+	// The maximum, for the same reason `proportion` takes a maximum: a mean lets
+	// a low-extent purge of one relation dilute a total deletion of another, and
+	// this package has twice found that exact dilution to be a defect. And BOTH
+	// numbers come from that ONE relation rather than each being maximised
+	// separately, so the report can never pair one table's extent with another
+	// table's density.
+	KeyShapeRelation string  `json:"key_shape_relation,omitempty"`
+	PrefixExtent     float64 `json:"prefix_extent"`
+	KeyDensity       float64 `json:"key_density"`
+
+	// KeyShapeKnown is true only when EVERY relation that lost rows to a DELETE
+	// had a measurable key shape, and KeyShapeCoverage is the share that did.
+	// Same pattern, and the same reasoning, as ProportionKnown/Coverage.
+	//
+	// The denominator is relations that lost rows to a DELETE, not every
+	// destroyed relation. A TRUNCATE carries no keys, so key shape is not a
+	// question that can be asked of it; counting truncated relations against the
+	// coverage would permanently cap every ETL reload below 1 for a reason that
+	// says nothing about the keys. §8.2.2 records what happened the last time
+	// "destroyed" and "deleted" shared one predicate.
+	//
+	// A consumer may use these numbers when coverage is above zero — unlike
+	// proportion, which requires full coverage. The two cases are not
+	// symmetrical: an unresolved denominator is a missing catalog read and can be
+	// fixed, whereas a UUID key is permanently unmeasurable, so requiring full
+	// coverage would switch the feature off forever on any real database. The
+	// price is that the value can UNDERSTATE — a relation whose keys carry no
+	// order might have been destroyed more thoroughly and there is no way to see
+	// it — and KeyShapeCoverage is what makes that understatement visible.
+	KeyShapeKnown    bool    `json:"key_shape_known"`
+	KeyShapeCoverage float64 `json:"key_shape_coverage"`
 
 	// RefillRatio is how much of what was DELETED came back, per relation. A
 	// true ratio: a handful of decoy rows scores near zero against a large
@@ -186,6 +235,34 @@ type RelationDestruction struct {
 	// destruction. Per-relation, because a reload of one relation says nothing
 	// about another — a window-level answer let a decoy INSERT veto a finding.
 	Refilled bool `json:"refilled"`
+
+	// KeysNumeric is whether EVERY key seen for this relation was a single
+	// numeric column, and KeysComposite whether any was keyed on more than one.
+	// The three states are distinct and must stay so: numeric, composite, and
+	// single-column-but-unordered are three different reasons a key-shape
+	// number does or does not exist.
+	KeysNumeric   bool `json:"keys_numeric"`
+	KeysComposite bool `json:"keys_composite"`
+
+	// ExtentObserved is whether this relation's key space was seen through
+	// something other than a deletion. Prefix extent compares the highest
+	// deleted key against the highest key known for the relation, so when a job
+	// only ever deletes those are the same number and an extent of 1 is an
+	// artefact of never having looked.
+	ExtentObserved bool `json:"extent_observed"`
+
+	// KeyShapeKnown says whether PrefixExtent and KeyDensity below are evidence.
+	// When it is false they are ZERO AND MEANINGLESS, exactly as TableSize is
+	// when SizeKnown is false, and the two must never be collapsed: zero extent
+	// is the answer this design gives to destruction, so scoring an absent
+	// measurement as zero reports routine work as an attack.
+	KeyShapeKnown bool `json:"key_shape_known"`
+
+	// PrefixExtent is the highest deleted key as a fraction of the highest key
+	// this relation is known to reach. KeyDensity is the deleted rows over the
+	// span of deleted keys. Meaningful only when KeyShapeKnown.
+	PrefixExtent float64 `json:"prefix_extent"`
+	KeyDensity   float64 `json:"key_density"`
 }
 
 // Compute derives the feature set from committed transactions.
@@ -227,10 +304,16 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	minKey := map[string]int64{}
 	maxKey := map[string]int64{}
 	maxSeen := map[string]int64{}
-	sawNonNumeric := false
-	sawNumeric := false
-	sawComposite := false
 	nonDeleteKeys := map[string]struct{}{}
+
+	// Which key shapes each relation was seen with, PER RELATION. Held as three
+	// separate maps rather than one verdict because the three cases have three
+	// different consequences, and because a window-level AND over them is the
+	// defect #54 records: one UUID-keyed relation used to disable key shape for
+	// every numeric-keyed relation beside it.
+	sawNumeric := map[string]bool{}
+	sawNonNumeric := map[string]bool{}
+	sawComposite := map[string]bool{}
 
 	var sizes []int
 	var changes int
@@ -267,7 +350,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 			// deletion against keys the relation is known to reach — including
 			// keys only ever seen on inserts.
 			if k, ok := numericKey(c.Key); ok {
-				sawNumeric = true
+				sawNumeric[rel] = true
 				if cur, seen := maxSeen[rel]; !seen || k > cur {
 					maxSeen[rel] = k
 				}
@@ -283,9 +366,9 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 					}
 				}
 			} else if len(c.Key) > 1 {
-				sawComposite = true
+				sawComposite[rel] = true
 			} else if len(c.Key) > 0 {
-				sawNonNumeric = true
+				sawNonNumeric[rel] = true
 			}
 		}
 		if destructiveHere > 0 {
@@ -311,11 +394,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 			s.MaxDestructive = n
 		}
 	}
-	s.CompositeKeys = sawComposite
-	s.NumericKeys = sawNumeric && !sawNonNumeric && !sawComposite
-	if s.NumericKeys {
-		s.PrefixExtent, s.KeyDensity = keyShape(minKey, maxKey, maxSeen, deletedPerRelation)
-	}
+	s.CompositeKeys = len(sawComposite) > 0
 	s.RefillRatio = refill(deletedPerRelation, insertedAfterDestruction)
 	s.RefillAfterTruncate = refillAfterTruncate(truncatedPerRelation, insertedAfterDestruction)
 
@@ -341,6 +420,15 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 			Truncated:   truncatedPerRelation[rel],
 			Refilled:    !unrefilledSet[rel],
 		}
+
+		d.KeysComposite = sawComposite[rel]
+		d.KeysNumeric = sawNumeric[rel] && !sawNonNumeric[rel] && !sawComposite[rel]
+		_, d.ExtentObserved = nonDeleteKeys[rel]
+		if d.RowsDeleted > 0 && d.KeysNumeric && d.ExtentObserved {
+			d.PrefixExtent, d.KeyDensity, d.KeyShapeKnown = relationKeyShape(
+				minKey, maxKey, maxSeen, rel, d.RowsDeleted)
+		}
+
 		if size, ok := tables[rel]; ok && size > 0 {
 			d.TableSize, d.SizeKnown = size, true
 			switch {
@@ -357,9 +445,16 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		s.Destroyed = append(s.Destroyed, d)
 	}
 	s.Proportion, s.ProportionKnown, s.ProportionCoverage = proportion(deletedPerRelation, truncatedPerRelation, tables)
+	s.KeyShapeRelation, s.PrefixExtent, s.KeyDensity, s.KeyShapeKnown, s.KeyShapeCoverage = aggregateKeyShape(s.Destroyed)
 
 	// Every deleted relation must have been observed some other way, or the
 	// extent of at least one of them is a deletion artefact.
+	//
+	// This stays a window-level AND, and it is now DESCRIPTIVE rather than a
+	// gate: the same per-relation flag lives on each RelationDestruction, and
+	// key shape is withheld per relation there. A consumer that gated key shape
+	// on this field would reintroduce #54 in the other half of the predicate —
+	// one delete-only relation would suppress the shape of every observed one.
 	s.ExtentObserved = len(deletedPerRelation) > 0
 	for rel := range deletedPerRelation {
 		if _, seen := nonDeleteKeys[rel]; !seen {
@@ -416,29 +511,70 @@ func quantisation(sizes []int) (modal int, share float64, distinct int) {
 	return modal, round(float64(best) / float64(len(sizes))), len(counts)
 }
 
-// keyShape reports prefix extent and density, averaged over relations that were
-// deleted from.
+// relationKeyShape reports ONE relation's prefix extent and density, and whether
+// they could be measured at all.
 //
 // Prefix extent is the measure the corpus showed to matter: density does not
 // separate a nightly purge from a total deletion, because a purge removing a
 // contiguous block and a deletion removing nearly everything both approach one.
 // Where the deleted keys sit relative to the relation's own extent does
 // separate them.
-func keyShape(minKey, maxKey, maxSeen map[string]int64, deleted map[string]int) (extent, density float64) {
-	var extents, densities []float64
-	for rel, n := range deleted {
-		lo, okLo := minKey[rel]
-		hi, okHi := maxKey[rel]
-		top, okTop := maxSeen[rel]
-		if !okLo || !okHi || !okTop || top <= 0 {
+//
+// The third return is not a convenience. Absent is not zero here: zero extent is
+// the value this design reads as destruction, so a relation whose keys could not
+// be measured must report unavailable or a routine purge is scored as an attack.
+// That mistake has been made in this package four times.
+func relationKeyShape(minKey, maxKey, maxSeen map[string]int64, rel string, deleted int) (extent, density float64, known bool) {
+	lo, okLo := minKey[rel]
+	hi, okHi := maxKey[rel]
+	top, okTop := maxSeen[rel]
+	if !okLo || !okHi || !okTop || top <= 0 {
+		return 0, 0, false
+	}
+	span := hi - lo + 1
+	if span <= 0 {
+		return 0, 0, false
+	}
+	return round(float64(hi) / float64(top)), round(float64(deleted) / float64(span)), true
+}
+
+// aggregateKeyShape reduces the per-relation shapes to the window's answer.
+//
+// It reports the shape of the relation whose deleted keys reach FURTHEST into
+// its own key space — a maximum, for the reason `proportion` takes one: a mean
+// lets a low-extent purge of one relation dilute a total deletion of another,
+// and adding an unrelated relation to a window would change the number for the
+// relation that was actually attacked. Ties are broken by relation name, which
+// is the order `destroyed` arrives in, so the choice never depends on map
+// iteration.
+//
+// Both numbers come from the SAME relation. Maximising them independently would
+// let a report pair one table's extent with another table's density, which is
+// the shape of the defect that made `proportion` describe the wrong relation.
+//
+// The denominator for coverage is relations that lost rows to a DELETE. A
+// truncated relation carries no keys, so key shape is not a question that can be
+// asked of it, and counting it would report a missing measurement that was never
+// possible.
+func aggregateKeyShape(destroyed []RelationDestruction) (rel string, extent, density float64, known bool, coverage float64) {
+	deletedFrom, measured := 0, 0
+	for _, d := range destroyed {
+		if d.RowsDeleted == 0 {
 			continue
 		}
-		extents = append(extents, float64(hi)/float64(top))
-		if span := hi - lo + 1; span > 0 {
-			densities = append(densities, float64(n)/float64(span))
+		deletedFrom++
+		if !d.KeyShapeKnown {
+			continue
 		}
+		if measured == 0 || d.PrefixExtent > extent {
+			rel, extent, density = d.Relation, d.PrefixExtent, d.KeyDensity
+		}
+		measured++
 	}
-	return round(mean(extents)), round(mean(densities))
+	if deletedFrom == 0 {
+		return "", 0, 0, false, 0
+	}
+	return rel, extent, density, measured == deletedFrom, round(float64(measured) / float64(deletedFrom))
 }
 
 // refill reports how much of what was removed came back, per relation.
@@ -653,17 +789,6 @@ func medianGap(envelopes []evidence.Envelope) float64 {
 	}
 	sort.Float64s(gaps)
 	return round(gaps[len(gaps)/2])
-}
-
-func mean(xs []float64) float64 {
-	if len(xs) == 0 {
-		return 0
-	}
-	var sum float64
-	for _, x := range xs {
-		sum += x
-	}
-	return sum / float64(len(xs))
 }
 
 // round keeps three decimals so the report is byte-stable across platforms and

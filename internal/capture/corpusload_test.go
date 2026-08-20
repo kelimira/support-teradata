@@ -33,6 +33,48 @@ func TestTheAuthoredCorpusLoadsAndCoversFeatures(t *testing.T) {
 	}
 }
 
+// The corpus ranges docs/MVP-DESIGN.md §8.2.2 publishes, pinned.
+//
+// This project's most recurrent failure is a published measured number that has
+// quietly stopped being true, and until this test existed NOTHING asserted these
+// figures: a mutation that computed key shape without an observed key range —
+// which changes what four of these six ranges describe — left the entire suite
+// green while moving `prefix_extent` from 0.002..0.92 to 0.002..1 across 16
+// scenarios instead of 6.
+//
+// A number here moving is not a failure to fix by editing this table. It means a
+// figure the design publishes has changed, and the design changes with it, in the
+// same commit.
+func TestThePublishedCorpusRangesHold(t *testing.T) {
+	sets, err := capture.LoadCorpusFeatures(corpusDir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	want := map[string]capture.Range{
+		"destructive_share": {Min: 0, Max: 1, Scenarios: 24, Inadmissible: 0},
+		"modal_share":       {Min: 0.111, Max: 1, Scenarios: 21, Inadmissible: 3},
+		"refill_ratio":      {Min: 0, Max: 1, Scenarios: 18, Inadmissible: 6},
+		"proportion":        {Min: 0.008, Max: 1, Scenarios: 21, Inadmissible: 3},
+		"prefix_extent":     {Min: 0.002, Max: 0.92, Scenarios: 6, Inadmissible: 18},
+		"key_density":       {Min: 0.115, Max: 1, Scenarios: 6, Inadmissible: 18},
+	}
+	got := capture.Ranges(sets)
+	if len(got) != len(want) {
+		t.Errorf("the comparison covers %d features, the published table names %d", len(got), len(want))
+	}
+	for name, w := range want {
+		g, ok := got[name]
+		if !ok {
+			t.Errorf("%s is no longer compared at all", name)
+			continue
+		}
+		if g.Min != w.Min || g.Max != w.Max || g.Scenarios != w.Scenarios || g.Inadmissible != w.Inadmissible {
+			t.Errorf("%s is %g..%g over %d scenarios (%d inadmissible); §8.2.2 publishes %g..%g over %d (%d inadmissible)",
+				name, g.Min, g.Max, g.Scenarios, g.Inadmissible, w.Min, w.Max, w.Scenarios, w.Inadmissible)
+		}
+	}
+}
+
 // An empty corpus must be refused, not silently agreed with.
 //
 // The first version of this test passed a bare t.TempDir(), which has no

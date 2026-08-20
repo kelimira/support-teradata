@@ -625,18 +625,95 @@ is not, all of which produce the shape assigned to destruction:
 Key-range shape stays as a feature, demoted. It is real evidence when the
 assumption holds and it must not be weighted as though it always does.
 
-**And density alone does not separate it.** Measured on the generated corpus:
-the nightly purge in `ben-06` deletes 972 contiguous keys at density 1.000, and
-the mass deletion in `mal-01` deletes 572 keys at density 0.953. Those are
+**And density alone does not separate it.** As streams, `ben-06` deletes 972
+contiguous keys of a relation reaching 3,400 and `mal-01` deletes 572 keys
+spanning 1 to 600 of a relation reaching 600 — densities of 1.000 and 0.953,
 almost the same number. What separates them is where the deleted keys sit
-relative to the table's extent: the purge takes keys 1 to 972 of a table
-reaching 3,400, while the deletion takes 1 to 600 of a table reaching 600.
+relative to the relation's extent.
+
+**Both of `mal-01`'s numbers are now withheld rather than reported**, and the
+reason is the second half of the same argument: nothing in that scenario ever
+touches `public.orders` except the deletion itself, so "a relation reaching 600"
+is a statement about what was deleted, not about the relation. An extent of 1
+computed that way is an artefact of never having looked. That was already true
+when the figures above were published; what changed is that the feature now says
+so per relation instead of leaving a consumer to check a window-level flag.
 
 So the feature is **prefix extent** — the highest deleted key as a fraction of
-the highest key in the table — not density and not span. Span reports
-whole-key-range for a scattered benign sweep; density reports nearly one for
-both a purge and a full deletion. This was found by generating the corpus and
-measuring it, before any discriminator existed to be wrong.
+the highest key the relation is *known to reach* — not density and not span. Span
+reports whole-key-range for a scattered benign sweep; density reports nearly one
+for both a purge and a full deletion. Measured across the scenarios that can
+compute it today, density runs 0.115 to 1 with benign and malicious on both sides
+of every value, so the conclusion survives the correction. This was found by
+generating the corpus and measuring it, before any discriminator existed to be
+wrong.
+
+#### Key shape is a property of a relation, not of a window
+
+Key shape was computed as one AND across the whole window —
+`sawNumeric && !sawNonNumeric && !sawComposite` — so a single UUID or composite
+key anywhere in the stream withheld prefix extent and key density for **every**
+relation in it, including perfectly numeric ones.
+
+Measured (#54), on captures from a live PostgreSQL:
+
+```text
+                                    prefix_extent  key_density  withheld because
+
+qw.events purge, job alone              withheld     withheld   its key range was never
+                                                                observed: nothing but the
+                                                                deletion touched it
+
+qw.events purge, live stream            withheld     withheld   "keys were not all single
+  BEFORE                                                        numeric columns" -- the
+                                                                background expires sessions
+                                                                from a uuid-keyed table
+
+qw.events purge, live stream               0.06            1    nothing; qw.events keeps its
+  AFTER                                                          own shape, qw.sessions
+                                                                reports unavailable
+```
+
+The purged relation is identical in all three. Only the company it kept changed,
+and every real database has a UUID or composite key somewhere — so in production
+that condition was the default rather than an edge case, and both features were
+consequently unavailable in **all twenty** captures §8.2.2 reports.
+
+**The decision, and it is a decision rather than a fix.** Key shape becomes a
+per-relation property, alongside the per-relation destruction record the design
+already specifies for the same reason (§6.6): a window-level aggregate makes a
+finding say things about one table that are true of another. Each destroyed
+relation carries whether its keys were single and numeric, whether they were
+composite, whether its key range was observed through anything but a deletion,
+and — only if all of that holds — its extent and density. **A relation that
+cannot be measured reports unavailable, never zero.** Zero extent is the answer
+this design reads as destruction, so scoring an absence as zero turns a routine
+purge into an attack.
+
+**The window-level aggregation, stated because an undocumented one is how
+`proportion` came to describe the wrong relation.** `prefix_extent` and
+`key_density` are the shape of **one** relation: the one whose deleted keys reach
+furthest into its own key space, ties broken by relation name. A maximum, for the
+same reason `proportion` takes one — a mean lets a shallow purge of one relation
+dilute a total deletion of another, and adding an unrelated relation to a window
+would move the number for the relation that was actually attacked. Both numbers
+come from that one relation rather than each being maximised separately, so a
+report can never pair one table's extent with another table's density.
+
+`key_shape_coverage` is the share of relations that lost rows whose shape could be
+measured, and `key_shape_known` is true only when every one of them could. The
+denominator counts relations that lost rows to a DELETE: a truncate carries no
+keys, so key shape is not a question that can be asked of it.
+
+**A consumer may use the value at any coverage above zero**, which is deliberately
+weaker than `proportion`, which requires full coverage. The two absences are
+different kinds of thing: an unresolved denominator is a catalog read we have not
+made, while a UUID key is permanently unmeasurable, so requiring full coverage
+here would switch both features off forever on every real database — which is the
+defect this section records. The price is that the value can **understate**: a
+relation whose keys carry no order may have been destroyed more thoroughly, and
+nothing can see it. Coverage is what makes that visible, and it is reported beside
+the value rather than folded into it.
 
 #### Refill is two features, because one of them cannot be a ratio
 
@@ -716,10 +793,17 @@ measurement over the corpus's chosen window. The conclusion was drawn from a
 measurement that excluded the one feature immune to the problem being measured.
 
 Two smaller claims in that section were also false: *"every within-run feature
-agrees"* (`key_density` differs 1.000 against 0.953, and `modal_size` 2000
-against 572, which the comparison did not even include), and the risky-pair
+agrees"* (`modal_size` 2000 against 572, which the comparison did not even
+include, and at the time `key_density` 1.000 against 0.953), and the risky-pair
 rationale *"volumetrically identical by construction"* — 2,000 rows of 20,000
 against 572 of 600.
+
+The `key_density` half of that is no longer reproducible and the reason is worth
+recording rather than deleting: neither scenario ever observes its relation
+through anything but the deletion, so both now withhold key shape entirely
+(§6.4). `modal_size` and `max_destructive` carry the point on their own — 2000
+against 572, threefold — so the correction stands on evidence the code still
+produces.
 
 **What survives.** Prefix extent still does not separate them, for the reason
 originally given: a job that only deletes never reveals how far its relation's
@@ -781,6 +865,14 @@ applicable** — with the not-applicable state gated on an observed test of
 whether keys are numeric and ordered. It is now measured rather than argued,
 which is why it is being adopted rather than assumed.
 
+The two zeros are now accompanied by the state that makes them readable:
+`ben-07`'s single destroyed relation carries `keys_numeric: false` and
+`key_shape_known: false`, and the window reports `key_shape_coverage: 0`. The
+separation report will not compare either number against a scenario that measured
+one, because a difference against zero ranks as the strongest signal available
+there and "we could not measure this" is not a finding. What the pair separates on
+instead is availability itself, which is the honest form of the same claim.
+
 ### 6.4.2 Three sources of normal, and the cheapest one is asking
 
 The separation report measured that a benign unbatched purge and a mass
@@ -820,6 +912,11 @@ numeric keys, extent and density zero — and §6.4.1 documents those zeros as
 meaning the keys carry no order. For a composite key they mean the opposite: the
 keys may be perfectly ordered, and the feature cannot say which column orders
 them.
+
+The distinction is now recorded per relation as well as per window: each
+destroyed relation carries `keys_numeric` and `keys_composite` separately, so a
+window containing one of each does not collapse into a single verdict about
+whichever relation had the least usable key.
 
 `composite_keys` now separates the two cases. It does not make the key features
 computable on a composite key; it makes the reason they are unavailable
@@ -962,13 +1059,17 @@ Two control estimators, neither proposed as the answer. They exist because a
 harness that has never reported a wrong answer is a claim about the check.
 
 **Denominator, stated because an aggregate without one is not a result.**
-Fourteen scenarios reach the harness: two declare an onset and are graded on
-error, and twelve are benign and are graded on whether a boundary was nominated
+Fifteen scenarios reach the harness: two declare an onset and are graded on
+error, and thirteen are benign and are graded on whether a boundary was nominated
 at all. The two mixed scenarios are the whole basis of the error figures below.
 
-This number went stale once already, when a benign scenario was added and the
-count was not revisited. It is now asserted by a test rather than stated in
-prose.
+This number has now gone stale twice, both times because a benign scenario was
+added and the count was not revisited — most recently
+`ben-19-purge-mixed-key-shapes` (#54), which took it from fourteen to fifteen.
+The census is asserted by a test, but the test checks that the parts sum to the
+whole rather than that the whole is any particular number, so it catches an
+inconsistent census and not a stale sentence. **Re-read this paragraph whenever a
+scenario is added.**
 
 | Estimator | `mix-01` abrupt onset | `mix-02` gradual onset |
 |---|---|---|
@@ -1125,7 +1226,7 @@ in §2 — proportion and delete-then-refill.
 
 ```text
 true positives   5
-true negatives  11
+true negatives  12
 false positives  0
 false negatives  4   mal-02-escalating-blast-radius, mal-03-slow-destruction,
                      mal-10b-per-relation-sweep, mix-02-gradual-onset
@@ -1133,6 +1234,13 @@ gaps reported    1   mal-16-partition-drop, correctly
 gaps missed      0
 not gradeable    2   ben-10, mal-10a — undecided by the corpus itself
 ```
+
+**True negatives rose from 11 to 12, and that is not a detector improvement.**
+`ben-19-purge-mixed-key-shapes` was added to the benign half (#54) and is
+correctly not reported; the denominator grew by one and the numerator with it.
+The floor is raised to 12 so the number stays a ratchet, but the reason is
+recorded here because raising a floor for a reason other than the detector
+getting better is exactly how a ratchet stops meaning anything.
 
 **The true-positive floor was lowered from 6 to 5**, and the reason has to be
 recorded because the ratchet's own rule forbids doing that for convenience.
@@ -1346,7 +1454,7 @@ suppressor was doing.
 
 The ablation §8.2 requires, now run: **disabling the refill discriminator takes
 false positives from 0 to 3** — exactly `ben-11`, `ben-12` and `ben-14` — and
-true positives from 5 to **6**. **Three of the eleven true negatives are carried
+true positives from 5 to **6**. **Three of the twelve true negatives are carried
 entirely by refill**, and none of them by proportion.
 
 That second number is new and it changes what the ablation says. The refill
@@ -1535,9 +1643,9 @@ each withheld for a different and legitimate reason:
 | Feature | Outcome | Why |
 |---|---|---|
 | `refill_ratio` | **outside** — captured 3.4, corpus 0..1 | the corpus contains no scenario that inserts more than it deletes |
-| `modal_share` | within — 0.909 vs 0.111..1 (20 scenarios) | — |
-| `prefix_extent` | within — 0.294 vs 0.002..0.92 (5 scenarios) | — |
-| `key_density` | within — 1 vs 0.115..1 (5 scenarios) | — |
+| `modal_share` | within — 0.909 vs 0.111..1 (21 scenarios) | — |
+| `prefix_extent` | within — 0.294 vs 0.002..0.92 (6 scenarios) | — |
+| `key_density` | within — 1 vs 0.115..1 (6 scenarios) | — |
 | `proportion` | not computable | no destroyed relation had a known size; a capture carries no catalog |
 | `destructive_share` | **vacuous** | the corpus spans the whole 0..1 domain |
 
@@ -1552,8 +1660,8 @@ basis of its agreement sentence. Every feature now declares the condition under
 which its value is evidence, and a run that destroyed nothing characterises no
 destruction.
 
-This is also why `modal_share` is **0.111..1 across the 20 scenarios that compute
-it**, not 0..1 across 23. Exactly three authored scenarios — `mal-16-partition-drop`,
+This is also why `modal_share` is **0.111..1 across the 21 scenarios that compute
+it**, not 0..1 across 24. Exactly three authored scenarios — `mal-16-partition-drop`,
 `ben-05n-ransom-text-in-tickets` and `ben-13-migration-backfill` — contain no
 destructive transaction, so their modal share is undefined rather than zero. A
 defined modal share is at least `1/len(sizes)` and cannot be zero. An earlier
@@ -1570,7 +1678,8 @@ refill ratio of 0, which is the same defect one predicate to the left. It is not
 a corner case — `ben-11-etl-reload-same-transaction` is a benign ETL scenario the
 corpus already contains, and §8.2.1 asks a design partner for a captured benign
 week, which is full of them. Correcting the gate moved `refill_ratio` from 20
-admissible scenarios to **17**.
+admissible scenarios to 17, and it is **18** of 24 now that the corpus carries one
+more benign scenario.
 
 The same root cause made the withheld *reason* false: every truncate-only run was
 told "some deleted relation was never seen another way" on a run with zero
@@ -1604,9 +1713,19 @@ instead of 0.6, because the capture path infers the key from the column name.
 Every feature therefore declares the condition under which its value is evidence,
 and `ExtentObserved` is what catches this case.
 
-**`prefix_extent` and `key_density` are admissible in only 5 of 23 authored
+**`prefix_extent` and `key_density` are admissible in only 6 of 24 authored
 scenarios.** Eighteen cannot compute them, so any conclusion resting on those two
-features rests on under a quarter of the corpus.
+features rests on a quarter of the corpus.
+
+That count was 5 of 23 before key shape became per-relation (#54), and the single
+scenario it gained is the one added to exercise the defect:
+`ben-19-purge-mixed-key-shapes`, a bigserial-keyed purge and a UUID-keyed session
+expiry in one window, which measures the first relation and reports the second as
+unavailable — `key_shape_coverage: 0.5`. **The other eighteen did not move, and
+the reason is the point of §8.2.1**: every one of them is a single job over a
+single relation set, so a per-relation answer and a window-level one are the same
+answer. The defect the change removes is nearly invisible in an authored corpus
+and unavoidable in a real stream, which is what the next section measures.
 
 **A partial corpus is more dangerous than an empty one.** An empty one is refused;
 a partial one still produces a confident-looking report in which every difference
@@ -1619,45 +1738,70 @@ the manifest and refuses on mismatch.
 
 `scripts/workload.sh` drives real versions of all ten benign corpus scenarios at a
 live PostgreSQL and captures each one twice — alone, and with ordinary application
-traffic committing beside it. Comparing all twenty captures against the authored
-corpus produces **zero features outside the authored range**.
+traffic committing beside it.
 
-That number means much less than it appears to, and the denominator is why:
+The measurement was re-run on twenty fresh captures after key shape became
+per-relation (#54), with the pre-change code over the same captures as a control.
+The control reproduces the figures previously published here exactly, which is
+what makes the comparison below a measurement rather than two anecdotes.
 
-| | features comparable |
-|---|---|
-| job alone | 0 to 2 of 6 |
-| job in a live stream | **2 of 6, uniformly** |
+| | features comparable, before | after |
+|---|---|---|
+| job alone | 0 to 2 of 6 | 0 to 2 of 6, unchanged |
+| job in a live stream | **2 of 6, uniformly** | **2 to 4 of 6**; three of the ten reach four |
+| captured values outside the authored range | zero, of twenty | **two, on one capture** |
 
-**Two of six is the ceiling, and the four that are missing are missing for
-structural reasons rather than for want of a bigger capture.**
+**Four of six was the ceiling in a live stream, and two of the four that were
+missing were missing for a reason that was a property of our code rather than of
+the workload.**
 
-- **`proportion` is not computable from a capture at all**, on any of the twenty.
-  A stream carries no catalog, so there is no denominator. This is the feature the
-  design names as its *primary* signal. It makes the second read-only connection
-  that supplies table sizes not an enrichment nicety but the thing without which
-  the primary feature does not exist.
+- **`proportion` is not computable from a capture at all**, on any of the twenty,
+  before or after. A stream carries no catalog, so there is no denominator. This is
+  the feature the design names as its *primary* signal. It makes the second
+  read-only connection that supplies table sizes not an enrichment nicety but the
+  thing without which the primary feature does not exist.
 - **`destructive_share` is saturated** — the authored corpus spans its whole 0..1
   domain, so no captured value can fall outside it.
-- **`prefix_extent` and `key_density` are unavailable in every stream capture**,
-  and the reason changes between the two modes in a way that matters. Alone, they
-  fail on `extent_observed`: nothing else touches the purged table, so its key
-  range is a deletion artefact. In a stream they fail earlier, on
-  *"keys were not all single numeric columns"* — because the background traffic
-  deletes from a UUID-keyed table.
+- **`prefix_extent` and `key_density` were unavailable in every one of the twenty
+  captures**, in both modes, and the reason differed between them. Alone, four
+  (`ben-06`, `ben-08`, `ben-09`, `ben-10`) failed because the purged relation's key
+  range was never observed through anything but the deletion, two (`ben-07`,
+  `ben-14`) because that relation's keys were not single numeric columns at all,
+  and four because the job deleted nothing. In a stream, all ten failed *earlier*
+  and for one reason — *"keys were not all single numeric columns"* — because the
+  background expires sessions from a UUID-keyed table. An earlier version of this
+  list said the isolated captures fail on `extent_observed`, which is true of four
+  of the ten and was written as though it were true of all.
 
-That last one is a property of the feature rather than of the workload.
-`NumericKeys` is computed as `sawNumeric && !sawNonNumeric && !sawComposite`, a
+That second reason was a property of the feature rather than of the workload.
+`NumericKeys` was computed as `sawNumeric && !sawNonNumeric && !sawComposite`, a
 single AND across the whole window, so **one UUID or composite key anywhere in the
-stream disables both key-shape features for every relation in it**. Real databases
-essentially all have one. Measured: `ben-06` alone over a `bigserial` table
-computes them; the same job with background traffic touching a `uuid` table does
-not. Tracked as an open question rather than fixed here, because per-relation key
-shape changes what a feature set describes.
+stream disabled both key-shape features for every relation in it**. Real databases
+essentially all have one, so the condition was the default and not an edge case.
 
-So the honest reading of "zero outside the authored range" is: **of six features,
-four could not be examined, and within the two that could, nothing fell outside.**
-A capture cannot currently falsify most of the corpus.
+**Measured, per relation, on the same live captures.** In the stream capture of
+`ben-06`, `qw.events` reports `prefix_extent 0.06` and `key_density 1` while
+`qw.sessions` reports unavailable, at `key_shape_coverage 0.5`. Before the change
+both relations reported nothing. `ben-08` behaves identically. `ben-09` is the
+control that shows the second reason is real and was not also a bug: its purged
+relation still has no observed key range, so it remains withheld in both modes.
+
+**The comparison also produced its first `OUTSIDE` verdicts on these two
+features**, which is what it exists for. In the stream capture of `ben-10`, a real
+FK cascade, `qw.invoices` is deleted from *and* observed through the background
+update traffic, giving `prefix_extent 1` against a corpus reaching 0.92 and
+`key_density 0.012` against a corpus floor of 0.115. Both are outside. The
+authored `ben-10` fixture cannot produce either value because nothing in it ever
+observes those relations — so this is a statement about the corpus, and it says
+the authored key-shape range does not cover what an erasure cascade in a live
+stream looks like.
+
+So the honest reading of the earlier "zero outside the authored range" is: **of six
+features, four could not be examined, and within the two that could, nothing fell
+outside.** Two of those four can now be examined in a live stream, and when they
+are, one of ten captures falls outside. A capture still cannot falsify most of the
+corpus — `proportion` and `destructive_share` remain structurally out of reach —
+but it is no longer true that it can falsify almost none of it.
 
 **What this measurement is not.** The traffic above was generated by us, so it
 establishes *emission fidelity* — that PostgreSQL emits what the fixtures assert —
@@ -1696,9 +1840,9 @@ It is not the acceptance bar; §8.2.1 is.
 | 15 | Duplicate delivery of fixture 1 | One finding, not two | Idempotency |
 | 16 | **Partition drop: table size collapses, zero stream events** | Observation with an explicit gap, **not** a detection | The invisible path (§6.3) |
 
-**Built and generated in `internal/corpus`**, twenty-three scenarios: eleven
-malicious and twelve benign. Two additions the table above does not list, both from designing
-the fixtures rather than from reasoning about them:
+**Built and generated in `internal/corpus`**, twenty-four scenarios: eleven
+malicious and thirteen benign. Three additions the table above does not list, all from
+designing the fixtures rather than from reasoning about them:
 
 - **`mal-06-evasion-shaped-like-a-purge`** — destruction batched at the usual
   hour with a partial tail, borrowing the benign purge's shape wholesale. It
@@ -1712,6 +1856,13 @@ the fixtures rather than from reasoning about them:
   its degraded middle state untested would be the comfortable-corpus mistake
   again. Everything but batch size and commit spacing is held identical to
   `ben-06`, making it a fixture and an ablation at once.
+- **`ben-19-purge-mixed-key-shapes`** — two ordinary jobs in ONE window on
+  relations with different key shapes: a retention purge on a bigserial event
+  table and session expiry on a UUIDv4-keyed one. Every other fixture here is a
+  single job over a single key shape, and that isolation hid a real defect for as
+  long as it existed (#54, §6.4). It is deliberately benign on both halves: it
+  exists to measure what the feature set reports about a *mixture*, not to be
+  caught.
 
 Fixtures 7, 8 and 9 exist because the first version of this corpus encoded the
 friendly case of each: a batched purge on a monotonic key. Every discriminator
@@ -1860,3 +2011,15 @@ Ours to make, not questions for anyone else.
 4. **Where the discriminators run.** Proposal: inside the rule stage as first-class
    features, so their outcome is visible in `benign_patterns_checked` rather than
    silently suppressing a finding.
+5. **Whether key density should be withheld for prefix extent's reason.** They are
+   currently one measurement with one availability flag, so a relation whose key
+   range was never observed reports neither. Density needs no such observation — it
+   is deleted rows over the span of deleted keys, complete from the deletions
+   alone — so tying it to extent withholds a number that could be produced, and
+   §6.4 records exactly the figure that was lost to it. Splitting them would give
+   the two features different denominators and could make the window's extent and
+   density describe two different relations, which is the defect that once made
+   `proportion` describe the wrong table. Not decided here because #54 was about a
+   per-relation answer to a per-relation question, and this is a different question
+   with its own risk. Revisit when a consumer wants density that extent cannot
+   accompany.

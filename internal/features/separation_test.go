@@ -51,6 +51,22 @@ func load(t *testing.T) map[string]features.Set {
 	return out
 }
 
+// read returns one scenario's envelopes, for the tests that need to build a
+// window out of more than one of them.
+func read(t *testing.T, id string) []evidence.Envelope {
+	t.Helper()
+	f, err := os.Open(filepath.Join(corpusDir, id+".ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	envelopes, err := evidence.ReadNDJSON(f)
+	if err != nil {
+		t.Fatalf("%s: %v", id, err)
+	}
+	return envelopes
+}
+
 // The product hypothesis, checked mechanically. A pair that stops separating is
 // a result about the product, not a defect — so this reports which features do
 // the work rather than only that some feature does.
@@ -163,27 +179,153 @@ func TestErasureAndItsMimicSeparateOnlyOnTiming(t *testing.T) {
 }
 
 // ben-07 predicted that key-shape features become meaningless on a UUID key.
-// They do: density falls to zero, which a binary feature would read as
-// "scattered", the answer it gives for destruction.
+// They do, and the fix for #54 must not quietly make them mean something again:
+// a UUID-keyed relation reports UNAVAILABLE, and its zeros are not a value.
 func TestKeyFeaturesBecomeInapplicableOnUUIDKeys(t *testing.T) {
 	sets := load(t)
 	monotonic, uuid := sets["ben-06-purge-monotonic-key"], sets["ben-07-purge-uuid-key"]
 
-	if !monotonic.NumericKeys {
-		t.Error("ben-06 should have numeric keys")
+	if !monotonic.KeyShapeKnown || monotonic.KeyShapeCoverage != 1 {
+		t.Errorf("ben-06 should have a fully measurable key shape: known=%v coverage=%v",
+			monotonic.KeyShapeKnown, monotonic.KeyShapeCoverage)
 	}
-	if uuid.NumericKeys {
-		t.Fatal("ben-07 should not have numeric keys; the fixture is not testing what it claims")
+	if uuid.KeyShapeCoverage != 0 {
+		t.Fatalf("ben-07 measured a key shape on a UUID key (coverage %v); the fixture is not testing what it claims",
+			uuid.KeyShapeCoverage)
+	}
+	for _, d := range uuid.Destroyed {
+		if d.KeysNumeric {
+			t.Errorf("%s reports numeric keys on a UUIDv4 primary key", d.Relation)
+		}
+		if d.KeyShapeKnown {
+			t.Errorf("%s reports a known key shape on a UUIDv4 primary key", d.Relation)
+		}
 	}
 	if uuid.KeyDensity != 0 || uuid.PrefixExtent != 0 {
 		t.Errorf("key features reported values for a UUID key: density %v, extent %v", uuid.KeyDensity, uuid.PrefixExtent)
 	}
 	// The consequence, stated as a test so it cannot be forgotten: a consumer
 	// reading these as numbers rather than as inapplicable would treat routine
-	// work as destruction.
-	if monotonic.KeyDensity == uuid.KeyDensity {
-		t.Error("the two report the same density; the fixture pair proves nothing")
+	// work as destruction. The pair separates on AVAILABILITY, which is the
+	// honest form of the claim — comparing 1 against an unmeasured 0 would rank
+	// "we could not measure this" as the strongest signal in the report.
+	sep := features.Separate(monotonic, uuid, features.Pair{})
+	for _, d := range sep.Differences {
+		if d.Feature == "prefix_extent" || d.Feature == "key_density" {
+			t.Errorf("%s was compared (%s vs %s) although one side measured no key shape", d.Feature, d.A, d.B)
+		}
 	}
+	var sawAvailability bool
+	for _, d := range sep.Differences {
+		if d.Feature == "key_shape_coverage" || d.Feature == "key_shape_known" {
+			sawAvailability = true
+		}
+	}
+	if !sawAvailability {
+		t.Error("the pair does not separate on key-shape availability, which is the whole point of ben-07")
+	}
+}
+
+// #54, and the reason this fix exists: a relation whose keys carry no order must
+// not take the key shape of the relations beside it with it.
+//
+// Measured before the fix: ben-06 alone reports prefix_extent 0.283 and
+// key_density 1; the same envelopes with ben-07's UUID-keyed purge appended
+// report 0 and 0, and the capture comparison withheld both with "keys were not
+// all single numeric columns". Only the company the relation kept had changed.
+func TestOneUnorderedRelationDoesNotDisableKeyShapeForTheOthers(t *testing.T) {
+	numeric := read(t, "ben-06-purge-monotonic-key")
+	uuid := read(t, "ben-07-purge-uuid-key")
+
+	alone := features.Compute(numeric, nil)
+	together := features.Compute(append(append([]evidence.Envelope{}, numeric...), uuid...), nil)
+
+	if !alone.KeyShapeKnown {
+		t.Fatal("ben-06 alone has no measurable key shape; this test cannot show anything")
+	}
+	if together.KeyShapeCoverage == 0 {
+		t.Fatal("a UUID-keyed relation in the same window erased key shape for every relation in it")
+	}
+	if together.PrefixExtent != alone.PrefixExtent || together.KeyDensity != alone.KeyDensity {
+		t.Errorf("the numeric relation's key shape changed because of the company it kept: "+
+			"alone extent=%v density=%v, together extent=%v density=%v",
+			alone.PrefixExtent, alone.KeyDensity, together.PrefixExtent, together.KeyDensity)
+	}
+	if together.KeyShapeRelation != alone.KeyShapeRelation {
+		t.Errorf("the aggregate describes %q in one window and %q in the other",
+			alone.KeyShapeRelation, together.KeyShapeRelation)
+	}
+
+	// And the mixture is reported as a mixture rather than as a clean answer.
+	if together.KeyShapeKnown {
+		t.Error("a window containing an unmeasurable relation reported full key-shape coverage")
+	}
+	if together.KeyShapeCoverage != 0.5 {
+		t.Errorf("coverage is %v; one of two relations that lost rows had a measurable shape", together.KeyShapeCoverage)
+	}
+	t.Logf("alone: extent=%v density=%v coverage=%v | together: extent=%v density=%v coverage=%v",
+		alone.PrefixExtent, alone.KeyDensity, alone.KeyShapeCoverage,
+		together.PrefixExtent, together.KeyDensity, together.KeyShapeCoverage)
+}
+
+// A relation that could not be measured must report unavailable, never zero.
+// Zero extent is the answer this design reads as destruction, so scoring an
+// absent measurement as zero turns a routine purge into an attack.
+func TestAnUnmeasurableRelationReportsUnavailableRatherThanZero(t *testing.T) {
+	sets := load(t)
+	for id, s := range sets {
+		for _, d := range s.Destroyed {
+			if d.KeyShapeKnown {
+				continue
+			}
+			if d.PrefixExtent != 0 || d.KeyDensity != 0 {
+				t.Errorf("%s/%s carries key-shape numbers (%v, %v) while reporting them unknown",
+					id, d.Relation, d.PrefixExtent, d.KeyDensity)
+			}
+		}
+		// The aggregate obeys the same rule.
+		if s.KeyShapeCoverage == 0 && (s.PrefixExtent != 0 || s.KeyDensity != 0 || s.KeyShapeRelation != "") {
+			t.Errorf("%s reports no measurable relation but carries extent=%v density=%v relation=%q",
+				id, s.PrefixExtent, s.KeyDensity, s.KeyShapeRelation)
+		}
+	}
+}
+
+// The documented aggregation, asserted so the prose and the code cannot drift:
+// the window reports the shape of the relation whose deleted keys reach furthest
+// into its own key space, and BOTH numbers come from that one relation.
+func TestTheWindowReportsTheDeepestReachingRelation(t *testing.T) {
+	sets := load(t)
+	checked := 0
+	for id, s := range sets {
+		if s.KeyShapeCoverage == 0 {
+			continue
+		}
+		checked++
+		var best *features.RelationDestruction
+		for i := range s.Destroyed {
+			d := &s.Destroyed[i]
+			if !d.KeyShapeKnown {
+				continue
+			}
+			if best == nil || d.PrefixExtent > best.PrefixExtent {
+				best = d
+			}
+		}
+		if best == nil {
+			t.Errorf("%s reports coverage %v with no measured relation", id, s.KeyShapeCoverage)
+			continue
+		}
+		if s.KeyShapeRelation != best.Relation || s.PrefixExtent != best.PrefixExtent || s.KeyDensity != best.KeyDensity {
+			t.Errorf("%s: window reports %q extent=%v density=%v; the deepest-reaching relation is %q extent=%v density=%v",
+				id, s.KeyShapeRelation, s.PrefixExtent, s.KeyDensity,
+				best.Relation, best.PrefixExtent, best.KeyDensity)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no scenario measured a key shape; this test proved nothing")
+	}
+	t.Logf("checked %d scenarios", checked)
 }
 
 // Features are a pure function of the evidence.
@@ -345,15 +487,28 @@ func TestCompositeKeysAreDistinguishableFromUnorderedOnes(t *testing.T) {
 	if uuid.CompositeKeys {
 		t.Error("a UUID key reported as composite")
 	}
-	if composite.NumericKeys || uuid.NumericKeys {
-		t.Error("neither should report usable numeric keys")
+	if composite.KeyShapeCoverage != 0 || uuid.KeyShapeCoverage != 0 {
+		t.Errorf("neither should measure a key shape: composite coverage=%v, uuid coverage=%v",
+			composite.KeyShapeCoverage, uuid.KeyShapeCoverage)
 	}
 	// Both report zero for the key features, which is why the flag has to exist.
 	if composite.PrefixExtent != 0 || uuid.PrefixExtent != 0 {
 		t.Error("expected both to report an unavailable prefix extent")
 	}
-	t.Logf("composite: numeric=%v composite=%v | uuid: numeric=%v composite=%v",
-		composite.NumericKeys, composite.CompositeKeys, uuid.NumericKeys, uuid.CompositeKeys)
+	// The per-relation flags are what separate the two reasons, and the composite
+	// case must not be reported as "the keys carry no order".
+	for _, d := range composite.Destroyed {
+		if !d.KeysComposite {
+			t.Errorf("%s does not report a composite key", d.Relation)
+		}
+	}
+	for _, d := range uuid.Destroyed {
+		if d.KeysComposite {
+			t.Errorf("%s reports a UUIDv4 key as composite", d.Relation)
+		}
+	}
+	t.Logf("composite: coverage=%v composite_keys=%v | uuid: coverage=%v composite_keys=%v",
+		composite.KeyShapeCoverage, composite.CompositeKeys, uuid.KeyShapeCoverage, uuid.CompositeKeys)
 }
 
 // MaxDestructive fails OPEN: a broken one reports zero, and zero is under every

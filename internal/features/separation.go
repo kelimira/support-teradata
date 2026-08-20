@@ -93,18 +93,37 @@ func Separate(a, b Set, meta Pair) Separation {
 	str("refill_after_truncate", fmt.Sprintf("%t", a.RefillAfterTruncate), fmt.Sprintf("%t", b.RefillAfterTruncate))
 	num("modal_size", float64(a.ModalSize), float64(b.ModalSize))
 	num("max_destructive", float64(a.MaxDestructive), float64(b.MaxDestructive))
-	num("prefix_extent", a.PrefixExtent, b.PrefixExtent)
+	// The two key-shape numbers are compared ONLY when both sides measured one.
+	//
+	// An unmeasured shape is reported as zero, and a difference against zero is
+	// ranked here as the strongest separation available — so comparing an absent
+	// value would put "we could not measure this" at the top of the list as
+	// though it were the finding. Measured: with key shape per relation, ben-06
+	// against mal-06 reported `prefix_extent 0.283 vs 0 (against zero)` where
+	// mal-06's 0 is an unobserved key range, not a shallow one.
+	//
+	// The difference in AVAILABILITY is still reported, by key_shape_known and
+	// key_shape_coverage below, which is the honest form of that claim.
+	if a.KeyShapeCoverage > 0 && b.KeyShapeCoverage > 0 {
+		num("prefix_extent", a.PrefixExtent, b.PrefixExtent)
+		num("key_density", a.KeyDensity, b.KeyDensity)
+	}
 	num("refill_ratio", a.RefillRatio, b.RefillRatio)
 	num("distinct_days", float64(a.DistinctDays), float64(b.DistinctDays))
 	num("modal_share", a.ModalShare, b.ModalShare)
 	num("destructive_share", a.DestructiveShare, b.DestructiveShare)
-	num("key_density", a.KeyDensity, b.KeyDensity)
 	num("median_gap", a.MedianGap, b.MedianGap)
 	num("span_seconds", a.SpanSeconds, b.SpanSeconds)
 	num("transactions", float64(a.Transactions), float64(b.Transactions))
 	num("relations_hit", float64(a.RelationsHit), float64(b.RelationsHit))
 	num("distinct_sizes", float64(a.DistinctSizes), float64(b.DistinctSizes))
-	str("numeric_keys", fmt.Sprintf("%t", a.NumericKeys), fmt.Sprintf("%t", b.NumericKeys))
+	// key_shape_known replaces numeric_keys, which asked the same question of the
+	// whole window and therefore answered it about whichever relation had the
+	// least usable key. key_shape_relation is deliberately NOT compared: it is a
+	// label for which relation the two numbers above describe, and relation_set
+	// already carries the structural claim about which relations were touched.
+	str("key_shape_known", fmt.Sprintf("%t", a.KeyShapeKnown), fmt.Sprintf("%t", b.KeyShapeKnown))
+	num("key_shape_coverage", a.KeyShapeCoverage, b.KeyShapeCoverage)
 	str("composite_keys", fmt.Sprintf("%t", a.CompositeKeys), fmt.Sprintf("%t", b.CompositeKeys))
 	str("extent_observed", fmt.Sprintf("%t", a.ExtentObserved), fmt.Sprintf("%t", b.ExtentObserved))
 	str("relation_set", a.RelationSet, b.RelationSet)
@@ -141,13 +160,15 @@ func (s Set) Table() string {
 	row("max_destructive", s.MaxDestructive)
 	row("modal_share", s.ModalShare)
 	row("distinct_sizes", s.DistinctSizes)
-	row("numeric_keys", s.NumericKeys)
 	row("composite_keys", s.CompositeKeys)
 	row("proportion", s.Proportion)
 	row("proportion_known", s.ProportionKnown)
 	row("proportion_coverage", s.ProportionCoverage)
 	row("prefix_extent", s.PrefixExtent)
 	row("key_density", s.KeyDensity)
+	row("key_shape_known", s.KeyShapeKnown)
+	row("key_shape_coverage", s.KeyShapeCoverage)
+	row("key_shape_relation", s.KeyShapeRelation)
 	row("refill_ratio", s.RefillRatio)
 	row("refill_after_truncate", s.RefillAfterTruncate)
 	row("extent_observed", s.ExtentObserved)

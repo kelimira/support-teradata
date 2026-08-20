@@ -7,7 +7,7 @@ activity as it happens — what was destroyed, how much of it, and **the exact
 transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
-> **Status:** M1 met, M2 partly met. Ten packages, 23 corpus scenarios and three
+> **Status:** M1 met, M2 partly met. Ten packages, 24 corpus scenarios and three
 > commands exist; the connector does not. The coverage gap the scope rests on is
 > now measured rather than assumed (§1.1.1 of the design).
 >
@@ -156,7 +156,7 @@ single tick would hide which one is missing.
 
 | Clause | Status |
 |---|---|
-| **None on the benign set** | **met** — 0 false positives across 11 benign scenarios (`make rules`) |
+| **None on the benign set** | **met** — 0 false positives across 12 benign scenarios (`make rules`) |
 | Findings on every malicious fixture | **5 of 9.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold; `mix-02` is **suppressed by a refill that refilled nothing** — 0 of its 383 deleted keys came back, and the discriminator counts rows rather than identities. `make rules` fails on it, deliberately (#65, §6.8) |
 | Boundary error within one transaction | **not met, and for a structural reason.** Several estimators hit error exactly 0 — the documented "+14 late" is a fact about one threshold value, not the family. But zero-spurious needs a threshold ≥ 2000 while nominating at all needs ≤ 540, so **no fixed threshold can pass at any tuning** (#61). The clause also rests on 2 scenarios, effectively 1 |
 
