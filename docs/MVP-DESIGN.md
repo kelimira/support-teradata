@@ -557,6 +557,63 @@ applicable** — with the not-applicable state gated on an observed test of
 whether keys are numeric and ordered. It is now measured rather than argued,
 which is why it is being adopted rather than assumed.
 
+### 6.4.2 Three sources of normal, and the cheapest one is asking
+
+The separation report measured that a benign unbatched purge and a mass
+deletion differ only on history. Waiting three nights to learn a cadence is the
+obvious fix and the wrong one: a customer's first week is exactly when they are
+least tolerant of noise.
+
+There are three ways to know what normal looks like, and only one of them is
+free on day one:
+
+| Source | Available when | Cost |
+|---|---|---|
+| **Observed history** | After three runs | Three nights of noise, per source |
+| **Learned patterns** | After enough history to generalise | More history still |
+| **Declared jobs** | **Immediately** | A five-minute conversation at onboarding |
+
+A database team already knows what their nightly jobs are. `internal/declared`
+compares a run against what they told us, and the measurement says it works:
+
+```
+ben-08 unbatched purge  vs its own declaration   [3/3]  relations=match schedule=match volume=match
+mal-01 mass delete      vs the same declaration  [1/3]  relations=DIFFERS schedule=DIFFERS volume=match
+```
+
+The attack fails on the dimension that matters — it touched `public.orders`,
+a relation the job never declared. **The cold-start gap closes without any
+policy decision about learning periods.**
+
+#### A declaration is evidence, never a suppression
+
+The obvious failure mode is that an attacker who learns the declaration shapes
+the attack to match it — `mal-06` with the customer's own help. So a match is
+reported per dimension and there is deliberately **no overall boolean and no
+score**: collapsing four dimensions into one number is what would let a run that
+matched the easy ones borrow the credibility of the hard ones.
+
+Measured against the evasion, which already borrows the purge's batching, hour
+and key direction:
+
+```
+ben-06 real purge   vs its declaration  [4/4]
+mal-06 evasion      vs the same one     [2/4]  relations=match shape=match
+                                               schedule=DIFFERS volume=DIFFERS
+```
+
+It borrows exactly the two dimensions it was built to borrow, and fails the two
+it cannot: it ran once rather than nightly, and took 88% of the table rather
+than the declared ceiling. **Shaping activity like a declared job is not
+sufficient**, which is the property that makes declarations safe to accept.
+
+A related hazard, found by getting it wrong in the first draft of the test: an
+**inaccurate** declaration matches nothing, including the real job it describes.
+That is correct behaviour and a genuine onboarding risk — a guessed declaration
+is worse than none. Every field is therefore optional, so a team that knows only
+which tables a job touches can say that much and get credit for it rather than
+inventing numbers.
+
 ### 6.5 Rules
 
 YAML, not Go. Thresholds, windows, maintenance schedules and per-table policy vary
