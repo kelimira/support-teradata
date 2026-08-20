@@ -64,6 +64,32 @@ that reads as evidence and is not:
   three-column key on a table keyed on one, which is the confusion this protocol
   was adopted to remove.
 
+**Every message must be fully consumed, and this was the decoder's most serious
+defect.** There was no check that decoding reached the end of a message, and one
+corrupt byte therefore produced valid, accepted, *wrong* evidence:
+
+- a `TRUNCATE` whose relation count is corrupted from 1 to 0 emptied a table and
+  recorded **zero changes**, in an envelope that passed `Validate`
+- an `UPDATE` with its tuple-kind byte flipped from `'K'` to `'N'` made the
+  decoder read the **old** tuple as the new one, discard the real new tuple, and
+  emit a key-tuple NULL placeholder as an asserted SQL NULL
+
+Measured before the fix: appending garbage to a captured message was accepted 920
+times out of 920. The rule is already stated one layer up for the envelope wire
+format — *"nothing may follow the object on a line"* — and was simply absent from
+the decoder beneath it. Trailing bytes are now an error: a message the decoder
+does not fully understand is a message it has not decoded.
+
+**A user-defined type does not stop the stream.** Measured on a live PostgreSQL
+15: adding one `enum` column made the stream emit `B, Y, R, I, C`, and the
+decoder errored on the `Y`. PostgreSQL sends a `Type` message before the Relation
+message for every column of a user-defined type — an enum, a domain, a composite,
+or anything from an extension such as `citext` or PostGIS. A single `status`
+column would have stopped the production decode path. All three non-change
+messages of protocol version 1 (`Type`, `Origin`, `Message`) now decode and are
+ignored by the stream; genuinely unknown types remain an error, because a
+protocol this decoder does not understand is one it must not pretend to.
+
 **What the protocol still cannot give**, unchanged by the move: `TRUNCATE`
 carries relation OIDs and **no row count**, so the size of a truncation remains a
 catalog question; and a `DELETE` under the default replica identity carries only

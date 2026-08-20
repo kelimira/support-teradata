@@ -3,6 +3,7 @@ package pgoutput_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/pgoutput"
@@ -347,5 +348,70 @@ func TestARedefinitionDoesNotMergeWithTheOldColumns(t *testing.T) {
 	}
 	if v, present := c.New["added"]; !present || v == nil || *v != "v" {
 		t.Errorf("the redefined column is %v, expected v", c.New["added"])
+	}
+}
+
+// THE POSITIONAL MAPPING BETWEEN A COLUMN AND ITS VALUE.
+//
+// Nothing bound a column NAME to the value at its index. A mutation that
+// prepended tuple values instead of appending them decoded the captured
+// composite key TRANSPOSED — cart_id holding "sku-1" and sku holding "0" — and
+// the entire repository test suite stayed green. Every published number stayed
+// right too: 5 transactions, 10 changes, 0 rejected, 4 composite deletes. The
+// measurements that justify this package could not see the error.
+//
+// The composite key is the shape the design singles out as the thing the text
+// plugin "is unable to express at all", and it was the one with no assertion
+// binding a name to a value.
+func TestColumnValuesLandOnTheirOwnColumns(t *testing.T) {
+	for _, e := range applyCapture(t) {
+		for _, c := range e.Changes {
+			if c.Table != "cart_items" || c.Operation != evidence.OpDelete {
+				continue
+			}
+			cart, okCart := c.Key["cart_id"]
+			sku, okSku := c.Key["sku"]
+			if !okCart || !okSku || cart == nil || sku == nil {
+				t.Fatalf("cart_items delete has key %v, expected both cart_id and sku", c.Key)
+			}
+			// The fixture's cart_id values are numeric and its sku values all
+			// begin "sku-". Transposition swaps them, which is invisible to any
+			// assertion that only counts columns.
+			if strings.HasPrefix(*cart, "sku-") {
+				t.Errorf("cart_id holds %q, which is an sku — the columns are transposed", *cart)
+			}
+			if !strings.HasPrefix(*sku, "sku-") {
+				t.Errorf("sku holds %q, which is not an sku — the columns are transposed", *sku)
+			}
+		}
+	}
+}
+
+// The same property stated directly, so it holds for shapes the capture lacks.
+func TestEachValueIsNamedByTheColumnAtItsIndex(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	s.Apply(pgoutput.Relation{OID: 1, Namespace: "public", Name: "t",
+		Columns: []pgoutput.Column{
+			{Key: true, Name: "first"},
+			{Name: "second"},
+			{Name: "third"},
+		}})
+	s.Apply(pgoutput.Begin{XID: 1, FinalLSN: 1})
+	s.Apply(pgoutput.Insert{RelationOID: 1, New: pgoutput.Tuple{Kind: pgoutput.TupleNew,
+		Values: []pgoutput.ColumnValue{{Text: "a"}, {Text: "b"}, {Text: "c"}}}})
+	env, err := s.Apply(pgoutput.Commit{CommitLSN: 2, EndLSN: 3, CommitTime: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, want := range map[string]string{"first": "a", "second": "b", "third": "c"} {
+		got, ok := env.Changes[0].New[name]
+		if !ok || got == nil {
+			t.Errorf("%s is missing", name)
+			continue
+		}
+		if *got != want {
+			t.Errorf("%s holds %q, expected %q — values are not landing on their own columns", name, *got, want)
+		}
 	}
 }

@@ -76,6 +76,13 @@ const (
 	WarnUnsupportedTyp = "unsupported_type"
 	WarnTruncatedValue = "truncated_value"
 
+	// WarnSchemaDrift marks a change whose shape does not match the relation
+	// definition the decoder holds. It is not an unsupported type and not a
+	// truncated value: the table changed, and the copy being decoded against is
+	// stale. A consumer filtering on the code needs to be told which of those it
+	// is looking at.
+	WarnSchemaDrift = "schema_drift"
+
 	// WarnNonUTF8Value marks a value the source held as bytes that are not
 	// valid UTF-8. Validation rejects invalid UTF-8 outright, so capture must
 	// choose an explicit rendering (hex, for instance) and say so here.

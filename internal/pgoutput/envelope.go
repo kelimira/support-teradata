@@ -96,6 +96,13 @@ func (s *Stream) Apply(msg any) (*evidence.Envelope, error) {
 	case Delete:
 		return nil, s.change(m.RelationOID, evidence.OpDelete, &m.Old, nil)
 
+	case Typ, Origin, Msg:
+		// Carried by the protocol, carrying no row change. They must not stop
+		// the stream: a Type message precedes the Relation message for every
+		// column of a user-defined type, so refusing one would halt the decode
+		// path on any schema containing an enum, a domain, or a citext column.
+		return nil, nil
+
 	case Truncate:
 		// One protocol message, one change per relation. A truncate of four
 		// tables is four destructive events, not one — collapsing them would
@@ -193,7 +200,7 @@ func columns(rel Relation, t Tuple) (map[string]*string, []evidence.Warning) {
 			// changed and we are working from a stale copy. Naming the column by
 			// position is honest about what is known.
 			warnings = append(warnings, evidence.Warning{
-				Code:   evidence.WarnUnsupportedTyp,
+				Code:   evidence.WarnSchemaDrift,
 				Detail: fmt.Sprintf("%s.%s sent %d columns, the cached definition has %d", rel.Namespace, rel.Name, len(t.Values), len(rel.Columns)),
 			})
 		}

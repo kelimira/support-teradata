@@ -35,6 +35,20 @@ const (
 	TypeUpdate   Type = 'U'
 	TypeDelete   Type = 'D'
 	TypeTruncate Type = 'T'
+
+	// Protocol version 1 defines three further messages. None carries a row
+	// change, and all three arrive unbidden: refusing them stops the pipeline on
+	// ordinary schemas.
+	//
+	// TypeTyp precedes the Relation message for every column of a user-defined
+	// type -- an enum, a domain, a composite, or anything from an extension such
+	// as citext or PostGIS. Measured on a live PostgreSQL 15: adding one enum
+	// column to a table made the stream emit B, Y, R, I, C, and the decoder
+	// errored on the Y. A single `status` enum column would have stopped the
+	// production decode path.
+	TypeTyp    Type = 'Y'
+	TypeOrigin Type = 'O'
+	TypeMsg    Type = 'M'
 )
 
 // postgresEpoch is 2000-01-01 UTC. Protocol timestamps are microseconds from
@@ -145,6 +159,31 @@ type Delete struct {
 	Old Tuple
 }
 
+// Typ describes a user-defined type. Carried for completeness; nothing in the
+// evidence path needs it, because values arrive as text regardless.
+type Typ struct {
+	OID       uint32
+	Namespace string
+	Name      string
+}
+
+// Origin identifies where a replicated change came from, on a source that is
+// itself a subscriber. Recorded rather than dropped: evidence about provenance
+// is exactly the kind of thing a later question asks for.
+type Origin struct {
+	CommitLSN uint64
+	Name      string
+}
+
+// Msg is a logical message emitted by pg_logical_emit_message. It carries no row
+// change, so the evidence path ignores it, but it must not stop the stream.
+type Msg struct {
+	Transactional bool
+	LSN           uint64
+	Prefix        string
+	Content       []byte
+}
+
 // Truncate names the relations emptied. It carries NO row counts: the protocol
 // has none to give, so a consumer that needs a count must ask the catalog.
 type Truncate struct {
@@ -167,6 +206,30 @@ func (r *reader) need(n int, what string) error {
 	if r.pos+n > len(r.b) {
 		return fmt.Errorf("truncated message: need %d byte(s) for %s at offset %d, have %d",
 			n, what, r.pos, len(r.b)-r.pos)
+	}
+	return nil
+}
+
+// done reports whether the whole message was consumed.
+//
+// WITHOUT THIS, ONE CORRUPT BYTE PRODUCES VALID, ACCEPTED, WRONG EVIDENCE.
+// Measured: changing a TRUNCATE's relation count from 1 to 0 leaves four bytes
+// unread, records ZERO changes for a transaction that emptied a table, and the
+// envelope passes Validate. Flipping an UPDATE's tuple-kind byte from 'K' to 'N'
+// makes the decoder read the OLD tuple as the new one, discard the real new
+// tuple, and emit a key-tuple NULL placeholder as an asserted SQL NULL.
+//
+// Both violate the invariant that evidence is never silently dropped, and both
+// were accepted before this existed. The rule is already stated one layer up for
+// the envelope wire format -- "nothing may follow the object on a line" -- and
+// was simply absent from the decoder beneath it.
+//
+// Trailing bytes are therefore an error, not a tolerance. A message the decoder
+// does not fully understand is a message it has not decoded.
+func (r *reader) done(what string) error {
+	if r.pos != len(r.b) {
+		return fmt.Errorf("%s message has %d unread byte(s) after decoding %d of %d; "+
+			"a partially understood message is not decoded", what, len(r.b)-r.pos, r.pos, len(r.b))
 	}
 	return nil
 }
@@ -235,7 +298,18 @@ func (r *reader) tuple(what string) (Tuple, error) {
 	if err != nil {
 		return t, err
 	}
-	t.Values = make([]ColumnValue, 0, n)
+	// Capped rather than trusted. n is a uint16 straight off the wire, read
+	// before a single byte of the tuple is: an 8-byte message claiming 65,535
+	// columns allocated 1.5 MB before the bounds check rejected it, a 196,705x
+	// amplification. The Truncate path already uses append with no
+	// pre-allocation, so the same hazard was handled safely in one place and not
+	// the other.
+	const plausibleColumns = 64
+	capacity := int(n)
+	if capacity > plausibleColumns {
+		capacity = plausibleColumns
+	}
+	t.Values = make([]ColumnValue, 0, capacity)
 	for i := 0; i < int(n); i++ {
 		kind, err := r.uint8(fmt.Sprintf("%s column %d kind", what, i))
 		if err != nil {
@@ -250,6 +324,16 @@ func (r *reader) tuple(what string) (Tuple, error) {
 			length, err := r.uint32(fmt.Sprintf("%s column %d length", what, i))
 			if err != nil {
 				return t, err
+			}
+			// Guarded before the int conversion. On a 32-bit build int(length)
+			// for a length near 2^32 is negative, and a negative bound passes
+			// the check below before the slice expression panics — turning a bad
+			// byte into a crash, which the package's own contract says must not
+			// happen. The product is built for 64-bit today; this costs one
+			// comparison and removes the question.
+			if uint64(length) > uint64(len(r.b)) {
+				return t, fmt.Errorf("%s column %d claims %d bytes, the whole message is %d",
+					what, i, length, len(r.b))
 			}
 			if err := r.need(int(length), fmt.Sprintf("%s column %d value", what, i)); err != nil {
 				return t, err
@@ -287,7 +371,7 @@ func Decode(msg []byte) (any, error) {
 		if m.XID, err = r.uint32("begin xid"); err != nil {
 			return nil, err
 		}
-		return m, nil
+		return m, r.done("begin")
 
 	case TypeCommit:
 		var m Commit
@@ -304,7 +388,7 @@ func Decode(msg []byte) (any, error) {
 		if m.CommitTime, err = r.timestamp("commit time"); err != nil {
 			return nil, err
 		}
-		return m, nil
+		return m, r.done("commit")
 
 	case TypeRelation:
 		var m Relation
@@ -345,7 +429,7 @@ func Decode(msg []byte) (any, error) {
 			c.TypeMod = int32(mod)
 			m.Columns = append(m.Columns, c)
 		}
-		return m, nil
+		return m, r.done("relation")
 
 	case TypeInsert:
 		var m Insert
@@ -364,7 +448,7 @@ func Decode(msg []byte) (any, error) {
 			return nil, err
 		}
 		m.New.Kind = TupleNew
-		return m, nil
+		return m, r.done("insert")
 
 	case TypeUpdate:
 		var m Update
@@ -394,7 +478,7 @@ func Decode(msg []byte) (any, error) {
 			return nil, err
 		}
 		m.New.Kind = TupleNew
-		return m, nil
+		return m, r.done("update")
 
 	case TypeDelete:
 		var m Delete
@@ -414,7 +498,56 @@ func Decode(msg []byte) (any, error) {
 			return nil, err
 		}
 		m.Old.Kind = TupleKind(kind)
-		return m, nil
+		return m, r.done("delete")
+
+	case TypeTyp:
+		var m Typ
+		var err error
+		if m.OID, err = r.uint32("type oid"); err != nil {
+			return nil, err
+		}
+		if m.Namespace, err = r.str("type namespace"); err != nil {
+			return nil, err
+		}
+		if m.Name, err = r.str("type name"); err != nil {
+			return nil, err
+		}
+		return m, r.done("type")
+
+	case TypeOrigin:
+		var m Origin
+		var err error
+		if m.CommitLSN, err = r.uint64("origin commit lsn"); err != nil {
+			return nil, err
+		}
+		if m.Name, err = r.str("origin name"); err != nil {
+			return nil, err
+		}
+		return m, r.done("origin")
+
+	case TypeMsg:
+		var m Msg
+		flags, err := r.uint8("message flags")
+		if err != nil {
+			return nil, err
+		}
+		m.Transactional = flags&1 != 0
+		if m.LSN, err = r.uint64("message lsn"); err != nil {
+			return nil, err
+		}
+		if m.Prefix, err = r.str("message prefix"); err != nil {
+			return nil, err
+		}
+		length, err := r.uint32("message content length")
+		if err != nil {
+			return nil, err
+		}
+		if err := r.need(int(length), "message content"); err != nil {
+			return nil, err
+		}
+		m.Content = append([]byte(nil), r.b[r.pos:r.pos+int(length)]...)
+		r.pos += int(length)
+		return m, r.done("message")
 
 	case TypeTruncate:
 		var m Truncate
@@ -432,7 +565,7 @@ func Decode(msg []byte) (any, error) {
 			}
 			m.RelationOIDs = append(m.RelationOIDs, oid)
 		}
-		return m, nil
+		return m, r.done("truncate")
 	}
 
 	return nil, fmt.Errorf("unknown message type %q (0x%02x)", rune(msg[0]), msg[0])

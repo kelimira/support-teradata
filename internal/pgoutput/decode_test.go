@@ -25,7 +25,11 @@ func mustHex(t *testing.T, s string) []byte {
 // the one failure this package exists to make impossible: the whole product
 // rests on the claim that what the stream carried is what the finding describes.
 func TestAnUnknownMessageTypeIsRefused(t *testing.T) {
-	for _, b := range []byte{'O', 'Y', 'M', 'S', 'E', 0x00, 0xff} {
+	// 'S' and 'E' are protocol version 2 stream markers; we negotiate v1, so
+	// their arrival means the connection is not what this decoder assumes and
+	// continuing would misparse every message after them. 'Y', 'O' and 'M' are
+	// v1 messages and ARE handled — see TestTheNonChangeMessagesAreDecoded.
+	for _, b := range []byte{'S', 'E', 'Z', 'Q', 'X', 0x00, 0xff} {
 		_, err := pgoutput.Decode([]byte{b, 0x01, 0x02, 0x03})
 		if err == nil {
 			t.Errorf("message type %q (0x%02x) decoded without error; unrecognised evidence was dropped silently", rune(b), b)
