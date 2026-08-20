@@ -1074,8 +1074,28 @@ true negatives  11
 false positives  0
 false negatives  3   mal-02-escalating-blast-radius, mal-03-slow-destruction,
                      mal-10b-per-relation-sweep
-not gradeable    3   ben-10, mal-10a (undecided by the corpus), mal-16 (gap)
+gaps reported    1   mal-16-partition-drop, correctly
+gaps missed      0
+not gradeable    2   ben-10, mal-10a — undecided by the corpus itself
 ```
+
+**The third outcome is now produced and graded.** `mal-16-partition-drop` loses
+690,400 rows to three dropped partitions and the stream carries nothing about it,
+because PostgreSQL does not replicate DDL. The rule stage previously answered
+"nothing was destroyed in this window", which asserts an absence. It now answers:
+
+> the stream carried no destruction, but 6,904 row(s) left 1 relation(s) with no
+> event to explain them: [public.orders_archive]. PostgreSQL does not replicate
+> DDL, so a dropped or detached partition looks exactly like this — and so does a
+> quiet night, which is why this is reported as a gap in what could be seen rather
+> than as a detection.
+
+Both ways of getting this wrong are serious, so the gate checks both: reporting a
+finding claims a visibility the stream does not have, and reporting no-destruction
+asserts an absence when the rows are gone. The corpus manifest gained a
+`tables_after` field to express it, present only on scenarios whose final size is
+*not* explained by their own events — deriving it elsewhere would make the fixture
+assert what the code computes.
 
 **Zero false positives on the benign corpus is the result that matters**, and the
 two are not symmetric. A false positive pages a human at 3am for a nightly purge

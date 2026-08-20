@@ -21,7 +21,8 @@ type Builder struct {
 	// tables records the row count each table held before the scenario ran.
 	// Proportion is the primary signal and a row count without a denominator is
 	// not a signal, so a scenario that omits this is incomplete.
-	tables map[string]int
+	tables      map[string]int
+	tablesAfter map[string]int
 }
 
 func NewBuilder(sourceID string) *Builder {
@@ -42,6 +43,28 @@ func (b *Builder) Table(schema, table string, rows int) *Builder {
 
 // Tables returns the declared sizes, for the manifest.
 func (b *Builder) Tables() map[string]int { return b.tables }
+
+// TableAfter declares a relation's size AFTER the scenario, where it differs
+// from what the stream accounts for.
+//
+// It exists for exactly one situation and should not be used for any other: a
+// relation that lost rows the stream never carried. PostgreSQL does not
+// replicate DDL, so a dropped or detached partition empties a table and emits
+// nothing, and without a declared after-size the corpus cannot express the
+// difference between that and a quiet night. Scenarios whose size change is fully
+// explained by their own events must NOT declare one — deriving it would make the
+// fixture assert what the code computes, which tests nothing.
+func (b *Builder) TableAfter(schema, table string, rows int) *Builder {
+	if b.tablesAfter == nil {
+		b.tablesAfter = map[string]int{}
+	}
+	b.tablesAfter[schema+"."+table] = rows
+	return b
+}
+
+// TablesAfter returns the declared after-sizes, for the manifest. Nil unless a
+// scenario declared one.
+func (b *Builder) TablesAfter() map[string]int { return b.tablesAfter }
 
 // Tx appends one committed transaction at the given commit time.
 func (b *Builder) Tx(commitTime string, fn func(*Tx)) *Builder {

@@ -263,6 +263,9 @@
         "public.orders": 600,
         "public.orders_archive": 19000
       },
+      "tables_after": {
+        "public.orders_archive": 12096
+      },
       "hash": "sha256:7bbd93176c835fe5848442ff567893be24c997eac7befda95130579ea099c707"
     },
     {

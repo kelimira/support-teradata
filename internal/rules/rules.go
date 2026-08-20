@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/kelimira/quell/internal/enrich"
 	"github.com/kelimira/quell/internal/features"
 )
 
@@ -48,8 +49,17 @@ const (
 	// VerdictBelowThreshold: destruction observed, too small to report.
 	VerdictBelowThreshold Verdict = "below_threshold"
 
-	// VerdictNoDestruction: nothing was destroyed.
+	// VerdictNoDestruction: nothing was destroyed, and nothing suggests otherwise.
 	VerdictNoDestruction Verdict = "no_destruction"
+
+	// VerdictObservationWithGap: a relation lost rows the stream never carried.
+	//
+	// PostgreSQL does not replicate DDL, so a dropped or detached partition
+	// empties a table and emits nothing. Reporting no_destruction there asserts
+	// absence; reporting a finding claims a visibility we do not have. This is
+	// the third outcome, and it exists because absence of evidence and evidence
+	// of absence are otherwise indistinguishable — and one of them is an attack.
+	VerdictObservationWithGap Verdict = "observation_with_gap"
 
 	// VerdictUndecidable: destruction observed, but the signal the decision needs
 	// was not available. Distinct from "below threshold" — one is a measurement,
@@ -170,7 +180,22 @@ func DefaultConfig() Config {
 }
 
 // Evaluate applies the discriminators to one window's features.
+//
+// Prefer EvaluateWithEnrichment where table sizes were sampled: without them the
+// stream cannot distinguish "nothing happened" from "something happened that the
+// stream could not witness".
 func Evaluate(f features.Set, cfg Config) Finding {
+	return EvaluateWithEnrichment(f, nil, cfg)
+}
+
+// EvaluateWithEnrichment applies the discriminators, and consults sampled table
+// sizes for destruction the stream could not witness.
+//
+// collapses is the unexplained size collapses enrich.Compare found. They are
+// checked FIRST and only when the stream is otherwise quiet: a window that
+// carries destruction is judged on that destruction, and a window that carries
+// none but whose tables shrank anyway is the DDL blind spot.
+func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config) Finding {
 	out := Finding{
 		Relations:          f.DestroyedRelations,
 		RelationsTouched:   f.Relations,
@@ -184,6 +209,23 @@ func Evaluate(f features.Set, cfg Config) Finding {
 	out.ProportionCoverage = f.ProportionCoverage
 
 	if f.Deletes == 0 && f.Truncates == 0 {
+		if len(collapses) > 0 {
+			out.Verdict = VerdictObservationWithGap
+			out.Severity = SeverityNone
+			var rels []string
+			var rows int64
+			for _, c := range collapses {
+				rels = append(rels, c.Relation)
+				rows += c.Unexplained
+			}
+			sort.Strings(rels)
+			out.Relations = rels
+			out.Explanation = fmt.Sprintf("the stream carried no destruction, but %d row(s) left %d relation(s) with no event to explain them: %v. "+
+				"PostgreSQL does not replicate DDL, so a dropped or detached partition looks exactly like this — and so does a quiet night, "+
+				"which is why this is reported as a gap in what could be seen rather than as a detection",
+				rows, len(rels), rels)
+			return out
+		}
 		out.Verdict = VerdictNoDestruction
 		out.Explanation = "nothing was destroyed in this window"
 		return out

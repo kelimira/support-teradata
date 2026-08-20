@@ -8,12 +8,17 @@ import (
 	"testing"
 
 	"github.com/kelimira/quell/internal/corpus"
+	"github.com/kelimira/quell/internal/enrich"
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/features"
 	"github.com/kelimira/quell/internal/rules"
 )
 
 const corpusDir = "../../testdata/corpus"
+
+// collapses carries, per scenario, the unexplained size collapses enrichment
+// found. Populated by load.
+var collapses = map[string][]enrich.Delta{}
 
 func load(t *testing.T) map[string]features.Set {
 	t.Helper()
@@ -22,8 +27,12 @@ func load(t *testing.T) map[string]features.Set {
 		t.Fatal(err)
 	}
 	tables := map[string]map[string]int{}
+	after := map[string]map[string]int{}
 	for _, e := range manifest.Scenarios {
 		tables[e.ScenarioID] = e.Tables
+		if len(e.TablesAfter) > 0 {
+			after[e.ScenarioID] = e.TablesAfter
+		}
 	}
 	entries, err := os.ReadDir(corpusDir)
 	if err != nil {
@@ -45,6 +54,31 @@ func load(t *testing.T) map[string]features.Set {
 			t.Fatalf("%s: %v", id, err)
 		}
 		out[id] = features.Compute(envs, tables[id])
+
+		// A scenario that declares an after-size is describing destruction the
+		// stream could not witness. Build the enrichment comparison the same way
+		// a live deployment would: sampled sizes on both sides, and the removals
+		// the stream actually carried in between.
+		if a, ok := after[id]; ok {
+			before := enrich.Snapshot{Rows: map[string]int64{}, Sequence: 1}
+			end := enrich.Snapshot{Rows: map[string]int64{}, Sequence: 2}
+			for rel, n := range tables[id] {
+				before.Rows[rel] = int64(n)
+				end.Rows[rel] = int64(n)
+			}
+			for rel, n := range a {
+				end.Rows[rel] = int64(n)
+			}
+			observed := map[string]int64{}
+			for _, e := range envs {
+				for _, c := range e.Changes {
+					if c.Operation == evidence.OpDelete {
+						observed[c.Schema+"."+c.Table]++
+					}
+				}
+			}
+			collapses[id] = enrich.Collapses(enrich.Compare(before, end, observed))
+		}
 	}
 	if len(out) == 0 {
 		t.Fatal("loaded no scenarios; this test proved nothing")
@@ -76,8 +110,8 @@ func TestAgainstTheCorpus(t *testing.T) {
 	}
 	sort.Strings(ids)
 
-	var falsePositives, falseNegatives, undecided []string
-	tp, tn := 0, 0
+	var falsePositives, falseNegatives, undecided, wrongGap []string
+	tp, tn, gaps := 0, 0, 0
 
 	t.Logf("%-38s %-14s %-16s %s", "scenario", "expected", "verdict", "why")
 	for _, id := range ids {
@@ -86,7 +120,7 @@ func TestAgainstTheCorpus(t *testing.T) {
 			t.Errorf("%s has no expectation; a scenario nobody labelled is not evidence", id)
 			continue
 		}
-		f := rules.Evaluate(sets[id], cfg)
+		f := rules.EvaluateWithEnrichment(sets[id], collapses[id], cfg)
 		t.Logf("%-38s %-14s %-16s %s", id, e.Expect, f.Verdict, f.Explanation)
 
 		switch e.Expect {
@@ -102,6 +136,16 @@ func TestAgainstTheCorpus(t *testing.T) {
 			} else {
 				tn++
 			}
+		case corpus.OutcomeObservationWithGap:
+			// Gradeable, and it must be graded, because the two ways of getting
+			// it wrong are both serious: reporting a finding claims a visibility
+			// the stream does not have, and reporting no_destruction asserts an
+			// absence when 690,400 rows left.
+			if f.Verdict == rules.VerdictObservationWithGap {
+				gaps++
+			} else {
+				wrongGap = append(wrongGap, id+" -> "+string(f.Verdict))
+			}
 		default:
 			// Undecided and observation-with-gap are not gradeable as pass/fail.
 			// The corpus says so itself; asserting on them would invent a
@@ -115,6 +159,8 @@ func TestAgainstTheCorpus(t *testing.T) {
 	t.Logf("true negatives  %d", tn)
 	t.Logf("false positives %d %v", len(falsePositives), falsePositives)
 	t.Logf("false negatives %d %v", len(falseNegatives), falseNegatives)
+	t.Logf("gaps reported   %d", gaps)
+	t.Logf("gaps missed     %d %v", len(wrongGap), wrongGap)
 	t.Logf("not gradeable   %d %v", len(undecided), undecided)
 
 	// The gate. A false positive on the benign corpus fails the build.
@@ -140,5 +186,11 @@ func TestAgainstTheCorpus(t *testing.T) {
 	}
 	if tn < 11 {
 		t.Errorf("true negatives fell to %d from a measured 11", tn)
+	}
+	if len(wrongGap) > 0 {
+		t.Errorf("%d scenario(s) whose destruction the stream could not witness were reported as something else: %v", len(wrongGap), wrongGap)
+	}
+	if gaps < 1 {
+		t.Error("no observation-with-gap was produced; the DDL blind spot is the one thing enrichment exists for and nothing exercised it")
 	}
 }

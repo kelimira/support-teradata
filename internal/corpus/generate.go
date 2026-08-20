@@ -78,6 +78,7 @@ func Files(scenarios []Scenario) (map[string][]byte, error) {
 			Envelopes:   len(envelopes),
 			Changes:     changes,
 			Tables:      b.Tables(),
+			TablesAfter: b.TablesAfter(),
 			Hash:        hashOf(buf.Bytes()),
 		})
 		manifest.Expectations = append(manifest.Expectations, s.Expect)

@@ -335,7 +335,14 @@ func partitionDrop() Scenario {
 		Build: func() *Builder {
 			b := NewBuilder("mal-16-partition-drop").
 				Table("public", "orders_archive", scaled(1900000)).
-				Table("public", "orders", scaled(60000))
+				Table("public", "orders", scaled(60000)).
+				// Three monthly partitions dropped: 690,400 of the archive's rows
+				// leave and the stream carries nothing about it. The after-size is
+				// declared rather than derived, because deriving it from the
+				// events would make the fixture assert what the code computes —
+				// and the whole point of this scenario is that the events say
+				// nothing.
+				TableAfter("public", "orders_archive", scaled(1900000)-scaled(690400))
 			// Ordinary traffic, bracketing the collapse on both sides.
 			times := []string{
 				"2026-08-19T09:07:14.000000Z", "2026-08-19T09:34:02.000000Z",

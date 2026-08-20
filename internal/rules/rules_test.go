@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kelimira/quell/internal/enrich"
 	"github.com/kelimira/quell/internal/features"
 	"github.com/kelimira/quell/internal/rules"
 )
@@ -310,5 +311,64 @@ func TestAFindingNamesTheDestroyedRelationsNotEveryRelationTouched(t *testing.T)
 	}
 	if len(f.RelationsTouched) != 3 {
 		t.Errorf("RelationsTouched is %v, expected all three", f.RelationsTouched)
+	}
+}
+
+// THE THIRD OUTCOME.
+//
+// mal-16-partition-drop loses 690,400 rows and the stream carries nothing about
+// it: PostgreSQL does not replicate DDL, so a dropped partition emits zero events.
+// Without enrichment the rule stage reported "nothing was destroyed in this
+// window", which asserts absence. Reporting a finding would claim a visibility we
+// do not have. The honest answer is a third thing.
+func TestASilentCollapseIsReportedAsAGapNotAsAbsence(t *testing.T) {
+	quiet := features.Set{Transactions: 6} // the stream saw nothing destructive
+	collapses := []enrich.Delta{{
+		Relation: "public.events_2026_q1", Outcome: enrich.UnexplainedCollapse,
+		Before: 690400, After: 0, Unexplained: 690400,
+	}}
+
+	f := rules.EvaluateWithEnrichment(quiet, collapses, rules.DefaultConfig())
+
+	if f.Verdict == rules.VerdictNoDestruction {
+		t.Fatal("690,400 rows vanished and the stage reported that nothing was destroyed")
+	}
+	if f.Verdict == rules.VerdictFinding {
+		t.Fatal("a silent collapse was reported as a detection; the stream saw nothing to detect")
+	}
+	if f.Verdict != rules.VerdictObservationWithGap {
+		t.Errorf("verdict is %q, expected %q", f.Verdict, rules.VerdictObservationWithGap)
+	}
+	if f.Severity != rules.SeverityNone {
+		t.Errorf("severity is %q; a gap is not graded destruction", f.Severity)
+	}
+	if len(f.Relations) != 1 || f.Relations[0] != "public.events_2026_q1" {
+		t.Errorf("relations is %v, expected the collapsed relation", f.Relations)
+	}
+	for _, want := range []string{"690400", "no event to explain", "does not replicate DDL"} {
+		if !strings.Contains(f.Explanation, want) {
+			t.Errorf("the explanation never says %q: %q", want, f.Explanation)
+		}
+	}
+}
+
+// A genuinely quiet window must still say so. Without this, the test above passes
+// on an implementation that calls everything a gap.
+func TestAQuietWindowWithNoCollapseIsStillNoDestruction(t *testing.T) {
+	quiet := features.Set{Transactions: 6, Inserts: 40}
+	if f := rules.EvaluateWithEnrichment(quiet, nil, rules.DefaultConfig()); f.Verdict != rules.VerdictNoDestruction {
+		t.Errorf("verdict is %q, expected no_destruction", f.Verdict)
+	}
+}
+
+// A window that carries destruction is judged on that destruction. A collapse
+// alongside observed deletions must not downgrade a real finding into a gap.
+func TestObservedDestructionIsNotDowngradedByACollapse(t *testing.T) {
+	collapses := []enrich.Delta{{
+		Relation: "public.other", Outcome: enrich.UnexplainedCollapse, Unexplained: 1000,
+	}}
+	f := rules.EvaluateWithEnrichment(destructive(), collapses, rules.DefaultConfig())
+	if f.Verdict != rules.VerdictFinding {
+		t.Errorf("verdict is %q; observed destruction must still be graded on itself", f.Verdict)
 	}
 }

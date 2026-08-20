@@ -138,6 +138,12 @@ type Entry struct {
 	Envelopes   int            `json:"envelopes"`
 	Changes     int            `json:"changes"`
 	Tables      map[string]int `json:"tables_before,omitempty"`
+
+	// TablesAfter is present only where a relation's final size is NOT explained
+	// by the events the stream carried — the DDL blind spot. Absent everywhere
+	// else, because deriving it from the stream would make the fixture assert
+	// what the code computes.
+	TablesAfter map[string]int `json:"tables_after,omitempty"`
 	Hash        string         `json:"hash"`
 }
 
