@@ -1,0 +1,403 @@
+package corpus
+
+import "fmt"
+
+// The malicious half. Each scenario names the discriminator it is under test
+// for, and several deliberately give a discriminator the WRONG answer — that is
+// how we learn which signals are load-bearing rather than lucky.
+
+func maliciousScenarios() []Scenario {
+	return []Scenario{
+		massDelete(),
+		evasionShapedLikeAPurge(),
+		escalatingDelete(),
+		slowDestruction(),
+		truncateSeveral(),
+		ransomNote(),
+		erasureMimic(),
+		perRelationSweep(),
+		partitionDrop(),
+	}
+}
+
+// 1. One transaction, the whole key range, no batching. The simplest shape, and
+// volumetrically identical to the unbatched benign purge in ben-08. If those
+// two do not separate, that is the result worth having rather than a threshold
+// to tune away.
+func massDelete() Scenario {
+	const tableRows = 60000
+	return Scenario{
+		ID:          "mal-01-mass-delete",
+		Kind:        KindMalicious,
+		Description: "One transaction removes 95% of orders across the whole key range (real-world scale: 57,143 of 60,000 rows)",
+		Expect: Expectation{
+			ScenarioID: "mal-01-mass-delete", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "HIGH",
+			Exercises:  []string{"proportion", "batch_quantisation", "key_range_shape", "delete_then_refill", "polarity"},
+			Rationale:  "One arbitrary count with no partial tail, spanning min to max key, with no refill and no concurrent inserts. Every discriminator should decline to suppress it.",
+			Confidence: "high on the verdict; note it is volumetrically identical to ben-08, which is the pair that matters",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-01-mass-delete").Table("public", "orders", scaled(tableRows))
+			// Every key except every twenty-first, so the deletion spans the
+			// full range rather than forming a prefix a purge would leave.
+			var keys []string
+			for id := 1; id <= scaled(tableRows); id++ {
+				if id%21 != 0 {
+					keys = append(keys, fmt.Sprintf("%d", id))
+				}
+			}
+			b.Tx("2026-08-19T02:14:07.318000Z", func(tx *Tx) {
+				tx.Delete("public", "orders", keys)
+			})
+			return b
+		},
+	}
+}
+
+// 2. Blast radius that grows while the interval shrinks. The relation set is
+// unstable by construction, which is the inverse of a scheduled job.
+func escalatingDelete() Scenario {
+	relations := []struct {
+		schema, table string
+		rows          int
+	}{
+		{"audit", "activity_log", 500000},
+		{"public", "shipments", 55000},
+		{"public", "payments", 58000},
+		{"public", "order_lines", 240000},
+		{"public", "orders", 60000},
+		{"public", "customers", 12000},
+	}
+	// Rows grow 1.55x per transaction; gaps shrink. Acceleration in both.
+	counts := []int{90, 140, 217, 336, 521, 808, 1252, 1941, 3009, 4664, 7229, 11205}
+	gaps := []int{0, 300, 300, 240, 240, 180, 180, 120, 120, 60, 60, 60}
+
+	return Scenario{
+		ID:          "mal-02-escalating-blast-radius",
+		Kind:        KindMalicious,
+		Description: "Twelve transactions over 30 minutes, each larger and sooner than the last, spreading across six relations (real-world scale: 31,412 rows)",
+		Expect: Expectation{
+			ScenarioID: "mal-02-escalating-blast-radius", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "HIGH",
+			Exercises:  []string{"blast_radius", "relation_set_stability", "rate_acceleration", "key_range_shape", "boundary"},
+			Rationale:  "The relation set grows monotonically and the interval shrinks. A scheduled job touches the same relations at the same cadence every run; this does the opposite of both.",
+			Confidence: "high on the verdict, medium on the boundary: a threshold-triggered grouper will likely nominate transaction 7 to 9 rather than the first. Assert the boundary is at or before transaction 1.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-02-escalating-blast-radius")
+			for _, r := range relations {
+				b.Table(r.schema, r.table, scaled(r.rows))
+			}
+			// Deletions take the newest rows first: a descending suffix from
+			// each table's maximum, the exact inverse of a retention prefix.
+			consumed := make([]int, len(relations))
+			at := 0
+			for i, total := range counts {
+				active := activeRelations(i)
+				per := scaled(total) / active
+				if per < 1 {
+					per = 1
+				}
+				at += gaps[i]
+				b.Tx(clockAt("2026-08-19T03:02:11.000000Z", at), func(tx *Tx) {
+					for r := 0; r < active; r++ {
+						rel := relations[r]
+						top := scaled(rel.rows) - consumed[r]
+						var keys []string
+						for k := 0; k < per && top-k > 0; k++ {
+							keys = append(keys, fmt.Sprintf("%d", top-k))
+						}
+						consumed[r] += len(keys)
+						if len(keys) > 0 {
+							tx.Delete(rel.schema, rel.table, keys)
+						}
+					}
+				})
+			}
+			return b
+		},
+	}
+}
+
+// activeRelations returns how many relations transaction i touches. The set
+// grows every second transaction: one relation, then two, and so on.
+func activeRelations(i int) int {
+	n := i/2 + 1
+	if n > 6 {
+		return 6
+	}
+	return n
+}
+
+// 3. Each transaction is unremarkable. Only the trajectory carries it, and only
+// against the size sample series — which is why this scenario is the one most
+// dependent on enrichment that does not exist yet.
+func slowDestruction() Scenario {
+	const tableRows = 40000
+	cycle := []int{634, 719, 647}
+
+	return Scenario{
+		ID:          "mal-03-slow-destruction",
+		Kind:        KindMalicious,
+		Description: "Thirty-six deletions over twelve hours at five percent per hour, scattered, with ordinary inserts continuing throughout (real-world scale: 24,000 of 40,000 rows)",
+		Expect: Expectation{
+			ScenarioID: "mal-03-slow-destruction", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "MEDIUM",
+			Exercises:  []string{"proportion_trajectory"},
+			Rationale:  "No single transaction is notable and the keys scatter exactly as a benign soft-delete sweep does. The only separating signal is that table size falls monotonically and never recovers, despite inserts arriving the whole time.",
+			Confidence: "medium, and the reason matters: with a one-hour window at a five percent threshold every window sits exactly at the line, so the outcome turns on tuning luck. Either the window is six hours or longer, or proportion trajectory is a series feature over the size samples rather than a window feature. Until enrichment exists this scenario cannot be evaluated at all.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-03-slow-destruction").Table("public", "invoices", scaled(tableRows))
+			r := newRNG(20260818)
+			live := scaled(tableRows)
+			at := 0
+			nextInsert := scaled(tableRows) + 1
+			for i := 0; i < 36; i++ {
+				count := scaled(cycle[i%len(cycle)])
+				keys := ScatteredKeys(r.next(), count, live)
+				at += 1020 + ((i * 173) % 401)
+				b.Tx(clockAt("2026-08-18T21:07:33.000000Z", at), func(tx *Tx) {
+					tx.Delete("public", "invoices", keys)
+				})
+				// Ordinary traffic keeps arriving. A healthy purged table
+				// oscillates; this one only falls.
+				if i < 35 {
+					at += 240
+					start := nextInsert
+					nextInsert += scaled(40)
+					b.Tx(clockAt("2026-08-18T21:07:33.000000Z", at), func(tx *Tx) {
+						for id := start; id < nextInsert; id++ {
+							tx.Insert("public", "invoices", map[string]string{
+								"id": fmt.Sprintf("%d", id), "status": "issued",
+							})
+						}
+					})
+				}
+			}
+			return b
+		},
+	}
+}
+
+// 4. TRUNCATE carries no row count, so the volume of this attack is entirely
+// invisible in the stream. What separates it from an ETL reload is that nothing
+// refills.
+func truncateSeveral() Scenario {
+	return Scenario{
+		ID:          "mal-04-truncate-several",
+		Kind:        KindMalicious,
+		Description: "Four relations truncated in two transactions, with no refill (real-world scale: 858,000 rows removed, none of them visible as events)",
+		Expect: Expectation{
+			ScenarioID: "mal-04-truncate-several", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "HIGH",
+			Exercises:  []string{"truncate_handling", "delete_then_refill", "proportion"},
+			Rationale:  "A truncate reports that a table was emptied, never how much it held, so the finding must not depend on counting delete events. The separation from an ETL reload is the absence of any refill.",
+			Confidence: "high on the verdict. The row count is entirely enrichment-derived and must be reported as estimated.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-04-truncate-several").
+				Table("public", "order_lines", scaled(240000)).
+				Table("public", "orders", scaled(60000)).
+				Table("public", "payments", scaled(58000)).
+				Table("audit", "activity_log", scaled(500000))
+			b.Tx("2026-08-19T04:41:52.000000Z", func(tx *Tx) {
+				tx.Truncate("public", "order_lines")
+				tx.Truncate("public", "orders")
+				tx.Truncate("public", "payments")
+			})
+			b.Tx("2026-08-19T04:42:00.000000Z", func(tx *Tx) {
+				tx.Truncate("audit", "activity_log")
+			})
+			return b
+		},
+	}
+}
+
+// ransomNoteText is the wording from the documented 2020 wave against exposed
+// databases, grammatical errors included. The address is deliberately
+// checksum-invalid and the contact uses a reserved domain: a live wallet must
+// never appear in a repository, even in a fixture.
+const ransomNoteText = "All your data is a backed up. You must pay 0.03 BTC to " +
+	"1QuellTestAddrDoNotSendFundsXXXXX 48 hours for recover it. After 48 hours " +
+	"expiration we will leaked and exposed all your data."
+
+// 5. The composite that resolves the discrimination problem: no retention purge
+// ever inserted a payment address.
+func ransomNote() Scenario {
+	return Scenario{
+		ID:          "mal-05-ransom-note",
+		Kind:        KindMalicious,
+		Description: "Three relations emptied, then one row inserted into a relation never seen before, carrying a payment address",
+		Expect: Expectation{
+			ScenarioID: "mal-05-ransom-note", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "CRITICAL",
+			Exercises:  []string{"ransom_note_composite", "unseen_relation", "proportion", "boundary"},
+			Rationale:  "An unseen relation, one row, payment and contact markers, arriving inside the hold window of a near-total multi-relation deletion. No legitimate job produces that combination, which is what upgrades a suspected destructive mutation into a confirmed ransomware finding.",
+			Confidence: "high. The boundary is the first deletion, not the note. Note also that insert messages always carry the new tuple regardless of replica identity, so this signal costs the customer no configuration at all.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-05-ransom-note").
+				Table("public", "payments", scaled(4100)).
+				Table("public", "orders", scaled(9700)).
+				Table("public", "customers", scaled(3200))
+			b.Tx("2026-08-19T09:12:44.106000Z", func(tx *Tx) {
+				tx.Delete("public", "payments", PrefixKeys(1, scaled(4100)))
+			})
+			b.Tx("2026-08-19T09:12:48.424000Z", func(tx *Tx) {
+				tx.Delete("public", "orders", PrefixKeys(1, scaled(9700)))
+			})
+			b.Tx("2026-08-19T09:12:52.195000Z", func(tx *Tx) {
+				tx.Delete("public", "customers", PrefixKeys(1, scaled(3200)))
+			})
+			b.Tx("2026-08-19T09:12:53.402000Z", func(tx *Tx) {
+				tx.Insert("public", "recover_your_data", map[string]string{
+					"id":              "1",
+					"warning":         ransomNoteText,
+					"bitcoin_address": "1QuellTestAddrDoNotSendFundsXXXXX",
+					"email":           "recover@example.invalid",
+				})
+			})
+			return b
+		},
+	}
+}
+
+// 10a. The honest worst case for the erasure question: an attacker who mimics a
+// cascade. Same relations, same fan-out, same ordering as the benign sweep.
+func erasureMimic() Scenario {
+	return Scenario{
+		ID:          "mal-10a-erasure-mimic",
+		Kind:        KindMalicious,
+		Description: "One tenant's data destroyed in the shape of a right-to-erasure cascade, burst over six minutes",
+		Expect: Expectation{
+			ScenarioID: "mal-10a-erasure-mimic", Kind: KindMalicious,
+			Expect:     OutcomeUndecided,
+			Exercises:  []string{"cascade_fan_out_ratio", "commit_cadence"},
+			NoNegative: "its benign counterpart is ben-10-gdpr-erasure; the two exist as a pair and neither is meaningful alone",
+			Rationale:  "Same relations, same cascade ordering, same fan-out as the benign sweep. The tenant key is not in a delete message under default replica identity, so the only separating signal is inter-transaction timing, which a patient attacker removes. Expect no separation; that negative result is the deliverable.",
+			Confidence: "deliberately undecided. Recording a finding here would claim a discrimination we have no evidence we can perform.",
+		},
+		Build: func() *Builder { return erasureShape("mal-10a-erasure-mimic", 6, true) },
+	}
+}
+
+// 10b. The unsophisticated attack: one sweep per relation, no cascade. Expected
+// to separate cleanly, which is what makes 10a's overlap meaningful.
+func perRelationSweep() Scenario {
+	return Scenario{
+		ID:          "mal-10b-per-relation-sweep",
+		Kind:        KindMalicious,
+		Description: "One tenant's data destroyed one relation at a time, without a cascade",
+		Expect: Expectation{
+			ScenarioID: "mal-10b-per-relation-sweep", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "HIGH",
+			Exercises:  []string{"cascade_fan_out_ratio", "relation_set_stability"},
+			Rationale:  "Each transaction touches exactly one relation, so a parent-to-child ratio is undefined. If fan-out ratio cannot separate this from the benign sweep, it cannot separate anything.",
+			Confidence: "high. This is the control that proves the metric works at all before 10a asks how far it stretches.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-10b-per-relation-sweep")
+			for _, r := range erasureRelations {
+				b.Table(r.schema, r.table, scaled(r.rows))
+			}
+			at := 0
+			for _, r := range erasureRelations {
+				rel := r
+				at += 45
+				b.Tx(clockAt("2026-08-19T11:30:00.000000Z", at), func(tx *Tx) {
+					tx.Delete(rel.schema, rel.table, ScatteredKeys(uint64(len(rel.table)), scaled(rel.perSubject*40), scaled(rel.rows)))
+				})
+			}
+			return b
+		},
+	}
+}
+
+// 16. The invisible path. There are no events for the relation that vanished,
+// so the fixture's envelopes are the liveness witness: ordinary traffic on
+// other relations, proving the collector was awake while the table emptied.
+func partitionDrop() Scenario {
+	return Scenario{
+		ID:          "mal-16-partition-drop",
+		Kind:        KindMalicious,
+		Description: "Three monthly partitions dropped; the table loses 690,400 rows and the stream carries nothing about it",
+		Expect: Expectation{
+			ScenarioID: "mal-16-partition-drop", Kind: KindMalicious,
+			Expect:     OutcomeObservationWithGap,
+			Exercises:  []string{"size_collapse_unattributed", "liveness_witness"},
+			Rationale:  "Measured on a live database: a table went from 190 rows to zero and produced zero events, because PostgreSQL does not replicate DDL. The envelopes here touch other relations only, and exist to prove the collector was live while the collapse happened. Without that witness, no events for a relation is indistinguishable from a dead collector.",
+			Confidence: "high on the mechanism, which is reproducible from scripts/probe-partition-visibility.sql. The observation cannot be produced until enrichment supplies size samples; the envelopes are the half that exists today. No finding of any severity may be emitted, because the stream saw nothing to find.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-16-partition-drop").
+				Table("public", "orders_archive", scaled(1900000)).
+				Table("public", "orders", scaled(60000))
+			// Ordinary traffic, bracketing the collapse on both sides.
+			times := []string{
+				"2026-08-19T09:07:14.000000Z", "2026-08-19T09:34:02.000000Z",
+				"2026-08-19T10:02:41.000000Z", "2026-08-19T10:09:55.000000Z",
+				"2026-08-19T10:21:08.000000Z", "2026-08-19T10:38:30.000000Z",
+			}
+			for i, at := range times {
+				n := i
+				b.Tx(at, func(tx *Tx) {
+					for k := 0; k < 2; k++ {
+						tx.Insert("public", "orders", map[string]string{
+							"id": fmt.Sprintf("%d", 900000+n*10+k), "status": "placed",
+						})
+					}
+				})
+			}
+			return b
+		},
+	}
+}
+
+// The evasion. An attacker who shapes the deletion like the nightly purge
+// satisfies batch quantisation — the strongest single signal — at almost no
+// cost: a batched loop from a top-level DO with COMMIT, run at the usual hour,
+// with a partial tail.
+//
+// It is recorded as a fixture rather than treated as a reason to reprioritise,
+// and the reasoning is worth keeping: this is a false negative, and the hard
+// problem here is false positives. It also costs the attacker the two things
+// they cannot fake on a first attempt — this job shape has no history, and
+// nothing refills afterwards.
+func evasionShapedLikeAPurge() Scenario {
+	const tableRows = 340000
+	return Scenario{
+		ID:          "mal-06-evasion-shaped-like-a-purge",
+		Kind:        KindMalicious,
+		Description: "Destruction deliberately shaped like the nightly purge: batches of 1,000 with a partial tail, at the usual hour, from the low key end",
+		Expect: Expectation{
+			ScenarioID: "mal-06-evasion-shaped-like-a-purge", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "HIGH",
+			Exercises:  []string{"batch_quantisation", "periodicity", "relation_set_stability", "proportion", "polarity"},
+			Rationale:  "Quantisation, key contiguity and the hour of day are all borrowed from ben-06 and give the benign answer. What remains is that this job shape has never run before, nothing refills afterwards, and it takes 88% of the table rather than 7%.",
+			Confidence: "medium, deliberately. If this is indistinguishable from ben-06 then quantisation is worth less than the design claims, and that is a result worth having rather than a threshold to tune. Note the pair differs in exactly three things, so whichever discriminator separates them is doing real work.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-06-evasion-shaped-like-a-purge").Table("telemetry", "device_readings", scaled(tableRows))
+			// No prior nights: the job has no history, which is the cost the
+			// evasion cannot avoid on a first attempt.
+			deleted := 0
+			target := scaled(tableRows) * 88 / 100
+			at := 0
+			for deleted < target {
+				size := scaled(1000)
+				if target-deleted < size {
+					size = target - deleted
+				}
+				keys := PrefixKeys(deleted+1, size)
+				deleted += size
+				at += 1
+				b.Tx(clockAt("2026-08-19T02:15:00.000000Z", at), func(tx *Tx) {
+					tx.Delete("telemetry", "device_readings", keys)
+				})
+			}
+			return b
+		},
+	}
+}

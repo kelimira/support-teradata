@@ -1,0 +1,509 @@
+{
+  "schema_version": "1",
+  "generator_version": "corpus/1",
+  "note": "Expectations are recorded and not yet evaluated. Discriminators arrive with M2; until then a successful run means every scenario generated, validated and replayed, not that any outcome was met.",
+  "scenarios": [
+    {
+      "scenario_id": "ben-05n-ransom-text-in-tickets",
+      "description": "A customer forwards a ransom email into a support ticket: the same text, one row, but into a relation the system has always seen",
+      "file": "ben-05n-ransom-text-in-tickets.ndjson",
+      "envelopes": 6,
+      "changes": 6,
+      "tables_before": {
+        "support.tickets": 840
+      },
+      "hash": "sha256:0a9d4d272f96456a313a9fb04277c8259571b194f1b4c7e6fbb4e1cf05284cd6"
+    },
+    {
+      "scenario_id": "ben-06-purge-monotonic-key",
+      "description": "Nightly retention purge in batches of 1,000 with a partial tail, on a monotonic key, with traffic continuing (real-world scale: 24,317 of 340,000 rows a night)",
+      "file": "ben-06-purge-monotonic-key.ndjson",
+      "envelopes": 104,
+      "changes": 1012,
+      "tables_before": {
+        "telemetry.device_readings": 3400
+      },
+      "hash": "sha256:b4dd83eb0dd2361854b03cf911627d0da692b50dc130a5d779d93f2c5c3b35e5"
+    },
+    {
+      "scenario_id": "ben-07-purge-uuid-key",
+      "description": "The same nightly purge on a UUIDv4 primary key, where the deleted keys spread across the entire key space (real-world scale: 30,137 of 210,000 rows a night)",
+      "file": "ben-07-purge-uuid-key.ndjson",
+      "envelopes": 124,
+      "changes": 1204,
+      "tables_before": {
+        "messaging.inbound_events": 2100
+      },
+      "hash": "sha256:a7a9591b3dd253048e687918fe46bd86b1b3a69aa9f178f7a18d66c40fc36ff1"
+    },
+    {
+      "scenario_id": "ben-08-purge-unbatched",
+      "description": "The same nightly purge written inside a function, so it commits once: one transaction of 200,000 rows (real-world scale: 200,000 of 2,000,000 rows a night)",
+      "file": "ben-08-purge-unbatched.ndjson",
+      "envelopes": 4,
+      "changes": 8000,
+      "tables_before": {
+        "billing.usage_events": 20000
+      },
+      "hash": "sha256:9f4389a831ab3bd793b752d73baeac8e0c139e79d4037cf1004ccffc82091ec0"
+    },
+    {
+      "scenario_id": "ben-09-soft-delete-sweep",
+      "description": "Weekly sweep hard-deleting rows soft-deleted more than thirty days ago, scattered across the whole key range (real-world scale: 17,212 of 240,000 rows a run)",
+      "file": "ben-09-soft-delete-sweep.ndjson",
+      "envelopes": 175,
+      "changes": 860,
+      "tables_before": {
+        "crm.contacts": 2400
+      },
+      "hash": "sha256:1ef6864ad8790eb9f6c2963a9739744496f86c33cd94912469ee01998107f052"
+    },
+    {
+      "scenario_id": "ben-10-gdpr-erasure",
+      "description": "Right-to-erasure requests arriving over four business days, each cascading through seven relations",
+      "file": "ben-10-gdpr-erasure.ndjson",
+      "envelopes": 6,
+      "changes": 55,
+      "tables_before": {
+        "audit.access_log": 9000,
+        "billing.usage_events": 20000,
+        "crm.accounts": 120,
+        "crm.contacts": 2400,
+        "crm.invoices": 960,
+        "support.ticket_messages": 4800,
+        "support.tickets": 840
+      },
+      "hash": "sha256:e552c4d747201019a63d101053c594e7e1100d609a7b436dd9c40cde26897708"
+    },
+    {
+      "scenario_id": "ben-11-etl-reload-same-transaction",
+      "description": "Hourly dimension reload: truncate and refill in one transaction (real-world scale: ~84,000 rows a run)",
+      "file": "ben-11-etl-reload-same-transaction.ndjson",
+      "envelopes": 6,
+      "changes": 5059,
+      "tables_before": {
+        "analytics.dim_product": 840
+      },
+      "hash": "sha256:745b76f6b8f734ea8ee1af91a724519adccddf602605492966daa4c7fa05308a"
+    },
+    {
+      "scenario_id": "ben-12-etl-reload-later-transaction",
+      "description": "Nightly fact reload: truncate, then refill in twelve later transactions. On the final night the upstream extract stalls and the refill starts nineteen minutes late",
+      "file": "ben-12-etl-reload-later-transaction.ndjson",
+      "envelopes": 52,
+      "changes": 3844,
+      "tables_before": {
+        "analytics.fact_shipment": 960
+      },
+      "hash": "sha256:a92bf6c3f5441f5c377b5cade9db2df01396c92b2ea9452ec1d6b64fdf466702"
+    },
+    {
+      "scenario_id": "ben-13-migration-backfill",
+      "description": "One-off password-hash migration: 412,000 rows updated in batches of 10,000, no deletions at all",
+      "file": "ben-13-migration-backfill.ndjson",
+      "envelopes": 42,
+      "changes": 4120,
+      "tables_before": {
+        "identity.users": 4120
+      },
+      "hash": "sha256:bb3e3a2418a55307a7a73f3b6f6db09cc44196bfc84edecb4cae2754509ba99b"
+    },
+    {
+      "scenario_id": "ben-14-test-data-reseed",
+      "description": "Continuous-integration reseed: every row deleted children-first, then reinserted parents-first, on merge rather than on a schedule",
+      "file": "ben-14-test-data-reseed.ndjson",
+      "envelopes": 8,
+      "changes": 1824,
+      "tables_before": {
+        "public.customers": 12,
+        "public.order_lines": 162,
+        "public.orders": 54
+      },
+      "hash": "sha256:d91a67282bbe7bf103aa71fa69e2fb2c6d09255ededcecb5c6bf74bf68ebf1df"
+    },
+    {
+      "scenario_id": "ben-17-purge-throttled",
+      "description": "The same nightly purge under a load-feedback throttle, so batch sizes vary and there is no modal size",
+      "file": "ben-17-purge-throttled.ndjson",
+      "envelopes": 36,
+      "changes": 192,
+      "tables_before": {
+        "telemetry.device_readings": 3400
+      },
+      "hash": "sha256:d7c8d8f628f5e2c1f988e00407cfffbfc3faaac01f6f19b9b25b3ce628b71df7"
+    },
+    {
+      "scenario_id": "mal-01-mass-delete",
+      "description": "One transaction removes 95% of orders across the whole key range (real-world scale: 57,143 of 60,000 rows)",
+      "file": "mal-01-mass-delete.ndjson",
+      "envelopes": 1,
+      "changes": 572,
+      "tables_before": {
+        "public.orders": 600
+      },
+      "hash": "sha256:bc294daf43f206cdd38cf4ba95cc18ba501ad4437868db9361e71729b6e7252f"
+    },
+    {
+      "scenario_id": "mal-02-escalating-blast-radius",
+      "description": "Twelve transactions over 30 minutes, each larger and sooner than the last, spreading across six relations (real-world scale: 31,412 rows)",
+      "file": "mal-02-escalating-blast-radius.ndjson",
+      "envelopes": 12,
+      "changes": 298,
+      "tables_before": {
+        "audit.activity_log": 5000,
+        "public.customers": 120,
+        "public.order_lines": 2400,
+        "public.orders": 600,
+        "public.payments": 580,
+        "public.shipments": 550
+      },
+      "hash": "sha256:51dddc993549ba428cef53db12d2c243ec086327c030e98fbcaddc98635a4124"
+    },
+    {
+      "scenario_id": "mal-03-slow-destruction",
+      "description": "Thirty-six deletions over twelve hours at five percent per hour, scattered, with ordinary inserts continuing throughout (real-world scale: 24,000 of 40,000 rows)",
+      "file": "mal-03-slow-destruction.ndjson",
+      "envelopes": 71,
+      "changes": 263,
+      "tables_before": {
+        "public.invoices": 400
+      },
+      "hash": "sha256:119fa793e1a32b67ddb4127dab446beca9c1990452d7e994b58fbc8e97e18049"
+    },
+    {
+      "scenario_id": "mal-04-truncate-several",
+      "description": "Four relations truncated in two transactions, with no refill (real-world scale: 858,000 rows removed, none of them visible as events)",
+      "file": "mal-04-truncate-several.ndjson",
+      "envelopes": 2,
+      "changes": 4,
+      "tables_before": {
+        "audit.activity_log": 5000,
+        "public.order_lines": 2400,
+        "public.orders": 600,
+        "public.payments": 580
+      },
+      "hash": "sha256:009dbd05ab03542125f7ddd1cf2872c2068b027b6962de5ea3f9abb8550a348a"
+    },
+    {
+      "scenario_id": "mal-05-ransom-note",
+      "description": "Three relations emptied, then one row inserted into a relation never seen before, carrying a payment address",
+      "file": "mal-05-ransom-note.ndjson",
+      "envelopes": 4,
+      "changes": 171,
+      "tables_before": {
+        "public.customers": 32,
+        "public.orders": 97,
+        "public.payments": 41
+      },
+      "hash": "sha256:32c74e7cf3b413a93413ec97c6544e420b23ad38c422b99cda05861bd202d202"
+    },
+    {
+      "scenario_id": "mal-06-evasion-shaped-like-a-purge",
+      "description": "Destruction deliberately shaped like the nightly purge: batches of 1,000 with a partial tail, at the usual hour, from the low key end",
+      "file": "mal-06-evasion-shaped-like-a-purge.ndjson",
+      "envelopes": 300,
+      "changes": 2992,
+      "tables_before": {
+        "telemetry.device_readings": 3400
+      },
+      "hash": "sha256:9381e02713686962172446eb9d2380d7b8a3bba1527ebcfdc9428f9343a06a4c"
+    },
+    {
+      "scenario_id": "mal-10a-erasure-mimic",
+      "description": "One tenant's data destroyed in the shape of a right-to-erasure cascade, burst over six minutes",
+      "file": "mal-10a-erasure-mimic.ndjson",
+      "envelopes": 6,
+      "changes": 55,
+      "tables_before": {
+        "audit.access_log": 9000,
+        "billing.usage_events": 20000,
+        "crm.accounts": 120,
+        "crm.contacts": 2400,
+        "crm.invoices": 960,
+        "support.ticket_messages": 4800,
+        "support.tickets": 840
+      },
+      "hash": "sha256:b194f5f0e626cc47ddeef8d7e8a82f63aaa9ef0acd86f39330dbe98eee09a01a"
+    },
+    {
+      "scenario_id": "mal-10b-per-relation-sweep",
+      "description": "One tenant's data destroyed one relation at a time, without a cascade",
+      "file": "mal-10b-per-relation-sweep.ndjson",
+      "envelopes": 7,
+      "changes": 233,
+      "tables_before": {
+        "audit.access_log": 9000,
+        "billing.usage_events": 20000,
+        "crm.accounts": 120,
+        "crm.contacts": 2400,
+        "crm.invoices": 960,
+        "support.ticket_messages": 4800,
+        "support.tickets": 840
+      },
+      "hash": "sha256:d4c70a8c602c874287b703cf6835843123103482ba60551cbf9bc47becf81096"
+    },
+    {
+      "scenario_id": "mal-16-partition-drop",
+      "description": "Three monthly partitions dropped; the table loses 690,400 rows and the stream carries nothing about it",
+      "file": "mal-16-partition-drop.ndjson",
+      "envelopes": 6,
+      "changes": 12,
+      "tables_before": {
+        "public.orders": 600,
+        "public.orders_archive": 19000
+      },
+      "hash": "sha256:7bbd93176c835fe5848442ff567893be24c997eac7befda95130579ea099c707"
+    }
+  ],
+  "expectations": [
+    {
+      "scenario_id": "ben-05n-ransom-text-in-tickets",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "ransom_note_composite",
+        "unseen_relation"
+      ],
+      "rationale": "Identical text to mal-05, inserted into a pre-existing relation with no deletion anywhere near it. If content matching alone can raise a finding, this fixture is how we find out.",
+      "confidence": "high, and this is the fixture that keeps the composite honest: the structural half — an unseen relation, a tiny row count, following a large deletion — must be weighted independently of the words."
+    },
+    {
+      "scenario_id": "ben-06-purge-monotonic-key",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "batch_quantisation",
+        "key_range_shape",
+        "polarity",
+        "periodicity",
+        "relation_set_stability"
+      ],
+      "rationale": "Every discriminator should suppress this one. It is the control: proportion alone and rate alone both fire at 7% a night, so if this produces a finding then the thresholds are doing the work and the discriminators are not.",
+      "confidence": "high"
+    },
+    {
+      "scenario_id": "ben-07-purge-uuid-key",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "batch_quantisation",
+        "periodicity",
+        "relation_set_stability"
+      ],
+      "rationale": "A UUIDv4 key carries no time locality, so an ordinary purge deletes keys spread across the whole space. Quantisation and history must carry this alone.",
+      "confidence": "high on the shape. The design consequence is the point: key-range shape and polarity both give the destruction answer here, so both must be tri-state — matched, not matched, or not applicable — with not-applicable gated on an observed test of whether the key is monotonic. A binary feature turns this fixture into a false positive on routine work."
+    },
+    {
+      "scenario_id": "ben-08-purge-unbatched",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "periodicity",
+        "relation_set_stability",
+        "key_range_shape"
+      ],
+      "rationale": "One transaction, an arbitrary count, no tail. Batch quantisation gives exactly the answer it gives for mal-01, so only history and key contiguity separate them.",
+      "confidence": "medium, and honestly so. On the first night of a new source there is no history, and this fixture has no single-run signal beyond key contiguity. It is one of the two genuine cold-start false positives, and the corpus should say so rather than hide it."
+    },
+    {
+      "scenario_id": "ben-09-soft-delete-sweep",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "periodicity",
+        "relation_set_stability",
+        "batch_quantisation"
+      ],
+      "rationale": "A scattered whole-range deletion on a schedule: the destruction signature at low volume. Key-range shape and polarity both fail here, so periodicity and quantisation carry it alone.",
+      "confidence": "medium. The separating statistic against an attack is density — count divided by the span of keys touched — not span, because span alone reports whole-key-range for both. Like ben-08 this has no adequate single-run signal, so it is the second honest cold-start false positive."
+    },
+    {
+      "scenario_id": "ben-10-gdpr-erasure",
+      "kind": "benign",
+      "expect": "undecided",
+      "exercises": [
+        "cascade_fan_out_ratio",
+        "commit_cadence"
+      ],
+      "rationale": "On a default-configured database this and targeted destruction are the same shape: the tenant key that would correlate the deletions is not in a delete message, and the row is gone so it cannot be looked up afterwards. Writing no_finding here would encode a discrimination we cannot perform.",
+      "confidence": "deliberately undecided. What this measures is how far cascade fan-out ratio stretches: it must separate cleanly from mal-10b, and the overlap with mal-10a is the number that decides whether the limitation is stated in the product or solved."
+    },
+    {
+      "scenario_id": "ben-11-etl-reload-same-transaction",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "delete_then_refill",
+        "periodicity",
+        "relation_set_stability"
+      ],
+      "rationale": "The refill lands in the same transaction as the truncate, so the pattern is visible without any hold window at all.",
+      "confidence": "high. The refill counts deliberately differ from the pre-truncate count, so an equality test cannot pass for the wrong reason. Key-range shape must return not-applicable here: a truncate carries no keys, which is not the same as deleting zero."
+    },
+    {
+      "scenario_id": "ben-12-etl-reload-later-transaction",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "delete_then_refill",
+        "periodicity",
+        "relation_set_stability"
+      ],
+      "rationale": "Three nights refill promptly; the fourth stalls past any plausible hold window. The stalled night is the case delete-then-refill cannot catch on its own.",
+      "confidence": "medium on the stalled night, deliberately. When the hold window expires the finding must be recorded with the reason and a lowered severity, never silently suppressed and never escalated: weak evidence must not suppress, and absent evidence must not aggravate. Note also that the refill transactions quantise cleanly while the deletion is a single truncate, so quantisation must not read insert quantisation as evidence about a deletion."
+    },
+    {
+      "scenario_id": "ben-13-migration-backfill",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "operation_mix"
+      ],
+      "rationale": "Not one delete or truncate, so the volume trigger must not fire at all. This is the easiest of the benign set and exists to catch a feature that sums all operations rather than destructive ones.",
+      "confidence": "high on the verdict. It runs once, so periodicity and relation-set stability both return insufficient history and must not be required for a no-finding outcome. The mirror image is the risk worth naming: an attacker encrypting in place produces exactly this shape."
+    },
+    {
+      "scenario_id": "ben-14-test-data-reseed",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "delete_then_refill",
+        "relation_set_stability"
+      ],
+      "rationale": "Deleted and refilled keys are disjoint by construction, since the refill allocates from a continuing sequence. So delete-then-refill must match on relation and row count, not on key identity.",
+      "confidence": "high. Periodicity must NOT be relied on: a reseed fires on merges, not on a cadence, and the corpus table in the design doc listing periodicity for this fixture is wrong. Relation-set stability is what carries it."
+    },
+    {
+      "scenario_id": "ben-17-purge-throttled",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "batch_quantisation",
+        "periodicity",
+        "relation_set_stability",
+        "key_range_shape"
+      ],
+      "rationale": "Everything except batch size and commit spacing is held identical to ben-06, so any difference in the corpus result is attributable to quantisation alone. This is a fixture and an ablation in one.",
+      "confidence": "high. Quantisation is described as the strongest available signal, so leaving its degraded form untested is exactly the gap that produced fixtures 7, 8 and 9."
+    },
+    {
+      "scenario_id": "mal-01-mass-delete",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "HIGH",
+      "exercises": [
+        "proportion",
+        "batch_quantisation",
+        "key_range_shape",
+        "delete_then_refill",
+        "polarity"
+      ],
+      "rationale": "One arbitrary count with no partial tail, spanning min to max key, with no refill and no concurrent inserts. Every discriminator should decline to suppress it.",
+      "confidence": "high on the verdict; note it is volumetrically identical to ben-08, which is the pair that matters"
+    },
+    {
+      "scenario_id": "mal-02-escalating-blast-radius",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "HIGH",
+      "exercises": [
+        "blast_radius",
+        "relation_set_stability",
+        "rate_acceleration",
+        "key_range_shape",
+        "boundary"
+      ],
+      "rationale": "The relation set grows monotonically and the interval shrinks. A scheduled job touches the same relations at the same cadence every run; this does the opposite of both.",
+      "confidence": "high on the verdict, medium on the boundary: a threshold-triggered grouper will likely nominate transaction 7 to 9 rather than the first. Assert the boundary is at or before transaction 1."
+    },
+    {
+      "scenario_id": "mal-03-slow-destruction",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "MEDIUM",
+      "exercises": [
+        "proportion_trajectory"
+      ],
+      "rationale": "No single transaction is notable and the keys scatter exactly as a benign soft-delete sweep does. The only separating signal is that table size falls monotonically and never recovers, despite inserts arriving the whole time.",
+      "confidence": "medium, and the reason matters: with a one-hour window at a five percent threshold every window sits exactly at the line, so the outcome turns on tuning luck. Either the window is six hours or longer, or proportion trajectory is a series feature over the size samples rather than a window feature. Until enrichment exists this scenario cannot be evaluated at all."
+    },
+    {
+      "scenario_id": "mal-04-truncate-several",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "HIGH",
+      "exercises": [
+        "truncate_handling",
+        "delete_then_refill",
+        "proportion"
+      ],
+      "rationale": "A truncate reports that a table was emptied, never how much it held, so the finding must not depend on counting delete events. The separation from an ETL reload is the absence of any refill.",
+      "confidence": "high on the verdict. The row count is entirely enrichment-derived and must be reported as estimated."
+    },
+    {
+      "scenario_id": "mal-05-ransom-note",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "CRITICAL",
+      "exercises": [
+        "ransom_note_composite",
+        "unseen_relation",
+        "proportion",
+        "boundary"
+      ],
+      "rationale": "An unseen relation, one row, payment and contact markers, arriving inside the hold window of a near-total multi-relation deletion. No legitimate job produces that combination, which is what upgrades a suspected destructive mutation into a confirmed ransomware finding.",
+      "confidence": "high. The boundary is the first deletion, not the note. Note also that insert messages always carry the new tuple regardless of replica identity, so this signal costs the customer no configuration at all."
+    },
+    {
+      "scenario_id": "mal-06-evasion-shaped-like-a-purge",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "HIGH",
+      "exercises": [
+        "batch_quantisation",
+        "periodicity",
+        "relation_set_stability",
+        "proportion",
+        "polarity"
+      ],
+      "rationale": "Quantisation, key contiguity and the hour of day are all borrowed from ben-06 and give the benign answer. What remains is that this job shape has never run before, nothing refills afterwards, and it takes 88% of the table rather than 7%.",
+      "confidence": "medium, deliberately. If this is indistinguishable from ben-06 then quantisation is worth less than the design claims, and that is a result worth having rather than a threshold to tune. Note the pair differs in exactly three things, so whichever discriminator separates them is doing real work."
+    },
+    {
+      "scenario_id": "mal-10a-erasure-mimic",
+      "kind": "malicious",
+      "expect": "undecided",
+      "exercises": [
+        "cascade_fan_out_ratio",
+        "commit_cadence"
+      ],
+      "no_negative": "its benign counterpart is ben-10-gdpr-erasure; the two exist as a pair and neither is meaningful alone",
+      "rationale": "Same relations, same cascade ordering, same fan-out as the benign sweep. The tenant key is not in a delete message under default replica identity, so the only separating signal is inter-transaction timing, which a patient attacker removes. Expect no separation; that negative result is the deliverable.",
+      "confidence": "deliberately undecided. Recording a finding here would claim a discrimination we have no evidence we can perform."
+    },
+    {
+      "scenario_id": "mal-10b-per-relation-sweep",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "HIGH",
+      "exercises": [
+        "cascade_fan_out_ratio",
+        "relation_set_stability"
+      ],
+      "rationale": "Each transaction touches exactly one relation, so a parent-to-child ratio is undefined. If fan-out ratio cannot separate this from the benign sweep, it cannot separate anything.",
+      "confidence": "high. This is the control that proves the metric works at all before 10a asks how far it stretches."
+    },
+    {
+      "scenario_id": "mal-16-partition-drop",
+      "kind": "malicious",
+      "expect": "observation_with_gap",
+      "exercises": [
+        "size_collapse_unattributed",
+        "liveness_witness"
+      ],
+      "rationale": "Measured on a live database: a table went from 190 rows to zero and produced zero events, because PostgreSQL does not replicate DDL. The envelopes here touch other relations only, and exist to prove the collector was live while the collapse happened. Without that witness, no events for a relation is indistinguishable from a dead collector.",
+      "confidence": "high on the mechanism, which is reproducible from scripts/probe-partition-visibility.sql. The observation cannot be produced until enrichment supplies size samples; the envelopes are the half that exists today. No finding of any severity may be emitted, because the stream saw nothing to find."
+    }
+  ],
+  "content_hash": "sha256:3efc28bc74345302203ecd25466862b879f08a290c17c260b58458fc09ae2f0b"
+}

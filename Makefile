@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus check-docs check
+.PHONY: help build test test-race fixtures corpus corpus-gen check-docs check
 
 help:
 	@echo "Quell - available targets"
@@ -10,7 +10,8 @@ help:
 	@echo "  check-docs    self-test the checkers, then scan the tree"
 	@echo "  check         everything CI runs"
 	@echo ""
-	@echo "  corpus        replay the fixture corpus and print the result"
+	@echo "  corpus        replay the behavioural corpus and print the result"
+	@echo "  corpus-gen    regenerate testdata/corpus, then show the diff"
 	@echo ""
 	@echo "Arriving with M2:"
 	@echo "  corpus-ablate corpus with each discriminator disabled"
@@ -35,7 +36,13 @@ fixtures:
 # Deterministic: the same fixtures always produce the same bytes, so the output
 # is usable as a regression artifact and not only as something to read.
 corpus:
-	go run ./cmd/quell-replay testdata/envelopes
+	go run ./cmd/quell-replay testdata/corpus
+
+# Regenerating an unchanged corpus is a no-op. Review this diff: the scenarios
+# and the committed evidence are meant to describe the same thing.
+corpus-gen:
+	go test ./internal/corpus -run TestCorpusMatchesDisk -update-corpus
+	@git --no-pager diff --stat -- testdata/corpus || true
 
 check-docs:
 	@python3 scripts/check-text.py --self-test

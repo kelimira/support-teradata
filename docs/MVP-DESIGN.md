@@ -472,6 +472,19 @@ is not, all of which produce the shape assigned to destruction:
 Key-range shape stays as a feature, demoted. It is real evidence when the
 assumption holds and it must not be weighted as though it always does.
 
+**And density alone does not separate it.** Measured on the generated corpus:
+the nightly purge in `ben-06` deletes 972 contiguous keys at density 1.000, and
+the mass deletion in `mal-01` deletes 572 keys at density 0.953. Those are
+almost the same number. What separates them is where the deleted keys sit
+relative to the table's extent: the purge takes keys 1 to 972 of a table
+reaching 3,400, while the deletion takes 1 to 600 of a table reaching 600.
+
+So the feature is **prefix extent** — the highest deleted key as a fraction of
+the highest key in the table — not density and not span. Span reports
+whole-key-range for a scattered benign sweep; density reports nearly one for
+both a purge and a full deletion. This was found by generating the corpus and
+measuring it, before any discriminator existed to be wrong.
+
 #### Tenant correlation: what it would have needed
 
 The earlier design listed tenant correlation as the discriminator separating a GDPR
@@ -657,6 +670,23 @@ It is not the acceptance bar; §8.2.1 is.
 | 14 | Test-data reseed | No finding | Delete-then-refill, periodicity |
 | 15 | Duplicate delivery of fixture 1 | One finding, not two | Idempotency |
 | 16 | **Partition drop: table size collapses, zero stream events** | Observation with an explicit gap, **not** a detection | The invisible path (§6.3) |
+
+**Built and generated in `internal/corpus`**, twenty scenarios: nine malicious,
+eleven benign. Two additions the table above does not list, both from designing
+the fixtures rather than from reasoning about them:
+
+- **`mal-06-evasion-shaped-like-a-purge`** — destruction batched at the usual
+  hour with a partial tail, borrowing the benign purge's shape wholesale. It
+  satisfies batch quantisation at almost no cost to the attacker. Recorded as a
+  fixture rather than treated as a reason to reprioritise: this is a false
+  negative, and false positives are the hard problem. It also costs the attacker
+  the two things a first attempt cannot fake — the job shape has no history and
+  nothing refills afterwards.
+- **`ben-17-purge-throttled`** — a load-throttled purge with no modal batch
+  size. Quantisation is described as the strongest available signal, so leaving
+  its degraded middle state untested would be the comfortable-corpus mistake
+  again. Everything but batch size and commit spacing is held identical to
+  `ben-06`, making it a fixture and an ablation at once.
 
 Fixtures 7, 8 and 9 exist because the first version of this corpus encoded the
 friendly case of each: a batched purge on a monotonic key. Every discriminator
