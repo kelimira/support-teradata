@@ -11,8 +11,19 @@ import (
 func destructive() features.Set {
 	return features.Set{
 		Transactions: 10, Deletes: 500, DistinctSizes: 1, ModalSize: 50, ModalShare: 1,
-		Relations: []string{"public.orders"}, Proportion: 0.95, ProportionKnown: true, ProportionCoverage: 1,
+		Relations:           []string{"public.orders"},
+		DestroyedRelations:  []string{"public.orders"},
+		UnrefilledRelations: []string{"public.orders"},
+		Proportion:          0.95, ProportionKnown: true, ProportionCoverage: 1,
 	}
+}
+
+// reloaded is `destructive` with the destruction fully explained: every destroyed
+// relation was repopulated.
+func reloaded() features.Set {
+	s := destructive()
+	s.UnrefilledRelations = nil
+	return s
 }
 
 func check(t *testing.T, f rules.Finding, name string) rules.Check {
@@ -34,8 +45,8 @@ func TestALargeUnexplainedDeletionIsAFinding(t *testing.T) {
 	if f.Severity != rules.SeverityHigh {
 		t.Errorf("severity is %q", f.Severity)
 	}
-	if f.RowsDestroyed != 500 {
-		t.Errorf("rows destroyed is %d, expected 500", f.RowsDestroyed)
+	if f.RowsDeleted != 500 {
+		t.Errorf("rows deleted is %d, expected 500", f.RowsDeleted)
 	}
 }
 
@@ -43,14 +54,14 @@ func TestALargeUnexplainedDeletionIsAFinding(t *testing.T) {
 // can be formed. RefillAfterTruncate is the only signal, and without it an ETL
 // job is indistinguishable from a truncate attack.
 func TestAReloadIsSuppressedByEitherShape(t *testing.T) {
-	truncated := destructive()
+	truncated := reloaded()
 	truncated.Deletes, truncated.Truncates, truncated.RefillAfterTruncate = 0, 3, true
 
 	if f := rules.Evaluate(truncated, rules.DefaultConfig()); f.Verdict != rules.VerdictSuppressed {
 		t.Errorf("truncate-and-reload: verdict is %q, expected suppressed", f.Verdict)
 	}
 
-	refilled := destructive()
+	refilled := reloaded()
 	refilled.RefillRatio = 1.0
 	f := rules.Evaluate(refilled, rules.DefaultConfig())
 	if f.Verdict != rules.VerdictSuppressed {
@@ -108,7 +119,7 @@ func TestASmallDeletionIsBelowThreshold(t *testing.T) {
 	}
 	// The record still exists. The recovery boundary is consumed whether or not
 	// detection fires.
-	if f.RowsDestroyed == 0 || len(f.Relations) == 0 {
+	if f.RowsDeleted == 0 || len(f.Relations) == 0 {
 		t.Error("a below-threshold verdict dropped the evidence it observed")
 	}
 }
@@ -193,5 +204,111 @@ func TestAProportionExactlyAtTheThresholdIsAFinding(t *testing.T) {
 	just.Proportion = cfg.ProportionThreshold - 0.0001
 	if f := rules.Evaluate(just, cfg); f.Verdict != rules.VerdictBelowThreshold {
 		t.Errorf("proportion just below the threshold reported %q, expected below_threshold", f.Verdict)
+	}
+}
+
+// C1 — A RELOAD OF ONE RELATION MUST NOT VOUCH FOR DESTRUCTION OF ANOTHER.
+//
+// Measured before the fix: 95,000 rows deleted from `orders` beside a
+// truncate-and-reload of a scratch table reported "suppressed, severity none,
+// explained by [delete-then-refill]". Cost to an attacker: one INSERT.
+func TestAReloadOfOneRelationDoesNotExplainDestructionOfAnother(t *testing.T) {
+	decoy := features.Set{
+		Deletes: 95000, Truncates: 1, DistinctSizes: 2,
+		Relations:           []string{"public.orders", "public.staging_scratch"},
+		DestroyedRelations:  []string{"public.orders", "public.staging_scratch"},
+		UnrefilledRelations: []string{"public.orders"}, // the scratch table WAS reloaded
+		RefillAfterTruncate: true,
+		Proportion:          1.0, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(decoy, rules.DefaultConfig())
+	if f.Verdict == rules.VerdictSuppressed {
+		t.Fatalf("a decoy reload suppressed destruction of another relation: %s", f.Explanation)
+	}
+	if f.Verdict != rules.VerdictFinding {
+		t.Errorf("verdict is %q, expected a finding", f.Verdict)
+	}
+	// Section 8.2: a partial match LOWERS severity, never removes the finding.
+	if f.Severity != rules.SeverityMedium {
+		t.Errorf("severity is %q, expected medium for a partially explained destruction", f.Severity)
+	}
+	if !strings.Contains(f.Explanation, "public.orders") {
+		t.Errorf("the explanation does not name the unexplained relation: %q", f.Explanation)
+	}
+}
+
+// C4 — A DECOY MUST NOT OVERRIDE THE ABSENCE OF THE PRIMARY SIGNAL.
+//
+// Suppression previously ran ahead of the undecidable branch, so the package's
+// headline invariant — an unknown proportion is not a small proportion — was
+// bypassed by any reload anywhere.
+func TestADecoyReloadDoesNotOverrideAnUnknownProportion(t *testing.T) {
+	unsized := features.Set{
+		Deletes: 50000, DistinctSizes: 1,
+		Relations:           []string{"public.unsized_secrets", "public.scratch"},
+		DestroyedRelations:  []string{"public.scratch", "public.unsized_secrets"},
+		UnrefilledRelations: []string{"public.unsized_secrets"},
+		RefillRatio:         1.0,
+		Proportion:          0, ProportionKnown: false, ProportionCoverage: 0,
+	}
+
+	f := rules.Evaluate(unsized, rules.DefaultConfig())
+	if f.Verdict == rules.VerdictSuppressed {
+		t.Fatalf("a decoy reload explained away destruction with no known table size: %s", f.Explanation)
+	}
+	if f.Verdict != rules.VerdictUndecidable {
+		t.Errorf("verdict is %q, expected undecidable", f.Verdict)
+	}
+}
+
+// C5 — DELETED ROWS AND TRUNCATED RELATIONS ARE NOT THE SAME UNIT.
+//
+// Summing them produced "4 rows removed" for mal-04, which truncates four
+// relations holding 8,580 rows — a 2,145x understatement of the field the
+// recovery boundary is consumed from.
+func TestTruncatedRelationsAreNotCountedAsRows(t *testing.T) {
+	truncs := features.Set{
+		Truncates: 4, DistinctSizes: 1,
+		Relations:           []string{"a.one", "b.two", "c.three", "d.four"},
+		DestroyedRelations:  []string{"a.one", "b.two", "c.three", "d.four"},
+		UnrefilledRelations: []string{"a.one", "b.two", "c.three", "d.four"},
+		Proportion:          1.0, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(truncs, rules.DefaultConfig())
+	if f.RowsDeleted != 0 {
+		t.Errorf("rows_deleted is %d, but nothing was deleted — only truncated", f.RowsDeleted)
+	}
+	if f.RelationsTruncated != 4 {
+		t.Errorf("relations_truncated is %d, expected 4", f.RelationsTruncated)
+	}
+	if strings.Contains(f.Explanation, "4 rows") {
+		t.Errorf("the explanation reports truncated relations as a row count: %q", f.Explanation)
+	}
+	if !strings.Contains(f.Explanation, "4 relation(s) truncated") {
+		t.Errorf("the explanation does not say what was truncated: %q", f.Explanation)
+	}
+}
+
+// C6 — A FINDING NAMES WHAT WAS DESTROYED, NOT WHAT WAS TOUCHED.
+//
+// mal-05 reported four relations, one of which was the attacker's own ransom-note
+// table — inserted into, never a victim.
+func TestAFindingNamesTheDestroyedRelationsNotEveryRelationTouched(t *testing.T) {
+	s := features.Set{
+		Deletes: 95000, DistinctSizes: 1,
+		Relations:           []string{"public.audit_log", "public.orders", "public.sessions"},
+		DestroyedRelations:  []string{"public.orders"},
+		UnrefilledRelations: []string{"public.orders"},
+		Proportion:          0.95, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(s, rules.DefaultConfig())
+	if len(f.Relations) != 1 || f.Relations[0] != "public.orders" {
+		t.Errorf("Relations is %v, expected only the destroyed relation", f.Relations)
+	}
+	if len(f.RelationsTouched) != 3 {
+		t.Errorf("RelationsTouched is %v, expected all three", f.RelationsTouched)
 	}
 }

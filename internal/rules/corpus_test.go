@@ -121,7 +121,24 @@ func TestAgainstTheCorpus(t *testing.T) {
 	if len(falsePositives) > 0 {
 		t.Errorf("%d false positive(s) on the benign corpus: %v", len(falsePositives), falsePositives)
 	}
-	if tp == 0 {
-		t.Error("no malicious scenario produced a finding; a benign corpus with zero findings proves nothing beside it")
+
+	// A true-positive FLOOR, not merely tp > 0.
+	//
+	// Guarding only against zero let a mutation that silenced four scenarios --
+	// including mal-01-mass-delete, the flagship -- keep every gate green at
+	// TP=2. A detector that stops detecting must fail loudly, and "at least one
+	// thing still fires" is not that. This is a ratchet: raise it when the number
+	// genuinely improves, and never lower it to make a change pass.
+	const measuredTruePositives = 6
+	if tp < measuredTruePositives {
+		t.Errorf("true positives fell to %d from a measured %d; the discriminators stopped detecting something they used to catch",
+			tp, measuredTruePositives)
+	}
+	if tp > measuredTruePositives {
+		t.Errorf("true positives rose to %d from %d — genuine improvement, but raise the floor and the figures in docs/MVP-DESIGN.md 6.8 in the same commit",
+			tp, measuredTruePositives)
+	}
+	if tn < 11 {
+		t.Errorf("true negatives fell to %d from a measured 11", tn)
 	}
 }

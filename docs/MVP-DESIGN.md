@@ -422,6 +422,10 @@ join it to the `xid` carried in the stream's Begin message. Best-effort by
 construction, and it fails in the right direction — long destructive transactions
 are the ones sampling catches. Never guessed, never defaulted.
 
+**Built** as `internal/enrich`, with the size-collapse comparison below. The live
+sampling half belongs to M3, because it needs a connection; the comparison is pure
+and testable without one, which is why it exists first.
+
 #### Unexplained size collapse is a state, not an absence
 
 Sampling table size does something the change stream cannot: it notices data that
@@ -1091,13 +1095,27 @@ learned baseline is a poor first investment for the median database anyway.
 
 #### The threshold is fitted to the corpus, and that is a real limitation
 
-`DefaultConfig` sits at 0.60 because benign proportion reaches 0.573 and the next
-malicious scenario above it is 0.880. **That gap is a property of the corpus, not
-of databases.** A real nightly purge that removes 70% of a table exists and would
-fire. The value is a starting point to be re-fitted against captured traffic from
-a design partner, which is why it is a `Config` field and not a constant — and why
-the zero false positives above are a statement about this corpus rather than a
-predicted production rate.
+`DefaultConfig` sits at 0.60. An earlier version of this paragraph justified that
+by saying benign proportion reaches 0.573 — **which is false.** Benign proportion
+reaches **1.000**: `ben-11`, `ben-12` and `ben-14` each destroy an entire relation,
+and they are ordinary ETL reloads and a test-data reseed. 0.573 is the maximum
+among the benign scenarios *the refill discriminator has already removed*, so
+quoting it as the pre-suppression ceiling credited the threshold with work the
+suppressor was doing.
+
+The ablation §8.2 requires, now run: **disabling the refill discriminator takes
+false positives from 0 to 3** — exactly `ben-11`, `ben-12` and `ben-14` — with true
+positives unchanged at 6. **Three of the eleven true negatives are carried
+entirely by refill**, and none of them by proportion.
+
+0.573 is still the figure that matters for the *lower* edge: above it, zero false
+positives among the scenarios refill does not explain. Zero FP holds for any
+threshold above 0.573, and zero FP with all six true positives for 0.573 < t ≤
+0.880. 0.60 sits 0.027 above the lower edge — a 4.7% relative margin, thin — and
+0.280 below the upper. That margin is a property of the corpus rather than of
+databases: a real nightly purge removing 70% of a table exists and would fire. It
+is a `Config` field for that reason, and the zero false positives above are a
+statement about this corpus rather than a predicted production rate.
 
 ### 6.9 Published evidence that a time-of-day baseline would learn a pattern most databases do not have
 

@@ -79,10 +79,29 @@ type Finding struct {
 
 	// The evidence, carried whether or not a finding was produced, because the
 	// recovery boundary is consumed independently of detection.
-	Relations       []string `json:"relations"`
-	RowsDestroyed   int      `json:"rows_destroyed"`
-	Proportion      float64  `json:"proportion"`
-	ProportionKnown bool     `json:"proportion_known"`
+	//
+	// Relations is what was DESTROYED. RelationsTouched is everything the window
+	// saw, and the two are different: reporting the second as the first named an
+	// attacker's own ransom-note table as a victim on mal-05.
+	Relations        []string `json:"relations"`
+	RelationsTouched []string `json:"relations_touched"`
+
+	// Deleted rows and truncated RELATIONS are counted separately and never
+	// summed. A truncate carries no row count in the replication stream, so
+	// adding it to a row total produces a number that is simply wrong: mal-04
+	// truncates four relations holding 8,580 rows and the summed field reported
+	// "4 rows removed", a 2,145x understatement of the field the recovery
+	// boundary is consumed from.
+	RowsDeleted        int `json:"rows_deleted"`
+	RelationsTruncated int `json:"relations_truncated"`
+
+	Proportion      float64 `json:"proportion"`
+	ProportionKnown bool    `json:"proportion_known"`
+
+	// ProportionCoverage is carried because the explanation quotes it, and a
+	// JSON consumer seeing proportion 0 with no coverage cannot tell a measured
+	// zero from an unresolved denominator.
+	ProportionCoverage float64 `json:"proportion_coverage"`
 
 	// Checks is every discriminator that was considered. Named
 	// benign_patterns_checked in the design: the point is that a suppressed
@@ -92,6 +111,18 @@ type Finding struct {
 	// Explanation is one human sentence. Not a template over the checks — a
 	// reader should not have to reconstruct the reasoning from a list.
 	Explanation string `json:"explanation"`
+}
+
+// Destruction renders what was destroyed without summing incommensurable units.
+func (f Finding) Destruction() string {
+	switch {
+	case f.RowsDeleted > 0 && f.RelationsTruncated > 0:
+		return fmt.Sprintf("%d rows deleted and %d relation(s) truncated", f.RowsDeleted, f.RelationsTruncated)
+	case f.RelationsTruncated > 0:
+		return fmt.Sprintf("%d relation(s) truncated", f.RelationsTruncated)
+	default:
+		return fmt.Sprintf("%d rows deleted", f.RowsDeleted)
+	}
 }
 
 // SuppressedBy returns the discriminators that explained the destruction.
@@ -109,15 +140,26 @@ func (f Finding) SuppressedBy() []string {
 // Config holds the one tunable value.
 //
 // ProportionThreshold is FITTED TO THE AUTHORED CORPUS and that is a real
-// limitation rather than a caveat. Measured across the 23 scenarios, benign
-// proportion reaches 0.573 (ben-07-purge-uuid-key, an ordinary nightly purge on
-// a UUID-keyed table) while the next malicious scenario above it is at 0.880. The
-// default sits in that gap.
+// limitation rather than a caveat.
 //
-// The gap is a property of the corpus, not of databases. A real benign purge that
-// removes 70% of a table exists and would fire. The threshold is therefore a
-// starting value to be re-fitted against captured traffic from a design partner,
-// not a constant anyone should defend.
+// Benign proportion reaches **1.000**, not 0.573 — ben-11, ben-12 and ben-14 all
+// destroy an entire relation, and they are ordinary ETL reloads and test-data
+// reseeds. An earlier version of this comment quoted 0.573 as the ceiling, which
+// was the maximum among the benign scenarios the refill discriminator had ALREADY
+// removed. Quoting a post-suppression figure as the pre-suppression ceiling made
+// the threshold look like it was doing work the suppressor was doing.
+//
+// The honest statement: the threshold separates nothing on its own at the top of
+// the range. Measured by ablation, disabling the refill discriminator takes false
+// positives from 0 to 3 — exactly ben-11, ben-12 and ben-14 — with true positives
+// unchanged. Three of the eleven true negatives are carried entirely by refill.
+//
+// 0.573 remains the figure that matters for the LOWER edge: any threshold above
+// it yields zero false positives among the scenarios refill does not explain, and
+// 0.60 sits 0.027 above that edge. That margin is thin, and it is a property of
+// the corpus rather than of databases — a real nightly purge removing 70% of a
+// table exists and would fire. Re-fit against a design partner's traffic; this is
+// a Config field for that reason and not a constant anyone should defend.
 type Config struct {
 	ProportionThreshold float64
 }
@@ -130,12 +172,16 @@ func DefaultConfig() Config {
 // Evaluate applies the discriminators to one window's features.
 func Evaluate(f features.Set, cfg Config) Finding {
 	out := Finding{
-		Relations:       f.Relations,
-		RowsDestroyed:   f.Deletes + f.Truncates,
-		Proportion:      f.Proportion,
-		ProportionKnown: f.ProportionKnown,
-		Severity:        SeverityNone,
+		Relations:          f.DestroyedRelations,
+		RelationsTouched:   f.Relations,
+		RowsDeleted:        f.Deletes,
+		RelationsTruncated: f.Truncates,
+		Proportion:         f.Proportion,
+		ProportionKnown:    f.ProportionKnown,
+		Severity:           SeverityNone,
 	}
+
+	out.ProportionCoverage = f.ProportionCoverage
 
 	if f.Deletes == 0 && f.Truncates == 0 {
 		out.Verdict = VerdictNoDestruction
@@ -147,12 +193,26 @@ func Evaluate(f features.Set, cfg Config) Finding {
 	// suppressed finding carries the same explanation whatever its size.
 	out.Checks = []Check{refillCheck(f), quantisationNote(f)}
 
-	if suppressors := out.SuppressedBy(); len(suppressors) > 0 {
+	// Suppression requires that EVERY destroyed relation was explained. A
+	// window-level average or boolean cannot say which relations were, and a
+	// discriminator that vetoes a finding without knowing is defeated by one
+	// INSERT into any table at all: measured, 95,000 rows deleted from `orders`
+	// beside a truncate-and-reload of a scratch table was reported "suppressed,
+	// severity none".
+	if suppressors := out.SuppressedBy(); len(suppressors) > 0 && len(f.UnrefilledRelations) == 0 {
 		out.Verdict = VerdictSuppressed
-		out.Explanation = fmt.Sprintf("%d rows removed from %d relation(s), explained by %v",
-			out.RowsDestroyed, len(f.Relations), suppressors)
+		out.Explanation = fmt.Sprintf("%s across %d relation(s), and every one of them was repopulated: %v",
+			out.Destruction(), len(f.DestroyedRelations), suppressors)
 		return out
 	}
+
+	// A discriminator that matched only partially LOWERS severity, never removes
+	// the finding. This is section 8.2's stated non-negotiable, and it was
+	// previously unimplemented -- SeverityMedium was declared and never assigned,
+	// while the one shipped suppressor removed findings outright on the weakest
+	// evidence in the feature set. Weak evidence suppressing a real finding is
+	// the worst outcome available.
+	partial := len(out.SuppressedBy()) > 0 && len(f.UnrefilledRelations) > 0
 
 	// Proportion is the primary signal, and it is the one a stream cannot supply
 	// on its own — it needs a table size, which is a catalog read. Measured on
@@ -160,22 +220,28 @@ func Evaluate(f features.Set, cfg Config) Finding {
 	// enrichment. So its absence is a first-class outcome, never a zero.
 	if !f.ProportionKnown {
 		out.Verdict = VerdictUndecidable
-		out.Explanation = fmt.Sprintf("%d rows removed from %d relation(s), but %.0f%% of the destroyed relations had no known size, so the proportion of each table removed is unknown",
-			out.RowsDestroyed, len(f.Relations), (1-f.ProportionCoverage)*100)
+		out.Explanation = fmt.Sprintf("%s across %d relation(s), but %.0f%% of the destroyed relations had no known size, so the proportion of each table removed is unknown",
+			out.Destruction(), len(f.DestroyedRelations), (1-f.ProportionCoverage)*100)
 		return out
 	}
 
 	if f.Proportion < cfg.ProportionThreshold {
 		out.Verdict = VerdictBelowThreshold
-		out.Explanation = fmt.Sprintf("%d rows removed, at most %.1f%% of any one relation, below the %.0f%% reporting threshold",
-			out.RowsDestroyed, f.Proportion*100, cfg.ProportionThreshold*100)
+		out.Explanation = fmt.Sprintf("%s, at most %.1f%% of any one relation, below the %.0f%% reporting threshold",
+			out.Destruction(), f.Proportion*100, cfg.ProportionThreshold*100)
 		return out
 	}
 
 	out.Verdict = VerdictFinding
+	if partial {
+		out.Severity = SeverityMedium
+		out.Explanation = fmt.Sprintf("%s, up to %.1f%% of a single relation. A reload accounts for some of it, but %d relation(s) were destroyed and never repopulated: %v",
+			out.Destruction(), f.Proportion*100, len(f.UnrefilledRelations), f.UnrefilledRelations)
+		return out
+	}
 	out.Severity = SeverityHigh
-	out.Explanation = fmt.Sprintf("%d rows removed, up to %.1f%% of a single relation, with no benign pattern accounting for it",
-		out.RowsDestroyed, f.Proportion*100)
+	out.Explanation = fmt.Sprintf("%s, up to %.1f%% of a single relation, with no benign pattern accounting for it",
+		out.Destruction(), f.Proportion*100)
 	return out
 }
 

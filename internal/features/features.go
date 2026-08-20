@@ -62,9 +62,21 @@ type Set struct {
 	// would treat it as though it had removed something.
 	DestructiveShare float64 `json:"destructive_share"`
 
-	Relations    []string `json:"relations"`
-	RelationSet  string   `json:"relation_set"`
-	RelationsHit int      `json:"relations_hit"`
+	Relations []string `json:"relations"`
+
+	// DestroyedRelations is the relations that actually lost rows, as opposed to
+	// Relations, which is every relation the window touched at all. A finding
+	// that reports the second as the first names the attacker's own ransom-note
+	// table as a victim, and inflates every "N relations" count it prints.
+	DestroyedRelations []string `json:"destroyed_relations"`
+
+	// UnrefilledRelations is the destroyed relations that were NOT repopulated.
+	// A suppressor must consult this rather than a window-level average: without
+	// it, a reload of ANY table vouches for destruction of every other.
+	UnrefilledRelations []string `json:"unrefilled_relations"`
+
+	RelationSet  string `json:"relation_set"`
+	RelationsHit int    `json:"relations_hit"`
 
 	// Quantisation. A batched maintenance job commits transactions of one size
 	// repeatedly with a single partial remainder; an ad-hoc deletion commits
@@ -153,11 +165,42 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		return s
 	}
 
+	// Order-dependent features are computed in COMMIT order, never in delivery
+	// order. "Delete then refill" is a claim about order, so it needs one — but
+	// this package's contract is that a feature set is a pure function of the
+	// evidence and replays identically however the envelopes arrive. Reading
+	// slice position would satisfy the first and break the second, which is the
+	// same defect that once made `span` report a negative value on a shuffled
+	// replay. The package's own permutation test catches it, and did.
+	//
+	// Ties break on Commit.Ordinal, not on stability. Two transactions committing
+	// in the same microsecond are common, and a stable sort resolves them by
+	// INPUT order — which is delivery order, exactly what this is avoiding. The
+	// ordinal is intrinsic to the evidence, so the result is the same whichever
+	// way the envelopes arrived.
+	ordered := make([]evidence.Envelope, len(envelopes))
+	copy(ordered, envelopes)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := ordered[i].CommitTime.Time(), ordered[j].CommitTime.Time()
+		if !a.Equal(b) {
+			return a.Before(b)
+		}
+		return ordered[i].Commit.Ordinal < ordered[j].Commit.Ordinal
+	})
+	envelopes = ordered
+
 	relations := map[string]struct{}{}
 	days := map[string]struct{}{}
 	deletedPerRelation := map[string]int{}
 	insertedPerRelation := map[string]int{}
 	truncatedPerRelation := map[string]bool{}
+
+	// Inserts counted only from a relation's FIRST destructive change onward.
+	// "Delete then refill" is a claim about ORDER, and dividing window totals
+	// made it order-blind: insert traffic that happened hours BEFORE an attack
+	// counted as refilling it.
+	destroyedYet := map[string]bool{}
+	insertedAfterDestruction := map[string]int{}
 
 	// Key extremes, per relation, so extent is measured against the relation's
 	// own key space rather than a global one.
@@ -184,15 +227,20 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 				s.Deletes++
 				destructiveHere++
 				deletedPerRelation[rel]++
+				destroyedYet[rel] = true
 			case evidence.OpInsert:
 				s.Inserts++
 				insertedPerRelation[rel]++
+				if destroyedYet[rel] {
+					insertedAfterDestruction[rel]++
+				}
 			case evidence.OpUpdate:
 				s.Updates++
 			case evidence.OpTruncate:
 				s.Truncates++
 				destructiveHere++
 				truncatedPerRelation[rel] = true
+				destroyedYet[rel] = true
 			}
 
 			// Track the key space from every operation, so extent compares a
@@ -248,8 +296,19 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	if s.NumericKeys {
 		s.PrefixExtent, s.KeyDensity = keyShape(minKey, maxKey, maxSeen, deletedPerRelation)
 	}
-	s.RefillRatio = refill(deletedPerRelation, insertedPerRelation)
-	s.RefillAfterTruncate = refillAfterTruncate(truncatedPerRelation, insertedPerRelation)
+	s.RefillRatio = refill(deletedPerRelation, insertedAfterDestruction)
+	s.RefillAfterTruncate = refillAfterTruncate(truncatedPerRelation, insertedAfterDestruction)
+
+	for rel := range deletedPerRelation {
+		s.DestroyedRelations = append(s.DestroyedRelations, rel)
+	}
+	for rel := range truncatedPerRelation {
+		if deletedPerRelation[rel] == 0 {
+			s.DestroyedRelations = append(s.DestroyedRelations, rel)
+		}
+	}
+	sort.Strings(s.DestroyedRelations)
+	s.UnrefilledRelations = unrefilled(deletedPerRelation, truncatedPerRelation, insertedAfterDestruction)
 	s.Proportion, s.ProportionKnown, s.ProportionCoverage = proportion(deletedPerRelation, truncatedPerRelation, tables)
 
 	// Every deleted relation must have been observed some other way, or the
@@ -356,15 +415,79 @@ func keyShape(minKey, maxKey, maxSeen map[string]int64, deleted map[string]int) 
 //
 // Consequence for callers: this value is UNDEFINED, not zero, when nothing was
 // deleted. internal/capture gates on that.
-func refill(deleted, inserted map[string]int) float64 {
-	var ratios []float64
+// It is the MINIMUM across destroyed relations, not the mean. A mean lets one
+// small well-refilled relation vouch for a large unrefilled one: measured, a
+// scratch table with 1 delete and 2 inserts (ratio 2.0) beside 95,000 deletes
+// from an unrefilled orders table averaged to exactly 1.00 and read as a clean
+// reload. Suppression requires every destroyed relation to be explained, so the
+// weakest link is the only honest summary.
+//
+// Only inserts at or after a relation's FIRST deletion count. Dividing window
+// totals made the feature order-blind, so ordinary insert traffic occurring
+// BEFORE an attack counted as refilling it: measured on mix-01, which destroys
+// 96.7% of a table, 165 rows of ordinary business traffic prepended two hours
+// earlier moved the ratio from 0.621 to 0.905 and flipped a graded true positive
+// to suppressed.
+func refill(deleted, insertedAfterFirstDelete map[string]int) float64 {
+	lowest := -1.0
 	for rel, d := range deleted {
 		if d == 0 {
 			continue
 		}
-		ratios = append(ratios, float64(inserted[rel])/float64(d))
+		r := float64(insertedAfterFirstDelete[rel]) / float64(d)
+		if lowest < 0 || r < lowest {
+			lowest = r
+		}
 	}
-	return round(mean(ratios))
+	if lowest < 0 {
+		return 0
+	}
+	return round(lowest)
+}
+
+// unrefilled names the destroyed relations that were NOT meaningfully repopulated.
+//
+// This is what a suppressor must consult. A window-level boolean or average says
+// nothing about WHICH relations were explained, and a discriminator that vetoes a
+// finding without knowing that is defeated by one INSERT into any table at all.
+func unrefilled(deleted map[string]int, truncated map[string]bool, insertedAfter map[string]int) []string {
+	var out []string
+	for rel, d := range deleted {
+		if d == 0 {
+			continue
+		}
+		// Same bar as the refill discriminator uses to call something a reload.
+		if float64(insertedAfter[rel])/float64(d) < refillIsAReload {
+			out = append(out, rel)
+		}
+	}
+	for rel := range truncated {
+		// A truncate carries no row count, so presence is all there is.
+		if insertedAfter[rel] == 0 {
+			out = append(out, rel)
+		}
+	}
+	sort.Strings(out)
+	return dedupe(out)
+}
+
+// refillIsAReload is the ratio at or above which a relation counts as reloaded.
+// It lives here rather than in the rule stage because `unrefilled` and the rule
+// must agree: two thresholds for one question is how a relation ends up both
+// "unrefilled" and "explained by refill".
+const refillIsAReload = 0.9
+
+func dedupe(in []string) []string {
+	if len(in) < 2 {
+		return in
+	}
+	out := in[:1]
+	for _, v := range in[1:] {
+		if v != out[len(out)-1] {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // refillAfterTruncate reports whether every truncated relation was written to
