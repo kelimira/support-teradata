@@ -113,6 +113,11 @@ See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and §6.4.
 go run ./cmd/quell -source db-prod-01 -sizes sizes.json < evidence.ndjson
 go run ./cmd/quell -json -sizes sizes.json < evidence.ndjson   # for a machine
 
+# straight from a live database, in one pipeline
+scripts/capture-stream.sh <container> <db> <user> <slot> \
+  | go run ./cmd/quell-capture -source db-prod-01 -out - \
+  | go run ./cmd/quell -source db-prod-01 -sizes sizes.json
+
 make check          # docs checks + test + test-race, the gate CI runs
 make test           # unit and property tests
 make corpus         # replay the fixture corpus, emit a results table

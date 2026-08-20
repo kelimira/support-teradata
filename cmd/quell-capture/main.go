@@ -17,7 +17,7 @@ import (
 func main() {
 	source := flag.String("source", "captured-01", "source id to stamp on captured evidence")
 	lineage := flag.String("lineage", "1", "lineage to stamp on captured evidence")
-	out := flag.String("out", "", "write the envelopes as NDJSON to this path")
+	out := flag.String("out", "", "write the envelopes as NDJSON to this path; \"-\" means stdout, which pipes into quell")
 	against := flag.String("against", "", "compare the captured features against the authored corpus in this directory")
 	flag.Parse()
 
@@ -43,7 +43,26 @@ func main() {
 		}
 	}
 
-	if *out != "" {
+	// "-" means stdout, so the two commands compose:
+	//
+	//   capture-stream.sh ... | quell-capture -out - | quell -sizes sizes.json
+	//
+	// When it does, the human-readable half moves to stderr. Mixing a report into
+	// a stream a machine is reading is how a pipeline silently ingests a table
+	// header as evidence.
+	//
+	// quell deliberately does NOT learn to read the capture format itself.
+	// internal/capture is a measurement instrument built on the textual
+	// test_decoding plugin and intended to be deleted at M3; teaching the product
+	// to depend on it would outlive the instrument.
+	report := os.Stdout
+	if *out == "-" {
+		report = os.Stderr
+		if err := evidence.WriteNDJSON(os.Stdout, envelopes); err != nil {
+			fmt.Fprintf(os.Stderr, "quell-capture: %v\n", err)
+			os.Exit(1)
+		}
+	} else if *out != "" {
 		f, err := os.Create(*out)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "quell-capture: %v\n", err)
@@ -57,9 +76,9 @@ func main() {
 		f.Close()
 	}
 
-	fmt.Printf("captured %d committed transactions, %d rejected by the contract\n\n", len(envelopes), invalid)
+	fmt.Fprintf(report, "captured %d committed transactions, %d rejected by the contract\n\n", len(envelopes), invalid)
 	captured := features.Compute(envelopes, nil)
-	fmt.Print(captured.Table())
+	fmt.Fprint(report, captured.Table())
 
 	// The comparison is the point of capturing at all: a feature value real
 	// traffic reaches that no authored fixture reaches means a discriminator
@@ -72,8 +91,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "quell-capture: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("\nAgainst the authored corpus in %s (%d scenarios):\n\n", *against, len(corpusFeatures))
-		fmt.Print(capture.Report(capture.Compare(captured, corpusFeatures), corpusFeatures))
+		fmt.Fprintf(report, "\nAgainst the authored corpus in %s (%d scenarios):\n\n", *against, len(corpusFeatures))
+		fmt.Fprint(report, capture.Report(capture.Compare(captured, corpusFeatures), corpusFeatures))
 	}
 
 	if invalid > 0 {
