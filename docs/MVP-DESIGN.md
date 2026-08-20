@@ -520,6 +520,53 @@ discriminator requiring a single partial remainder would miss a job whose row
 count happened to divide evenly, and a retention window that removes a fixed
 count per night would divide evenly every time.
 
+**Every figure above is measured on a job running alone**, and that qualification
+is load-bearing rather than pedantic — see the next section.
+
+#### The measurement above assumes a silent database, and production is not one
+
+`probe-batching-shape.sql` runs the job on an otherwise idle instance. So does
+every scenario in `testdata/corpus`: each fixture is one job in an empty stream.
+A production replication stream carries every other transaction the database
+commits at the same time.
+
+The same batched purge — ten transactions of twenty rows — captured twice from a
+live PostgreSQL, differing only in what else was committing:
+
+```text
+job alone                              modal_size 20   modal_share 1.000   max_destructive 20
+job + 400 insert/update transactions   modal_size 20   modal_share 1.000   max_destructive 20
+job + 200 single-row DELETE txns       modal_size  2   modal_share 0.476   max_destructive 20
+```
+
+The background traffic in the third run was deliberately unremarkable: two
+hundred transactions expiring one or two sessions each, the kind of deletion any
+application performs continuously. **The mode stopped describing the job and
+started describing the background** — `modal_size` 2 is the session-expiry size.
+
+The middle row is the control that makes the finding precise. Quantisation is
+computed over *destructive* transactions only, so four hundred inserts and
+updates leave it untouched. The signal is robust to dilution by non-destructive
+traffic and vulnerable to dilution by small destructive traffic. The problem is
+not that streams are noisy; it is specifically that **ordinary deletes are
+constant**.
+
+`max_destructive` survives all three runs at 20, because a maximum cannot be
+diluted by adding smaller values. That is a second reason to prefer it over any
+mean, beyond the one recorded in §6.4.
+
+**What this does and does not invalidate.** Quantisation still separates a
+batched job from an ad-hoc deletion — the discriminator is sound. What it needs
+is an input it is not currently given: quantisation, cadence (`median_gap`) and
+the tail shape are properties of a **job**, and nothing in the pipeline
+identifies a job within a stream. Measured whole-stream, they describe whichever
+traffic dominates. **The pipeline may need a grouping stage before it needs a
+threshold**, which is a cheaper and more interesting conclusion than retuning any
+fixture. Tracked as #47; the grouping key is deliberately not chosen here.
+
+Until that is decided, every quantisation figure in this document is correct
+**for an isolated job** and is not evidence about a production stream.
+
 #### Key-range shape: the assumption we failed to state
 
 The original form of this feature said a retention purge removes the *oldest* rows,
