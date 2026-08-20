@@ -78,9 +78,18 @@ type Report struct {
 }
 
 // Measure runs an estimator over labelled scenarios.
-func Measure(est Estimator, scenarios []Labelled) Report {
+//
+// It refuses a label it cannot trust. An onset outside its own stream used to
+// be graded silently: secondsBetween bounds-checked and returned zero, so a
+// 5,120-transaction miss reported as a 0-second one — in the unit the design
+// calls the one a customer actually restores with.
+func Measure(est Estimator, scenarios []Labelled) (Report, error) {
 	rep := Report{Estimator: est.Name(), Describes: est.Describe()}
 	for _, s := range scenarios {
+		if s.HasOnset && (s.Onset < 0 || s.Onset >= len(s.Envelopes)) {
+			return rep, fmt.Errorf("scenario %s declares an onset at transaction %d, but the stream has %d",
+				s.ID, s.Onset, len(s.Envelopes))
+		}
 		nominated, ok := est.Estimate(s.Envelopes)
 
 		r := Result{Scenario: s.ID, Onset: s.Onset, Recoverable: s.Recoverable}
@@ -100,7 +109,7 @@ func Measure(est Estimator, scenarios []Labelled) Report {
 		rep.Results = append(rep.Results, r)
 	}
 	sort.Slice(rep.Results, func(i, j int) bool { return rep.Results[i].Scenario < rep.Results[j].Scenario })
-	return rep
+	return rep, nil
 }
 
 // Labelled is a scenario with its ground truth.
@@ -215,6 +224,9 @@ func (s Summary) Passes() (bool, string) {
 		s.Nominated, s.Scenarios, s.WorstEarly, s.WorstEarlySeconds, s.Overconfident)
 }
 
+// secondsBetween assumes both indices are in range; Measure has already
+// refused the label otherwise. The guard remains so a future caller cannot
+// panic, but an out-of-range index can no longer reach here silently.
 func secondsBetween(envelopes []evidence.Envelope, onset, nominated int) float64 {
 	if onset < 0 || nominated < 0 || onset >= len(envelopes) || nominated >= len(envelopes) {
 		return 0

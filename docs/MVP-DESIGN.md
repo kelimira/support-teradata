@@ -754,7 +754,12 @@ did not have.**
 
 The durable fix is not more fixtures but a rule: `Validate` now refuses any
 scenario claiming `boundary` without a declared onset carrying a non-zero
-baseline. The unearned claims were removed, and the mixed scenarios that earn it
+baseline. **And the onset itself is checked against the stream it labels** —
+that the index exists, that the commit time matches the envelope at that index,
+that the baseline count matches what actually precedes it, and that the
+transaction is destructive at all. Without those, a label can quietly stop
+describing its fixture while a measurement is still computed from it: an onset
+of 5,120 on a 121-envelope stream, dated 1999, passed every test. The unearned claims were removed, and the mixed scenarios that earn it
 were added.
 
 #### Late and early are different kinds of thing

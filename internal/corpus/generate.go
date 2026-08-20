@@ -51,6 +51,15 @@ func Files(scenarios []Scenario) (map[string][]byte, error) {
 			changes += len(e.Changes)
 		}
 
+		// A declared onset is ground truth for the boundary measurement, and
+		// nothing checked it against the stream it labels. An onset of 5,120 on
+		// a 121-envelope stream, with a commit time from 1999, passed every
+		// test — which is the same vacuity the onset rule was added to prevent,
+		// one level down.
+		if err := validateOnset(s, envelopes); err != nil {
+			return nil, err
+		}
+
 		var buf bytes.Buffer
 		if err := evidence.WriteNDJSON(&buf, envelopes); err != nil {
 			return nil, fmt.Errorf("scenario %q: %w", s.ID, err)
@@ -144,4 +153,50 @@ func LoadManifest(dir string) (Manifest, error) {
 		return Manifest{}, fmt.Errorf("read manifest: %w", err)
 	}
 	return m, nil
+}
+
+// validateOnset checks a declared onset against the transactions it describes.
+//
+// Every field is checked against the stream rather than against itself: an
+// index that exists, a commit time that matches the envelope at that index, a
+// baseline count that matches what actually precedes it, and a transaction that
+// is actually destructive. A label that has quietly stopped describing its
+// fixture is worse than no label, because a measurement is computed from it.
+func validateOnset(s Scenario, envelopes []evidence.Envelope) error {
+	onset := s.Expect.Onset
+	if onset == nil {
+		return nil
+	}
+
+	if onset.TransactionIndex < 0 || onset.TransactionIndex >= len(envelopes) {
+		return fmt.Errorf("scenario %q declares an onset at transaction %d, but the stream has %d",
+			s.ID, onset.TransactionIndex, len(envelopes))
+	}
+
+	at := envelopes[onset.TransactionIndex]
+	if got := at.CommitTime.String(); got != onset.CommitTime {
+		return fmt.Errorf("scenario %q declares an onset at %s, but transaction %d committed at %s",
+			s.ID, onset.CommitTime, onset.TransactionIndex, got)
+	}
+
+	// The baseline is what precedes the onset. Declaring a different number
+	// would make every "how much ordinary traffic came first" statement wrong.
+	if onset.BaselineTransactions != onset.TransactionIndex {
+		return fmt.Errorf("scenario %q declares %d baseline transactions but its onset is at index %d; "+
+			"the baseline is what precedes the onset",
+			s.ID, onset.BaselineTransactions, onset.TransactionIndex)
+	}
+
+	destructive := false
+	for _, c := range at.Changes {
+		if c.Operation == evidence.OpDelete || c.Operation == evidence.OpTruncate {
+			destructive = true
+			break
+		}
+	}
+	if !destructive {
+		return fmt.Errorf("scenario %q declares its onset at transaction %d, which destroys nothing",
+			s.ID, onset.TransactionIndex)
+	}
+	return nil
 }

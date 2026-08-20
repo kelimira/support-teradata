@@ -51,7 +51,10 @@ func labelled(t *testing.T) []boundary.Labelled {
 // assumption, and this is the estimator whose wrongness we know the direction
 // of: early, by the entire baseline.
 func TestHarnessReportsTheNaiveEstimatorAsEarly(t *testing.T) {
-	rep := boundary.Measure(boundary.FirstDestructive{}, labelled(t))
+	rep, err := boundary.Measure(boundary.FirstDestructive{}, labelled(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	sum := rep.Summarize()
 
 	if sum.WorstEarly == 0 {
@@ -70,7 +73,10 @@ func TestHarnessReportsTheNaiveEstimatorAsEarly(t *testing.T) {
 // nominates where it tripped rather than where the attack began, so the
 // recovery point it proposes still contains destruction.
 func TestHarnessCatchesALateBoundary(t *testing.T) {
-	rep := boundary.Measure(boundary.FirstThresholdCrossing{Threshold: 20}, labelled(t))
+	rep, err := boundary.Measure(boundary.FirstThresholdCrossing{Threshold: 20}, labelled(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	sum := rep.Summarize()
 
 	for _, r := range rep.Results {
@@ -132,7 +138,10 @@ func TestAbstainingEverywhereIsNotAPass(t *testing.T) {
 // benign scenarios were skipped before reaching the harness.
 func TestNominatingOnBenignWorkFailsTheGate(t *testing.T) {
 	// A threshold low enough to trip on a routine purge.
-	rep := boundary.Measure(boundary.FirstThresholdCrossing{Threshold: 1}, labelled(t))
+	rep, err := boundary.Measure(boundary.FirstThresholdCrossing{Threshold: 1}, labelled(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	sum := rep.Summarize()
 
 	if sum.Spurious == 0 {
@@ -150,7 +159,10 @@ func TestNominatingOnBenignWorkFailsTheGate(t *testing.T) {
 // The census must be readable: every aggregate needs its denominator, and the
 // boundary numbers in the design rest on a handful of scenarios.
 func TestSummaryReportsItsDenominator(t *testing.T) {
-	rep := boundary.Measure(boundary.FirstDestructive{}, labelled(t))
+	rep, err := boundary.Measure(boundary.FirstDestructive{}, labelled(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	sum := rep.Summarize()
 
 	if sum.Nominated+sum.Abstained+sum.Spurious != sum.Scenarios {
@@ -172,11 +184,38 @@ func TestSummaryReportsItsDenominator(t *testing.T) {
 // unrecoverable, so a confident point on it is a claim the evidence cannot
 // support, and the census now says so.
 func TestOverconfidenceOnAnUnrecoverableOnsetIsCounted(t *testing.T) {
-	rep := boundary.Measure(boundary.FirstThresholdCrossing{Threshold: 20}, labelled(t))
+	rep, err := boundary.Measure(boundary.FirstThresholdCrossing{Threshold: 20}, labelled(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	sum := rep.Summarize()
 
 	if sum.Overconfident == 0 {
 		t.Fatal("a confident point on mix-02, whose onset is declared unrecoverable, was not counted")
 	}
 	t.Logf("%d confident nominations on an onset the corpus says cannot be located", sum.Overconfident)
+}
+
+// A label that has quietly stopped describing its fixture is worse than no
+// label, because a measurement is computed from it. The harness now refuses one
+// rather than grading it.
+func TestAnOnsetOutsideItsStreamIsRefused(t *testing.T) {
+	scenarios := labelled(t)
+	var one boundary.Labelled
+	for _, s := range scenarios {
+		if s.HasOnset {
+			one = s
+			break
+		}
+	}
+	if one.ID == "" {
+		t.Fatal("no scenario declares an onset; this test would prove nothing")
+	}
+
+	one.Onset = len(one.Envelopes) + 5000
+	if _, err := boundary.Measure(boundary.FirstDestructive{}, []boundary.Labelled{one}); err == nil {
+		t.Fatal("an onset beyond the end of its own stream was graded rather than refused")
+	} else {
+		t.Logf("correctly refused: %v", err)
+	}
 }
