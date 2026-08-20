@@ -155,19 +155,27 @@ func Compare(job Job, f features.Set) Match {
 
 	// Volume. The bound is a ceiling, so removing far less than declared still
 	// matches: a quiet night is not suspicious.
+	//
+	// Compared against the LARGEST destructive transaction, not the mean. A
+	// mean is not a ceiling: one ten-thousand-row transaction among nine
+	// hundred one-row transactions averages to eleven and slips under a ceiling
+	// of twenty, which is precisely the shape an attacker would choose. It also
+	// means padding a run with ordinary commits cannot dilute the measure.
 	if job.MaxRowsPerRun > 0 {
-		perRun := f.Deletes
-		if f.Transactions > 0 {
-			perRun = f.Deletes / f.Transactions
-		}
 		d := Dimension{
 			Name: "volume", Stated: true,
-			Observed: fmt.Sprintf("%d rows per transaction across %d", perRun, f.Transactions),
-			Declared: fmt.Sprintf("at most %d", job.MaxRowsPerRun),
-			Matched:  f.Transactions > 0 && perRun <= job.MaxRowsPerRun,
+			Observed: fmt.Sprintf("largest transaction removed %d", f.MaxDestructive),
+			Declared: fmt.Sprintf("at most %d per transaction", job.MaxRowsPerRun),
+			Matched:  f.Transactions > 0 && f.MaxDestructive <= job.MaxRowsPerRun,
 		}
 		if !d.Matched {
-			d.Note = "removed more than the job was declared to remove"
+			d.Note = "one transaction removed more than the job was declared to remove in a whole run"
+		}
+		// A truncate carries no row count, so nothing here can bound it. Say so
+		// rather than let a run containing one report a comfortable number.
+		if f.Truncates > 0 {
+			d.Matched = false
+			d.Note = "the run contains truncations, whose row counts the stream does not carry; a row ceiling cannot bound them"
 		}
 		m.Dimensions = append(m.Dimensions, d)
 	} else {

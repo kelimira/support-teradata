@@ -692,6 +692,17 @@ mal-06 evasion      vs the same one     [3/4]  relations=match shape=match
                                                volume=match     schedule=DIFFERS
 ```
 
+**A per-transaction ceiling cannot catch a batched evasion, and that is
+structural rather than a tuning gap.** `mal-06` removes 88% of the table, but it
+does so ten rows at a time, so no single transaction exceeds a ceiling expressed
+per transaction. The declaration bounds the shape of each commit; it says nothing
+about what a thousand well-behaved commits add up to.
+
+That is what `proportion` is for, and it is why a declared match must sit
+alongside it rather than override it. The two measure different things — one the
+behaviour of a transaction, the other the fate of a table — and only the second
+sees a batched attacker.
+
 **This block previously read `[2/4]`, and the commit that changed the behaviour
 left the number standing.** Correcting the volume dimension — it had been
 dividing rows by days while the schedule dimension counted per transaction —

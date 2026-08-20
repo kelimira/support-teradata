@@ -109,8 +109,12 @@ func TestDeclarationDoesNotRescueAnAttackShapedLikeTheJob(t *testing.T) {
 		// the total across four nights and the real job then failed to match
 		// its own declaration. An inaccurate declaration matches nothing, which
 		// is the correct behaviour and a real onboarding hazard.
-		RunsPerDay:    26,
-		MaxRowsPerRun: 1200,
+		RunsPerDay: 26,
+		// Per transaction, not per day. This was left at 1200 - a per-day
+		// figure - when RunsPerDay was corrected, making it about 120x too
+		// generous, which is why the dimension then matched trivially for both
+		// the real job and the attack.
+		MaxRowsPerRun: 12,
 		BatchSize:     10,
 	}
 
@@ -215,6 +219,51 @@ func TestADuplicatedRelationDoesNotBreakADeclaration(t *testing.T) {
 	for _, d := range m.Dimensions {
 		if d.Name == "relations" && !d.Matched {
 			t.Errorf("a duplicated relation broke the match: %s", d.Note)
+		}
+	}
+}
+
+// A mean is not a ceiling. One large transaction hiding among many small ones
+// is the shape an attacker would choose, and it used to pass.
+func TestOneLargeTransactionFailsACeiling(t *testing.T) {
+	job := declared.Job{
+		Name:          "small nightly job",
+		Relations:     []string{"public.orders"},
+		MaxRowsPerRun: 20,
+	}
+
+	// 999 transactions of one row and one of ten thousand: a mean of about
+	// eleven, which slips under a ceiling of twenty.
+	sneaky := features.Set{
+		Transactions: 1000, Deletes: 10999, MaxDestructive: 10000,
+		Relations: []string{"public.orders"}, RelationSet: "public.orders",
+	}
+	m := declared.Compare(job, sneaky)
+	for _, d := range m.Dimensions {
+		if d.Name == "volume" && d.Matched {
+			t.Errorf("a ten-thousand-row transaction passed a ceiling of twenty: %s", d.Observed)
+		}
+	}
+	t.Logf("%s", m.Summary())
+}
+
+// A truncate carries no row count, so a row ceiling cannot bound it. Saying so
+// is better than reporting a comfortable number.
+func TestARowCeilingCannotBoundATruncate(t *testing.T) {
+	job := declared.Job{Name: "reload", Relations: []string{"analytics.dim_product"}, MaxRowsPerRun: 100}
+	withTruncate := features.Set{
+		Transactions: 1, Truncates: 1, MaxDestructive: 1,
+		Relations: []string{"analytics.dim_product"}, RelationSet: "analytics.dim_product",
+	}
+	m := declared.Compare(job, withTruncate)
+	for _, d := range m.Dimensions {
+		if d.Name == "volume" {
+			if d.Matched {
+				t.Error("a truncation matched a row ceiling; the stream carries no row count for it")
+			}
+			if d.Note == "" {
+				t.Error("the dimension did not say why it cannot bound a truncation")
+			}
 		}
 	}
 }

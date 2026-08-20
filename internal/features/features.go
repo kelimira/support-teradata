@@ -61,9 +61,17 @@ type Set struct {
 	// Quantisation. A batched maintenance job commits transactions of one size
 	// repeatedly with a single partial remainder; an ad-hoc deletion commits
 	// one transaction of an arbitrary count.
-	ModalSize     int     `json:"modal_size"`
-	ModalShare    float64 `json:"modal_share"`
-	DistinctSizes int     `json:"distinct_sizes"`
+	ModalSize int `json:"modal_size"`
+
+	// MaxDestructive is the largest number of destructive changes in any one
+	// transaction.
+	//
+	// A ceiling has to be compared against the largest thing, not the average
+	// one. Comparing a mean let a single ten-thousand-row transaction hide
+	// among nine hundred one-row transactions and pass a ceiling of twenty.
+	MaxDestructive int     `json:"max_destructive_transaction"`
+	ModalShare     float64 `json:"modal_share"`
+	DistinctSizes  int     `json:"distinct_sizes"`
 
 	// Key shape. Assumption: keys are numeric and ordered. NumericKeys records
 	// whether that held, because on a UUID key neither of the next two means
@@ -207,6 +215,11 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	}
 
 	s.ModalSize, s.ModalShare, s.DistinctSizes = quantisation(sizes)
+	for _, n := range sizes {
+		if n > s.MaxDestructive {
+			s.MaxDestructive = n
+		}
+	}
 	s.NumericKeys = sawNumeric && !sawNonNumeric
 	if s.NumericKeys {
 		s.PrefixExtent, s.KeyDensity = keyShape(minKey, maxKey, maxSeen, deletedPerRelation)
