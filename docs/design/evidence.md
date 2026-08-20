@@ -7,6 +7,43 @@ from the other documents keep resolving. See [`../MVP-DESIGN.md`](../MVP-DESIGN.
 
 ---
 
+### 6.0 Decoding: pgoutput, and why it replaces the text plugin
+
+`internal/pgoutput` decodes PostgreSQL's native logical replication protocol. It
+is the production decode path; `internal/capture` is a measurement instrument
+built on the textual `test_decoding` plugin, and it goes away.
+
+**The grammar was measured, not read from documentation.** Every message shape
+comes from bytes captured off a live PostgreSQL 15 and committed as
+`testdata/pgoutput/capture.hex` — 23 messages covering all seven types the MVP
+needs. The prototype this project replaces requested `pgoutput` and fed its bytes
+to a text parser, and nobody noticed for months; writing a decoder from a
+specification would repeat that class of error one level down.
+
+**Two things the text plugin cannot give, and both were costing us.**
+
+The Relation message carries a **per-column key flag** and the relation's replica
+identity. Read off the capture:
+
+```text
+qw.events      replica identity 'd'   key columns [id]
+qw.cart_items  replica identity 'd'   key columns [cart_id sku]
+qw.sessions    replica identity 'd'   key columns [id]
+```
+
+`test_decoding` marks no column as the key, which forced an inference from the
+column being named `id` — silently wrong on any table where it is not, and unable
+to express a composite key at all. Both are read directly here, which is what
+retires that inference rather than fixing it.
+
+And a commit timestamp arrives as a fixed-width integer of microseconds since
+2000-01-01, rather than a string rendered in the server's timezone.
+
+**What the protocol still cannot give**, unchanged by the move: `TRUNCATE`
+carries relation OIDs and **no row count**, so the size of a truncation remains a
+catalog question; and a `DELETE` under the default replica identity carries only
+the key, with every other column sent as NULL.
+
 ### 6.1 TransactionEnvelope — the contract
 
 Versioned, engine-neutral, and the one artifact to get right before anything
