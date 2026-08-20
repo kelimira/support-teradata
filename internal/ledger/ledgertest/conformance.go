@@ -502,7 +502,7 @@ func absentPositionIsZero(t *testing.T, l ledger.Ledger) {
 // input, which locks in a precondition worth naming: Accepted reports the
 // HIGHEST position, and that is safe to acknowledge only because a Source
 // delivers in commit order. A ledger cannot detect a gap on its own, because it
-// does not know what it was never sent (see MVP-DESIGN 6.2).
+// does not know what it was never sent (see docs/design/evidence.md 6.2).
 func acceptedTracksHighestPosition(t *testing.T, l ledger.Ledger) {
 	for _, ordinal := range []uint64{0x100, 0x300, 0x200} {
 		accept(t, l, envelopeAt(ordinal))

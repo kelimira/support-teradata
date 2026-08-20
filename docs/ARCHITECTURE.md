@@ -239,5 +239,5 @@ like the hard part and it is not.
 | finding | Low | Serialization |
 
 Detecting a large deletion is roughly forty lines. **Not firing on the fifty
-legitimate ones is the work.** `MVP-DESIGN.md` §3 and §6.4 are the sections that
+legitimate ones is the work.** `MVP-DESIGN.md` §3 and `design/features.md` §6.4 are the sections that
 matter most.

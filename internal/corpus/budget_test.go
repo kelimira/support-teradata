@@ -327,7 +327,7 @@ func TestTheRampNeverExceedsItsBudget(t *testing.T) {
 }
 
 // mix-02's own numbers, asserted where they can be read. The scenario's
-// proportion is quoted in docs/MVP-DESIGN.md, and it was 1.000-by-clamping for
+// proportion is quoted in docs/design/rules.md, and it was 1.000-by-clamping for
 // as long as the deletion was impossible.
 func TestMixTwoStaysInsideTheTableItDeclares(t *testing.T) {
 	var s Scenario
@@ -346,7 +346,7 @@ func TestMixTwoStaysInsideTheTableItDeclares(t *testing.T) {
 		t.Fatal("mix-02 charged no deletion to public.invoices")
 	}
 	if budget.taken != 383 || budget.declared != 400 {
-		t.Errorf("mix-02 deletes %d of a declared %d; the measured figures are 383 of 400, and docs/MVP-DESIGN.md quotes the proportion",
+		t.Errorf("mix-02 deletes %d of a declared %d; the measured figures are 383 of 400, and docs/design/rules.md quotes the proportion",
 			budget.taken, budget.declared)
 	}
 }
@@ -462,7 +462,7 @@ func TestTheRepairedScenariosDeleteAsManyRowsAsTheySay(t *testing.T) {
 			continue
 		}
 		if got.deleted != w.deletes {
-			t.Errorf("%s deletes %d row(s) from %s, expected %d; docs/MVP-DESIGN.md 6.8 quotes proportions computed from this count",
+			t.Errorf("%s deletes %d row(s) from %s, expected %d; docs/design/rules.md 6.8 quotes proportions computed from this count",
 				s.ID, got.deleted, w.relation, w.deletes)
 		}
 		if got.taken != got.deleted {

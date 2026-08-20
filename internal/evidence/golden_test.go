@@ -27,7 +27,7 @@ func at(s string) Timestamp {
 // lsn renders an ordinal the way PostgreSQL does.
 //
 // A fixture whose raw position disagrees with its ordinal is worse than
-// cosmetic: MVP-DESIGN 6.1 says raw is what gets handed back to the engine, so
+// cosmetic: docs/design/evidence.md 6.1 says raw is what gets handed back to the engine, so
 // a golden example carrying a mismatched pair teaches the wrong thing to every
 // decoder written against it.
 func lsn(ordinal uint64) string {

@@ -196,7 +196,7 @@ func TestAgainstTheCorpus(t *testing.T) {
 			tp, measuredTruePositives)
 	}
 	if tp > measuredTruePositives {
-		t.Errorf("true positives rose to %d from %d — genuine improvement, but raise the floor and the figures in docs/MVP-DESIGN.md 6.8 in the same commit",
+		t.Errorf("true positives rose to %d from %d — genuine improvement, but raise the floor and the figures in docs/design/rules.md 6.8 in the same commit",
 			tp, measuredTruePositives)
 	}
 	// A true-negative FLOOR, raised 11 -> 12 when ben-19-purge-mixed-key-shapes

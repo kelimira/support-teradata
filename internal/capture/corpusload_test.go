@@ -33,7 +33,7 @@ func TestTheAuthoredCorpusLoadsAndCoversFeatures(t *testing.T) {
 	}
 }
 
-// The corpus ranges docs/MVP-DESIGN.md §8.2.2 publishes, pinned.
+// The corpus ranges docs/design/testing.md §8.2.2 publishes, pinned.
 //
 // This project's most recurrent failure is a published measured number that has
 // quietly stopped being true, and until this test existed NOTHING asserted these

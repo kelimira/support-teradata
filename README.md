@@ -96,13 +96,13 @@ nightly retention purge · quarterly partition drop · GDPR erasure sweep ·
 ETL truncate-and-reload · migration backfill · test-data reseed
 
 Discrimination is where the design effort goes, and where the evaluation bar sits.
-See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and §6.4.
+See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and [`docs/design/features.md`](docs/design/features.md) §6.4.
 
 ## Documents
 
 | Document | What it carries |
 |---|---|
-| [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) | Design and reasoning. Source of truth. |
+| [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) | Design and reasoning. Source of truth; §6 indexes the per-stage documents under [`docs/design/`](docs/design). |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Diagram, stage contracts, seams, concurrency, deployment. |
 | [`CLAUDE.md`](CLAUDE.md) | Working agreement: invariants, definition of done, conventions. |
 
@@ -164,7 +164,7 @@ The benign clause is the one that had to hold, and it does. The three missed
 malicious scenarios are a stated limitation rather than a tuning gap: `mal-03`
 sits at proportion **0.570** against a routine nightly purge at **0.573**, so no
 threshold divides them at any value. Separating those needs periodicity, which
-needs history the MVP does not keep. See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §6.8.
+needs history the MVP does not keep. See [`docs/design/rules.md`](docs/design/rules.md) §6.8.
 
 That pair of numbers was re-derived after #67, which found that 57 of `mal-03`'s
 228 deletions removed a row that was already gone. The conclusion survives and

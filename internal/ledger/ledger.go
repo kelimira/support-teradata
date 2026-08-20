@@ -35,7 +35,7 @@ var ErrConflictingEvidence = errors.New("conflicting evidence under an existing 
 // Ledger stores accepted transactions and answers what has been accepted.
 //
 // Implementations must be safe for concurrent use. Single-writer-per-source is
-// a constraint on the pipeline (see docs/MVP-DESIGN.md 6.7), but the ledger is
+// a constraint on the pipeline (see docs/design/concurrency.md 6.7), but the ledger is
 // shared across sources, so it has to be safe by construction rather than by
 // convention.
 type Ledger interface {

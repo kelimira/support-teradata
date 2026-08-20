@@ -237,7 +237,7 @@ func TestTheDocumentedDenominatorHolds(t *testing.T) {
 		}
 	}
 	if withOnset != 2 {
-		t.Errorf("%d scenarios declare an onset; docs/MVP-DESIGN.md §6.4.3 says two, and the error "+
+		t.Errorf("%d scenarios declare an onset; docs/design/features.md §6.4.3 says two, and the error "+
 			"figures rest entirely on them", withOnset)
 	}
 	if total := withOnset + benign; total != len(scenarios) {

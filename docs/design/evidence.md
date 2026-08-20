@@ -1,0 +1,218 @@
+# Evidence: the transaction envelope and the ledger
+
+The contract every later stage reads, and the durable record behind it.
+
+Sections keep their original numbers so that references from the code and
+from the other documents keep resolving. See [`../MVP-DESIGN.md`](../MVP-DESIGN.md) for the spine.
+
+---
+
+### 6.1 TransactionEnvelope — the contract
+
+Versioned, engine-neutral, and the one artifact to get right before anything
+else. **Implemented in `internal/evidence`.**
+
+Nothing in the envelope may be PostgreSQL-specific. Engine differences are
+confined to how a `Position` and a `Lineage` are produced, never to their shape —
+which is what makes MySQL and MariaDB a connector project rather than a second
+product.
+
+```text
+Envelope
+  schema_version
+  source_id, source_type          "postgresql" | "mysql"
+  lineage                         the linear history a position belongs to
+                                    PostgreSQL: timeline id
+                                    MySQL:      server uuid
+  transaction_ref                 the engine's own id. EVIDENCE, NOT IDENTITY
+  begin, commit                   Position { raw, ordinal }
+  commit_time                     the database's commit time, never receipt time
+  changes[]                       ordered, sequence contiguous from 0
+    seq, operation, schema, table, relation_oid
+    key                           replica identity or primary key
+    old / new                     per operation and replica identity
+    warnings[]
+  warnings[]                      unchanged TOAST, unsupported type, truncated
+  actor { username, client_addr, application }   all nullable, never defaulted
+```
+
+**Position is engine-neutral by construction.** `raw` is the engine's own
+rendering, kept for operators and for handing back to the engine — a PostgreSQL
+LSN reads `0/3A2F110`, a MySQL binlog coordinate reads `mysql-bin.000042:1234`.
+`ordinal` is a monotonic value the engine derives from it, and is the only part
+downstream code may compare. A bare `commit_lsn uint64` would have forced MySQL
+to lie about its own coordinates.
+
+#### Identity, and the trap in it
+
+```text
+logical_id = <source_id>:<lineage>:<commit.ordinal>
+change_id  = <logical_id>#<seq>
+```
+
+The obvious key is source plus transaction id, and it is **wrong** in a way that
+stays hidden for a long time. PostgreSQL transaction ids are 32-bit and wrap
+around, so on a long-lived source the same value recurs. A ledger keyed on it
+eventually treats an unrelated future transaction as a duplicate of an old one
+and silently drops its evidence — loss that looks exactly like correct
+deduplication.
+
+Commit position is monotonic and never reused within a lineage, so identity is
+`(source, lineage, commit ordinal)`. Lineage is required precisely because a
+failover can revisit positions the previous history already issued.
+`transaction_ref` is still carried, because attribution joins on it, but
+deduplication must not.
+
+#### Three states, kept distinct
+
+The value maps distinguish three things that are easy to conflate:
+
+| Representation | Meaning |
+|---|---|
+| key absent from the map | the value was **not captured** — explained by a warning |
+| value is `null` | the column is **SQL NULL** |
+| value present | the column holds that text rendering |
+
+Conflating "not captured" with NULL is how a detector ends up reasoning about
+data it never saw.
+
+#### Rules that must never be violated
+
+1. **Commit time governs ordering and windows. Never `time.Now()`.**
+2. **Unknown actor stays null.** Never backfilled with the replication account,
+   and never the empty string — an empty string is how a missing value quietly
+   becomes indistinguishable from an observed blank one. Enforced in validation.
+3. **`logical_id` is stable across serialization, restart and replay.** Duplicate
+   physical delivery is expected; duplicate logical evidence is a defect.
+
+Identity fields are carried from day one even though attribution is best-effort.
+Adding an identity column to an evidence schema later is a migration across every
+stored record and every downstream consumer.
+
+#### Rules the wire format enforces
+
+Three of these exist because an adversarial review found the path by which each
+one silently lost or corrupted evidence.
+
+**A commit ordinal may not be zero.** `Since` uses an exclusive lower bound and
+the zero position means "from the beginning", so a transaction at ordinal zero
+would be accepted, acknowledged, and yet unreachable — the ledger would report a
+position whose evidence cannot be read back. PostgreSQL never issues LSN 0/0;
+the rule exists for engines that derive their own ordinals.
+
+**Validation messages are rendered in a stable order.** Several checks iterate
+maps, and Go randomises map iteration, so the same invalid envelope produced a
+different message on each run. That message is embedded in the replay artifact,
+which made the artifact non-deterministic **exactly when something had gone
+wrong** — the case where a reproducible record matters most.
+
+**Identity components may not contain the separator, and must be valid UTF-8.** A logical id is
+`source:lineage:ordinal`. With a colon permitted inside either field the join is
+ambiguous, and source `pg.example.com:5432` with lineage `1` produces the same id
+as source `pg.example.com` with lineage `5432:1` — so the ledger drops one
+transaction as a duplicate of the other. `host:port` is the obvious thing to type
+into a source id, which makes this a configuration away rather than contrived.
+Validation rejects it, loudly, at the point it can still be fixed.
+
+**Nothing may follow the object on a line.** Decoding the first object and
+discarding the rest means two canonical envelopes that lost the newline between
+them read back as one, with no error and one transaction gone.
+
+**Text must be valid UTF-8.** `encoding/json` substitutes U+FFFD for invalid
+bytes and returns no error, so a latin1 or `SQL_ASCII` database, or any raw byte
+column, would be recorded under a table name or with a value the database never
+held. Validation refuses it, and capture must choose an explicit rendering and
+attach `non_utf8_value`. Silent corruption is worse than a refusal.
+
+**Per-operation shape is required, and tested with `len` rather than `nil`.** A
+DELETE must name its row, an UPDATE must carry a key and the resulting row, an
+INSERT must carry the row. Emptiness is length-based because the wire format
+drops empty maps: testing `nil` would make a change valid before serialization
+and invalid after, and for a system whose fitness function is byte-identical
+replay, a validity verdict that flips across the wire means capture and replay
+are checking different predicates.
+
+#### Wire format
+
+NDJSON, one envelope per line, and **byte-stable by construction**: HTML escaping
+off, sorted map keys, and a fixed-width microsecond timestamp layout.
+`time.RFC3339Nano` cannot be used because it trims trailing zeros, so the same
+instant would serialize two different ways. Byte-stable replay is the fitness
+function for the whole pipeline (§8.1), and it starts here.
+
+**One transaction per line, and the line limit is a memory bound.** An envelope
+is a whole committed transaction held as a single value, and decoded it costs
+several times its wire size. `DefaultMaxLineBytes` is 64 MiB, which holds roughly
+730,000 row-changes — measured at about 92 bytes per single-column-key deletion,
+so a 100,000 row deletion is 8.7 MiB. It is configurable, and exceeding it is an
+error naming the line and the limit, never a truncation.
+
+Removing the bound would be worse than a low one: an unbounded reader turns a
+corrupt file with no newline into an out-of-memory crash rather than an error.
+For transactions genuinely beyond any sane cap, the answer is **streaming decode
+of in-progress transactions** (PostgreSQL 14+), which belongs with a live source
+at M3 — not a larger buffer.
+
+Golden fixtures live in `testdata/envelopes/` and are generated rather than
+hand-typed, so their bytes are canonical by construction: `make fixtures`.
+
+### 6.2 Ledger
+
+Append-oriented, unique on `logical_id`, atomic per transaction — a transaction
+and all its changes land together or not at all. **Implemented in
+`internal/ledger`.**
+
+```go
+Accept(ctx, envelope) (isNew bool, err error)
+Get(ctx, logicalID) (envelope, found bool, err error)
+Since(ctx, sourceID, lineage, after Position, limit) ([]envelope, error)
+Accepted(ctx, sourceID, lineage) (Position, found bool, err error)
+```
+
+**A conflict is not a duplicate.** Two transactions sharing an identity but
+carrying different evidence are refused, by comparing canonical bytes on the
+duplicate path. Redelivery reports itself through the returned flag; treating a
+conflict the same way is how a genuine identity collision hides, because the
+second transaction disappears and the ledger reports a healthy duplicate.
+
+`Accepted` is the load-bearing method. **A source may acknowledge up to that
+position and never past it.** The prototype advanced its replication position on
+receipt instead, so a crash produced a silent gap — and an attacker able to crash
+the engine got a free blind window. Making the ledger the sole authority turns
+the invariant into something the types help enforce rather than something a
+future author has to remember.
+
+The second return value is not decoration: an empty ledger must report *nothing*
+rather than position zero, because a caller reading zero as "acknowledged up to
+zero" would advance a source past evidence that was never stored.
+
+#### Storage: in memory first
+
+M1 and M2 need no database, and the ledger's essential properties —
+idempotency, atomicity, commit-order retrieval, and the accepted position — are
+all fully testable in memory. Persistence is a different property and does not
+become load-bearing until M3, when a live source has to survive a restart. Taking
+on a SQLite dependency before then would also cut against single-binary
+distribution: the cgo driver breaks static cross-compilation, and the pure-Go one
+is a large transpiled dependency.
+
+What makes this sequencing rather than a shortcut is the **conformance suite** in
+`internal/ledger/ledgertest`. It is written once and every implementation runs
+it, so a persistent ledger added later is judged against exactly the properties
+the first one established and the two cannot quietly diverge. If that suite is
+thin, this decision was wrong.
+
+The in-memory implementation stores evidence in its canonical serialized form
+rather than as a struct. That costs a little CPU and buys two properties
+outright: a caller cannot mutate stored evidence by holding on to the maps it
+passed in, and anything retrieved re-marshals to exactly the bytes accepted.
+Evidence that can change after the fact is not evidence.
+
+#### A limit worth stating
+
+`Accepted` reports the *highest* accepted position. That is safe to acknowledge
+only because a `Source` delivers in commit order, which makes the highest
+accepted position also the watermark below which nothing is missing. **A ledger
+cannot detect a gap on its own** — it does not know what it was never sent. Gap
+detection belongs with a live source at M3, where the engine's own positions can
+be compared against what was accepted.

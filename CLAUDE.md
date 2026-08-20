@@ -31,7 +31,7 @@ Do not widen the claim without new evidence of the same quality.
 
 | Doc | What it carries |
 |---|---|
-| [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) | The design and the reasoning. Source of truth. |
+| [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) | The design and the reasoning. Source of truth; §6 indexes the per-stage documents under [`docs/design/`](docs/design). |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | The picture, stage contracts, seams, concurrency. |
 | `README.md` | Earlier proposal draft. Superseded by the two above where they disagree. |
 
@@ -139,7 +139,7 @@ is the specific failure this section exists to prevent.
 byte-identical finding. One constraint, and it forces clock injection, the state
 interface, stable identifiers and versioned rules.
 
-Non-negotiable practices (`docs/MVP-DESIGN.md` §8.2):
+Non-negotiable practices (`docs/design/testing.md` §8.2):
 
 - **Paired positive and negative for every scenario.** A corpus of attacks alone
   measures recall and says nothing about the half that decides usability.
