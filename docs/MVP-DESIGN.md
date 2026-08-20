@@ -787,6 +787,11 @@ arise from zero nominated.**
 Two control estimators, neither proposed as the answer. They exist because a
 harness that has never reported a wrong answer is a claim about the check.
 
+**Denominator, stated because an aggregate without one is not a result.** Thirteen
+scenarios reach the harness: two declare an onset and are graded on error, and
+eleven are benign and are graded on whether a boundary was nominated at all. The
+two mixed scenarios are the whole basis of the error figures below.
+
 | Estimator | `mix-01` abrupt onset | `mix-02` gradual onset |
 |---|---|---|
 | **first-destructive** | −120 transactions (−2h) | −120 transactions (−2h) |
@@ -795,11 +800,25 @@ harness that has never reported a wrong answer is a claim about the check.
 The naive estimator is early by the entire baseline, because ordinary
 applications delete and a cancelled order is not an attack.
 
+**And it cries wolf on every benign scenario.** Once the benign half was allowed
+to reach the harness, `first-destructive` nominated a boundary on **nine of
+eleven** of them — which is the same fact from the other side: if any deletion is
+an attack, then all ordinary work is one. That failure now fails the gate.
+
+It could not be seen before because benign scenarios were filtered out on the way
+in, so the control that exists to catch an estimator crying wolf could never
+fire. A run of only attacks cannot measure a false positive.
+
 The threshold estimator is exact on an abrupt onset and **late by fourteen
 minutes on a ramp** — it nominates where the threshold tripped, not where the
 attack began. Fourteen minutes of destruction sits inside the recovery point it
 proposes. That is the design's prediction, now carrying a number, and it is why
 the gate fails a run containing any late boundary however small.
+
+`Recoverable` is now read rather than merely written: a confident point on an
+onset the corpus declares unlocatable is counted as **overconfident** and
+reported. It is counted rather than gated, because whether overconfidence should
+fail a run is a product decision and is cheaper to make with the number in hand.
 
 `mix-02` declares its onset **not recoverable**: its first attack transactions
 are statistically identical to the baseline, so no estimator recovers them and

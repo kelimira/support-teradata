@@ -3,6 +3,7 @@ package boundary_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kelimira/quell/internal/boundary"
@@ -13,8 +14,12 @@ import (
 func labelled(t *testing.T) []boundary.Labelled {
 	t.Helper()
 	var out []boundary.Labelled
+	withOnset := 0
 	for _, s := range corpus.All() {
-		if s.Expect.Onset == nil {
+		// Benign scenarios are boundary negatives for free. Skipping them, as
+		// an earlier version did, made Spurious unreachable — so a control that
+		// exists to catch an estimator crying wolf could never fire.
+		if s.Expect.Onset == nil && s.Kind != corpus.KindBenign {
 			continue
 		}
 		f, err := os.Open(filepath.Join("../../testdata/corpus", s.ID+".ndjson"))
@@ -26,13 +31,17 @@ func labelled(t *testing.T) []boundary.Labelled {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out = append(out, boundary.Labelled{
-			ID: s.ID, Envelopes: envelopes,
-			Onset: s.Expect.Onset.TransactionIndex, HasOnset: true,
-			Recoverable: s.Expect.Onset.Recoverable,
-		})
+
+		l := boundary.Labelled{ID: s.ID, Envelopes: envelopes}
+		if s.Expect.Onset != nil {
+			l.Onset = s.Expect.Onset.TransactionIndex
+			l.HasOnset = true
+			l.Recoverable = s.Expect.Onset.Recoverable
+			withOnset++
+		}
+		out = append(out, l)
 	}
-	if len(out) == 0 {
+	if withOnset == 0 {
 		t.Fatal("no scenario declares an onset; the measurement would be vacuous")
 	}
 	return out
@@ -116,4 +125,58 @@ func TestAbstainingEverywhereIsNotAPass(t *testing.T) {
 	} else {
 		t.Logf("correctly refused: %s", why)
 	}
+}
+
+// An estimator that nominates a boundary on ordinary work is not usable,
+// however good its timing elsewhere. The control existed and could not fire:
+// benign scenarios were skipped before reaching the harness.
+func TestNominatingOnBenignWorkFailsTheGate(t *testing.T) {
+	// A threshold low enough to trip on a routine purge.
+	rep := boundary.Measure(boundary.FirstThresholdCrossing{Threshold: 1}, labelled(t))
+	sum := rep.Summarize()
+
+	if sum.Spurious == 0 {
+		t.Fatal("no spurious nomination on any benign scenario; the control still cannot fire")
+	}
+	t.Logf("%d spurious nominations across %d scenarios", sum.Spurious, sum.Scenarios)
+
+	if ok, why := sum.Passes(); ok {
+		t.Error("an estimator that nominated on benign work passed the gate")
+	} else if !strings.Contains(why, "no attack") {
+		t.Errorf("the failure message does not name the spurious nominations: %s", why)
+	}
+}
+
+// The census must be readable: every aggregate needs its denominator, and the
+// boundary numbers in the design rest on a handful of scenarios.
+func TestSummaryReportsItsDenominator(t *testing.T) {
+	rep := boundary.Measure(boundary.FirstDestructive{}, labelled(t))
+	sum := rep.Summarize()
+
+	if sum.Nominated+sum.Abstained+sum.Spurious != sum.Scenarios {
+		t.Errorf("the census does not account for every scenario: %d nominated + %d abstained + %d spurious != %d",
+			sum.Nominated, sum.Abstained, sum.Spurious, sum.Scenarios)
+	}
+	if sum.Nominated == 0 {
+		t.Fatal("nothing was nominated; the denominator would be meaningless")
+	}
+	_, why := sum.Passes()
+	if !strings.Contains(why, "of") {
+		t.Errorf("the summary message omits its denominator: %s", why)
+	}
+	t.Logf("%d scenarios: %d nominated, %d abstained, %d spurious, %d overconfident",
+		sum.Scenarios, sum.Nominated, sum.Abstained, sum.Spurious, sum.Overconfident)
+}
+
+// Recoverable was written and never read. mix-02 declares its onset
+// unrecoverable, so a confident point on it is a claim the evidence cannot
+// support, and the census now says so.
+func TestOverconfidenceOnAnUnrecoverableOnsetIsCounted(t *testing.T) {
+	rep := boundary.Measure(boundary.FirstThresholdCrossing{Threshold: 20}, labelled(t))
+	sum := rep.Summarize()
+
+	if sum.Overconfident == 0 {
+		t.Fatal("a confident point on mix-02, whose onset is declared unrecoverable, was not counted")
+	}
+	t.Logf("%d confident nominations on an onset the corpus says cannot be located", sum.Overconfident)
 }

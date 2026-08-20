@@ -90,6 +90,7 @@ func Measure(est Estimator, scenarios []Labelled) Report {
 		case !s.HasOnset:
 			r.Outcome = Spurious
 			r.Nominated = nominated
+			r.Recoverable = true // no onset to be unrecoverable about
 		default:
 			r.Outcome = Nominated
 			r.Nominated = nominated
@@ -137,8 +138,29 @@ type Summary struct {
 	WorstEarlySeconds float64 `json:"worst_early_seconds"`
 
 	Abstained int `json:"abstained"`
-	Spurious  int `json:"spurious"`
-	Exact     int `json:"exact"`
+
+	// Spurious is a boundary nominated on a scenario with no attack. It fails
+	// the gate: an estimator that cries wolf on ordinary work is not usable,
+	// and reporting it only as a count let such an estimator pass while the
+	// message said "no late boundaries".
+	Spurious int `json:"spurious"`
+
+	// Overconfident is a point nominated where the scenario declares its onset
+	// unrecoverable — the first attack transactions being statistically
+	// identical to the baseline. The honest answer there is a window or an
+	// abstention, and a confident point is a claim the evidence cannot support.
+	//
+	// Counted and reported rather than gated: whether overconfidence should
+	// fail a run is a product decision, and it is cheaper to make with this
+	// number in hand than without it.
+	Overconfident int `json:"overconfident"`
+
+	Exact int `json:"exact"`
+
+	// Nominated is the denominator. Every aggregate above is meaningless
+	// without it: the boundary numbers in the design rest on two scenarios and
+	// the report did not say so.
+	Nominated int `json:"nominated"`
 }
 
 func (rep Report) Summarize() Summary {
@@ -152,8 +174,12 @@ func (rep Report) Summarize() Summary {
 			s.Spurious++
 			continue
 		}
+		s.Nominated++
+		if !r.Recoverable {
+			s.Overconfident++
+		}
 		switch {
-		case r.Error > 0:
+		case r.Late():
 			s.Late++
 		case r.Error == 0:
 			s.Exact++
@@ -170,18 +196,23 @@ func (rep Report) Summarize() Summary {
 // Passes reports whether a run met the gate. Every aggregate carries its
 // denominator, so "zero late" cannot quietly arise from "nothing nominated".
 func (s Summary) Passes() (bool, string) {
-	if s.Late > 0 {
-		return false, fmt.Sprintf("%d of %d scenarios nominated a boundary AFTER the attack began; "+
-			"the proposed recovery point still contains destruction", s.Late, s.Scenarios)
-	}
 	if s.Scenarios == 0 {
 		return false, "no scenarios were measured; this proves nothing"
 	}
-	if s.Abstained+s.Spurious == s.Scenarios {
+	if s.Late > 0 {
+		return false, fmt.Sprintf("%d of %d nominations landed AFTER the attack began; "+
+			"the proposed recovery point still contains destruction", s.Late, s.Nominated)
+	}
+	if s.Spurious > 0 {
+		return false, fmt.Sprintf("%d of %d scenarios had a boundary nominated where there was no attack; "+
+			"an estimator that cries wolf on ordinary work is not usable, however good its timing elsewhere", s.Spurious, s.Scenarios)
+	}
+	if s.Nominated == 0 {
 		return false, fmt.Sprintf("no boundary was nominated on any of %d scenarios; zero late is not a result here", s.Scenarios)
 	}
-	return true, fmt.Sprintf("no late boundaries across %d scenarios; worst early miss %d transactions (%.0fs)",
-		s.Scenarios, s.WorstEarly, s.WorstEarlySeconds)
+	return true, fmt.Sprintf("no late and no spurious boundaries; %d of %d scenarios nominated, "+
+		"worst early miss %d transactions (%.0fs), %d overconfident on an unrecoverable onset",
+		s.Nominated, s.Scenarios, s.WorstEarly, s.WorstEarlySeconds, s.Overconfident)
 }
 
 func secondsBetween(envelopes []evidence.Envelope, onset, nominated int) float64 {
