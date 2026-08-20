@@ -7,11 +7,17 @@ activity as it happens — what was destroyed, how much of it, and **the exact
 transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
-> **Status:** M1 and M2 in progress. Nine packages, 23 corpus scenarios and three
+> **Status:** M1 met, M2 partly met. Ten packages, 23 corpus scenarios and three
 > commands exist; the connector does not. The coverage gap the scope rests on is
-> now measured rather than assumed (§1.1.1 of the design), but the central claim —
-> that bulk deletion can be separated from routine database work at an acceptable
-> false-positive rate — is still what M2 exists to find out.
+> now measured rather than assumed (§1.1.1 of the design).
+>
+> The central claim — that bulk deletion can be separated from routine database
+> work at an acceptable false-positive rate — has a **first answer, and it is
+> encouraging rather than settled**: zero false positives across eleven benign
+> scenarios, catching six of nine malicious ones. Both halves of that carry
+> caveats worth reading before quoting it (§6.8). The corpus is authored and the
+> threshold is fitted to it, so the false-positive rate is a statement about this
+> corpus, not a prediction about production.
 
 ## The claim
 
@@ -125,15 +131,40 @@ scripts/workload.sh <container> <db> <user> ./captured
 
 ## Milestones
 
-| Milestone | Contents | Exit gate | Needs a database? |
+| Milestone | Contents | Exit gate | Status |
 |---|---|---|---|
-| **M1** | Transaction envelope, ledger, replay harness, fixture corpus | Replay is byte-stable; duplicate delivery yields one logical record | **No** |
-| **M2** | Features, rules, discriminators | Findings on every malicious fixture, none on the benign set, boundary error within one transaction | **No** |
-| **M3** | Live `pgoutput` decoder, durable acknowledgement, enrichment, health | Fault matrix passes; no loss or logical duplication; slot-retention valve fires | Yes |
-| **M4** | Backup metadata correlation, candidate recovery point | Fixture with backup metadata selects the expected pre-boundary candidate | Yes |
+| **M1** | Transaction envelope, ledger, replay harness, fixture corpus | Replay is byte-stable; duplicate delivery yields one logical record | **met** |
+| **M2** | Features, rules, discriminators | Findings on every malicious fixture, none on the benign set, boundary error within one transaction | **partly met — see below** |
+| **M3** | Live `pgoutput` decoder, durable acknowledgement, enrichment, health | Fault matrix passes; no loss or logical duplication; slot-retention valve fires | not started |
+| **M4** | Backup metadata correlation, candidate recovery point | Fixture with backup metadata selects the expected pre-boundary candidate | not started |
+
+### Where M2 actually stands
+
+Its gate has three clauses and they are not in the same state. Reporting M2 as a
+single tick would hide which one is missing.
+
+| Clause | Status |
+|---|---|
+| **None on the benign set** | **met** — 0 false positives across 11 benign scenarios (`make rules`) |
+| Findings on every malicious fixture | **6 of 9.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold |
+| Boundary error within one transaction | **not met.** `first-destructive` misses by −120 transactions; `threshold-20` by **+14 late**, and late is the failure the status quo does not have |
+
+The benign clause is the one that had to hold, and it does. The three missed
+malicious scenarios are a stated limitation rather than a tuning gap: `mal-03`
+sits at proportion **0.570** against a routine nightly purge at **0.573**, so no
+threshold divides them at any value. Separating those needs periodicity, which
+needs history the MVP does not keep. See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §6.8.
+
+No estimator is wired to a finding yet, so a `Finding` carries no recovery
+boundary. That is the next piece of work, and it matters more than the missed
+detections: the design's own position is that the boundary must exist **whether
+or not detection fires**, because the boundary is what the recovery side
+consumes.
 
 M1 and M2 need no database at all — fixtures are hand-authored NDJSON — so
-evaluation and connector work proceed in parallel rather than in series.
+evaluation and connector work proceed in parallel rather than in series. The
+measurement instruments (`scripts/workload.sh`, `scripts/probe-*`) do need one,
+and are not part of `make check` for that reason.
 
 **M2 is the decision point.** If bulk deletion cannot be separated from routine
 database operations at an acceptable rate, that is worth knowing after a few weeks
