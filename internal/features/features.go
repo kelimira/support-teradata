@@ -84,9 +84,21 @@ type Set struct {
 	// Key shape. Assumption: keys are numeric and ordered. NumericKeys records
 	// whether that held, because on a UUID key neither of the next two means
 	// anything — which is the whole reason ben-07 exists.
-	NumericKeys  bool    `json:"numeric_keys"`
-	PrefixExtent float64 `json:"prefix_extent"`
-	KeyDensity   float64 `json:"key_density"`
+	NumericKeys bool `json:"numeric_keys"`
+
+	// CompositeKeys records that at least one relation was keyed on more than
+	// one column.
+	//
+	// Without it, a composite key reported exactly what a UUID key reports —
+	// numeric_keys false, extent and density zero — and those zeros were
+	// documented as meaning "the keys carry no order". For a composite key they
+	// mean the opposite: the keys may be perfectly ordered and this code cannot
+	// say which column orders them. Composite keys are the norm on partitioned
+	// and multi-tenant tables, so conflating the two was a live misreading, not
+	// a hypothetical one.
+	CompositeKeys bool    `json:"composite_keys"`
+	PrefixExtent  float64 `json:"prefix_extent"`
+	KeyDensity    float64 `json:"key_density"`
 
 	// RefillRatio is how much of what was DELETED came back, per relation. A
 	// true ratio: a handful of decoy rows scores near zero against a large
@@ -154,6 +166,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	maxSeen := map[string]int64{}
 	sawNonNumeric := false
 	sawNumeric := false
+	sawComposite := false
 	nonDeleteKeys := map[string]struct{}{}
 
 	var sizes []int
@@ -201,6 +214,8 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 						maxKey[rel] = k
 					}
 				}
+			} else if len(c.Key) > 1 {
+				sawComposite = true
 			} else if len(c.Key) > 0 {
 				sawNonNumeric = true
 			}
@@ -228,7 +243,8 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 			s.MaxDestructive = n
 		}
 	}
-	s.NumericKeys = sawNumeric && !sawNonNumeric
+	s.CompositeKeys = sawComposite
+	s.NumericKeys = sawNumeric && !sawNonNumeric && !sawComposite
 	if s.NumericKeys {
 		s.PrefixExtent, s.KeyDensity = keyShape(minKey, maxKey, maxSeen, deletedPerRelation)
 	}

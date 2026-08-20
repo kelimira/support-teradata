@@ -59,6 +59,9 @@ func Files(scenarios []Scenario) (map[string][]byte, error) {
 		if err := validateOnset(s, envelopes); err != nil {
 			return nil, err
 		}
+		if err := validateSpan(s, envelopes); err != nil {
+			return nil, err
+		}
 
 		var buf bytes.Buffer
 		if err := evidence.WriteNDJSON(&buf, envelopes); err != nil {
@@ -197,6 +200,22 @@ func validateOnset(s Scenario, envelopes []evidence.Envelope) error {
 	if !destructive {
 		return fmt.Errorf("scenario %q declares its onset at transaction %d, which destroys nothing",
 			s.ID, onset.TransactionIndex)
+	}
+	return nil
+}
+
+// validateSpan checks a claimed calendar span against the transactions.
+func validateSpan(s Scenario, envelopes []evidence.Envelope) error {
+	if s.Expect.SpansDays <= 0 {
+		return nil
+	}
+	days := map[string]struct{}{}
+	for _, e := range envelopes {
+		days[e.CommitTime.String()[:10]] = struct{}{}
+	}
+	if len(days) != s.Expect.SpansDays {
+		return fmt.Errorf("scenario %q claims to span %d days but its transactions fall on %d",
+			s.ID, s.Expect.SpansDays, len(days))
 	}
 	return nil
 }

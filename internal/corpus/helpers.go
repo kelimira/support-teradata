@@ -48,7 +48,12 @@ var erasureRelations = []struct {
 // that actually differs: a benign queue is arrival-driven and spread over days,
 // while an attacker takes the same rows in minutes — and a patient attacker
 // removes even that difference.
-func erasureShape(sourceID string, subjects int, burst bool) *Builder {
+//
+// days is how far the benign queue spreads. It is a parameter rather than an
+// emergent property because the previous version generated gaps that could not
+// reach the four days its description claimed, and a fixture that does not do
+// what it says quietly weakens every result computed from it.
+func erasureShape(sourceID string, subjects, days int, burst bool) *Builder {
 	b := NewBuilder(sourceID)
 	for _, r := range erasureRelations {
 		b.Table(r.schema, r.table, scaled(r.rows))
@@ -56,13 +61,22 @@ func erasureShape(sourceID string, subjects int, burst bool) *Builder {
 
 	rng := newRNG(4242)
 	at := 0
+	perDay := subjects / days
+	if perDay < 1 {
+		perDay = 1
+	}
 	for s := 0; s < subjects; s++ {
 		if burst {
 			// One tenant, taken in a six-minute burst from one backend.
 			at += 55 + rng.intn(20)
 		} else {
-			// Arrival-driven: hours apart, business hours only, never overnight.
-			at += 5400 + rng.intn(3600)
+			// Arrival-driven, business hours, spread across days. Each request
+			// lands within its day; the day boundary is what carries the span.
+			day := s / perDay
+			if day >= days {
+				day = days - 1
+			}
+			at = day*86400 + rng.intn(8*3600)
 		}
 
 		// Fan-out varies per subject, the way real accounts do.

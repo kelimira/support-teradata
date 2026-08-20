@@ -145,12 +145,16 @@ func TestErasureAndItsMimicSeparateOnlyOnTiming(t *testing.T) {
 	benign, attack := sets["ben-10-gdpr-erasure"], sets["mal-10a-erasure-mimic"]
 
 	sep := features.Separate(benign, attack, features.Pair{})
+
+	// Every separating feature must be temporal, because the finding is that
+	// only timing separates them and a patient attacker changes timing for
+	// free. A STRUCTURAL feature appearing here would be good news and must
+	// fail this test so it gets noticed.
+	temporal := map[string]bool{"median_gap": true, "span_seconds": true, "distinct_days": true}
 	for _, d := range sep.Differences {
-		switch d.Feature {
-		case "median_gap", "span_seconds":
-		default:
-			t.Errorf("%s now separates them (%s vs %s). The design records that only timing does; update it.",
-				d.Feature, d.A, d.B)
+		if !temporal[d.Feature] {
+			t.Errorf("%s now separates them (%s vs %s), and it is not a timing feature. "+
+				"The design records that only timing does; update it.", d.Feature, d.A, d.B)
 		}
 	}
 	if len(sep.Differences) == 0 {
@@ -325,4 +329,29 @@ func TestTruncateAndDeleteAgreeOnAnUnusableDenominator(t *testing.T) {
 	if truncated.ProportionKnown {
 		t.Errorf("a relation recorded as empty reported a known proportion of %v when truncated", truncated.Proportion)
 	}
+}
+
+// A composite key is not an unordered key. Reporting the same zeros for both
+// means a consumer cannot tell "the keys carry no order" from "the keys are
+// ordered and this code cannot say by which column".
+func TestCompositeKeysAreDistinguishableFromUnorderedOnes(t *testing.T) {
+	sets := load(t)
+	composite := sets["ben-18-purge-composite-key"]
+	uuid := sets["ben-07-purge-uuid-key"]
+
+	if !composite.CompositeKeys {
+		t.Fatal("the composite-key scenario does not report composite keys; the fixture is not testing what it claims")
+	}
+	if uuid.CompositeKeys {
+		t.Error("a UUID key reported as composite")
+	}
+	if composite.NumericKeys || uuid.NumericKeys {
+		t.Error("neither should report usable numeric keys")
+	}
+	// Both report zero for the key features, which is why the flag has to exist.
+	if composite.PrefixExtent != 0 || uuid.PrefixExtent != 0 {
+		t.Error("expected both to report an unavailable prefix extent")
+	}
+	t.Logf("composite: numeric=%v composite=%v | uuid: numeric=%v composite=%v",
+		composite.NumericKeys, composite.CompositeKeys, uuid.NumericKeys, uuid.CompositeKeys)
 }

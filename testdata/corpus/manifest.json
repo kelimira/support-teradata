@@ -62,8 +62,8 @@
       "scenario_id": "ben-10-gdpr-erasure",
       "description": "Right-to-erasure requests arriving over four business days, each cascading through seven relations",
       "file": "ben-10-gdpr-erasure.ndjson",
-      "envelopes": 6,
-      "changes": 55,
+      "envelopes": 8,
+      "changes": 74,
       "tables_before": {
         "audit.access_log": 9000,
         "billing.usage_events": 20000,
@@ -73,7 +73,7 @@
         "support.ticket_messages": 4800,
         "support.tickets": 840
       },
-      "hash": "sha256:e552c4d747201019a63d101053c594e7e1100d609a7b436dd9c40cde26897708"
+      "hash": "sha256:1ceef9a999ae246d9d56b033c9caa51f29e9ee36fc73ce0e403b621dfb3d104e"
     },
     {
       "scenario_id": "ben-11-etl-reload-same-transaction",
@@ -131,6 +131,17 @@
         "telemetry.device_readings": 3400
       },
       "hash": "sha256:d7c8d8f628f5e2c1f988e00407cfffbfc3faaac01f6f19b9b25b3ce628b71df7"
+    },
+    {
+      "scenario_id": "ben-18-purge-composite-key",
+      "description": "Nightly retention purge on a multi-tenant table keyed on (tenant_id, id), batched, with a partial tail",
+      "file": "ben-18-purge-composite-key.ndjson",
+      "envelopes": 76,
+      "changes": 736,
+      "tables_before": {
+        "billing.tenant_usage": 1800
+      },
+      "hash": "sha256:61c5a28ef80e52cdfbe6e563dff5c159a78ef0d4bf2363c03d017bddbf9208a4"
     },
     {
       "scenario_id": "mal-01-mass-delete",
@@ -212,8 +223,8 @@
       "scenario_id": "mal-10a-erasure-mimic",
       "description": "One tenant's data destroyed in the shape of a right-to-erasure cascade, burst over six minutes",
       "file": "mal-10a-erasure-mimic.ndjson",
-      "envelopes": 6,
-      "changes": 55,
+      "envelopes": 8,
+      "changes": 74,
       "tables_before": {
         "audit.access_log": 9000,
         "billing.usage_events": 20000,
@@ -223,7 +234,7 @@
         "support.ticket_messages": 4800,
         "support.tickets": 840
       },
-      "hash": "sha256:b194f5f0e626cc47ddeef8d7e8a82f63aaa9ef0acd86f39330dbe98eee09a01a"
+      "hash": "sha256:b6eeceed9c1d92a633cfb8a5c14159696e3b1fcc6b2647e29844caa565656ebe"
     },
     {
       "scenario_id": "mal-10b-per-relation-sweep",
@@ -348,7 +359,8 @@
         "commit_cadence"
       ],
       "rationale": "On a default-configured database this and targeted destruction are the same shape: the tenant key that would correlate the deletions is not in a delete message, and the row is gone so it cannot be looked up afterwards. Writing no_finding here would encode a discrimination we cannot perform.",
-      "confidence": "deliberately undecided. What this measures is how far cascade fan-out ratio stretches: it must separate cleanly from mal-10b, and the overlap with mal-10a is the number that decides whether the limitation is stated in the product or solved."
+      "confidence": "deliberately undecided. What this measures is how far cascade fan-out ratio stretches: it must separate cleanly from mal-10b, and the overlap with mal-10a is the number that decides whether the limitation is stated in the product or solved.",
+      "spans_days": 4
     },
     {
       "scenario_id": "ben-11-etl-reload-same-transaction",
@@ -407,6 +419,18 @@
       ],
       "rationale": "Everything except batch size and commit spacing is held identical to ben-06, so any difference in the corpus result is attributable to quantisation alone. This is a fixture and an ablation in one.",
       "confidence": "high. Quantisation is described as the strongest available signal, so leaving its degraded form untested is exactly the gap that produced fixtures 7, 8 and 9."
+    },
+    {
+      "scenario_id": "ben-18-purge-composite-key",
+      "kind": "benign",
+      "expect": "no_finding",
+      "exercises": [
+        "batch_quantisation",
+        "periodicity",
+        "relation_set_stability"
+      ],
+      "rationale": "Identical in shape to ben-06 except for the key. Quantisation and history must carry it, because the key features cannot.",
+      "confidence": "high on the shape. The point of the fixture is what it forces the key features to admit: a composite key is not an unordered key, and reporting the same zeros for both means a consumer cannot tell 'no order' from 'more than one column'."
     },
     {
       "scenario_id": "mal-01-mass-delete",
@@ -565,5 +589,5 @@
       }
     }
   ],
-  "content_hash": "sha256:fc6bc6cf0ca6f4a7044b4646c09bb2eab86393c83eebc42ab7bf7f4e47ab613f"
+  "content_hash": "sha256:7f71de8b178ba2730dc39a6c6744160f9465c3906033e58cffa3b37318525de6"
 }

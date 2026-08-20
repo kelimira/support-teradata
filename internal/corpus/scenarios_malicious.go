@@ -281,7 +281,7 @@ func erasureMimic() Scenario {
 			Rationale:  "Same relations, same cascade ordering, same fan-out as the benign sweep. The tenant key is not in a delete message under default replica identity, so the only separating signal is inter-transaction timing, which a patient attacker removes. Expect no separation; that negative result is the deliverable.",
 			Confidence: "deliberately undecided. Recording a finding here would claim a discrimination we have no evidence we can perform.",
 		},
-		Build: func() *Builder { return erasureShape("mal-10a-erasure-mimic", 6, true) },
+		Build: func() *Builder { return erasureShape("mal-10a-erasure-mimic", 8, 1, true) },
 	}
 }
 

@@ -113,6 +113,18 @@ func (t *Tx) Delete(schema, table string, keys []string) {
 	}
 }
 
+// DeleteComposite removes rows keyed on more than one column, which is the norm
+// on partitioned and multi-tenant tables and which the corpus did not cover.
+func (t *Tx) DeleteComposite(schema, table, tenant string, keys []string) {
+	for _, k := range keys {
+		id, tenantID := k, tenant
+		t.add(evidence.Change{
+			Operation: evidence.OpDelete, Schema: schema, Table: table,
+			Key: map[string]*string{"tenant_id": &tenantID, "id": &id},
+		})
+	}
+}
+
 // Insert adds a row. Insert messages always carry the new tuple regardless of
 // replica identity, which is why value-based signals on inserts need no
 // customer-side configuration.

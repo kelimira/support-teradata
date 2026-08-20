@@ -104,6 +104,7 @@ func Separate(a, b Set, meta Pair) Separation {
 	num("relations_hit", float64(a.RelationsHit), float64(b.RelationsHit))
 	num("distinct_sizes", float64(a.DistinctSizes), float64(b.DistinctSizes))
 	str("numeric_keys", fmt.Sprintf("%t", a.NumericKeys), fmt.Sprintf("%t", b.NumericKeys))
+	str("composite_keys", fmt.Sprintf("%t", a.CompositeKeys), fmt.Sprintf("%t", b.CompositeKeys))
 	str("extent_observed", fmt.Sprintf("%t", a.ExtentObserved), fmt.Sprintf("%t", b.ExtentObserved))
 	str("relation_set", a.RelationSet, b.RelationSet)
 
@@ -139,6 +140,7 @@ func (s Set) Table() string {
 	row("modal_share", s.ModalShare)
 	row("distinct_sizes", s.DistinctSizes)
 	row("numeric_keys", s.NumericKeys)
+	row("composite_keys", s.CompositeKeys)
 	row("proportion", s.Proportion)
 	row("proportion_known", s.ProportionKnown)
 	row("proportion_coverage", s.ProportionCoverage)

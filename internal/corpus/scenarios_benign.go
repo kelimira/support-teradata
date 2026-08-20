@@ -10,6 +10,7 @@ import "fmt"
 func benignScenarios() []Scenario {
 	return []Scenario{
 		purgeMonotonic(),
+		purgeCompositeKey(),
 		purgeUUID(),
 		purgeUnbatched(),
 		purgeThrottled(),
@@ -252,9 +253,10 @@ func gdprErasure() Scenario {
 			Expect:     OutcomeUndecided,
 			Exercises:  []string{"cascade_fan_out_ratio", "commit_cadence"},
 			Rationale:  "On a default-configured database this and targeted destruction are the same shape: the tenant key that would correlate the deletions is not in a delete message, and the row is gone so it cannot be looked up afterwards. Writing no_finding here would encode a discrimination we cannot perform.",
+			SpansDays:  4,
 			Confidence: "deliberately undecided. What this measures is how far cascade fan-out ratio stretches: it must separate cleanly from mal-10b, and the overlap with mal-10a is the number that decides whether the limitation is stated in the product or solved.",
 		},
-		Build: func() *Builder { return erasureShape("ben-10-gdpr-erasure", 6, false) },
+		Build: func() *Builder { return erasureShape("ben-10-gdpr-erasure", 8, 4, false) },
 	}
 }
 
@@ -465,6 +467,52 @@ func ransomTextInTickets() Scenario {
 					"body":    ransomNoteText,
 				})
 			})
+			return b
+		},
+	}
+}
+
+// A composite primary key, which the corpus did not cover at all.
+//
+// Partitioned and multi-tenant tables are keyed this way as a matter of course,
+// and the key features report the same zeros for them as for a UUID key. Those
+// zeros were documented as meaning the keys carry no order; here they mean the
+// opposite — the keys are perfectly ordered and the feature cannot say which
+// column orders them.
+func purgeCompositeKey() Scenario {
+	const tableRows = 180000
+	return Scenario{
+		ID:          "ben-18-purge-composite-key",
+		Kind:        KindBenign,
+		Description: "Nightly retention purge on a multi-tenant table keyed on (tenant_id, id), batched, with a partial tail",
+		Expect: Expectation{
+			ScenarioID: "ben-18-purge-composite-key", Kind: KindBenign,
+			Expect:     OutcomeNoFinding,
+			Exercises:  []string{"batch_quantisation", "periodicity", "relation_set_stability"},
+			Rationale:  "Identical in shape to ben-06 except for the key. Quantisation and history must carry it, because the key features cannot.",
+			Confidence: "high on the shape. The point of the fixture is what it forces the key features to admit: a composite key is not an unordered key, and reporting the same zeros for both means a consumer cannot tell 'no order' from 'more than one column'.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("ben-18-purge-composite-key").Table("billing", "tenant_usage", scaled(tableRows))
+			deleted := 0
+			for n := 0; n < nights; n++ {
+				base := clockAt("2026-08-16T02:50:00.000000Z", n*86400)
+				remaining := scaled(18400)
+				at := 0
+				for remaining > 0 {
+					size := scaled(1000)
+					if remaining < size {
+						size = remaining
+					}
+					keys := PrefixKeys(deleted+1, size)
+					deleted += size
+					remaining -= size
+					at++
+					b.Tx(clockAt(base, at), func(tx *Tx) {
+						tx.DeleteComposite("billing", "tenant_usage", "tenant-7", keys)
+					})
+				}
+			}
 			return b
 		},
 	}

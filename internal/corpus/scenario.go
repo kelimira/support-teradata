@@ -64,6 +64,17 @@ type Expectation struct {
 
 	// Onset is required of any scenario claiming to exercise the boundary.
 	Onset *Onset `json:"onset,omitempty"`
+
+	// SpansDays is how many distinct calendar days the scenario's description
+	// claims it covers, checked against the generated stream.
+	//
+	// It exists because ben-10's description said "over four business days" and
+	// the fixture delivered nine hours of one, which quietly weakened a
+	// documented result: both sides of the erasure pair then reported one
+	// distinct day, so "they differ only in timing" held partly because the
+	// fixture did not do what it said. A prose claim nobody checks is a claim
+	// that drifts.
+	SpansDays int `json:"spans_days,omitempty"`
 }
 
 // Onset is ground truth for a scenario that contains an attack beginning

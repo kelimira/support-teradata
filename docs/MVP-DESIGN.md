@@ -627,14 +627,27 @@ shape, and cascade fan-out ratio does not rescue it.
 `mal-10b`, the per-relation sweep, separates cleanly — which is what makes the
 `mal-10a` result meaningful rather than a broken measurement.
 
-**One caveat found in review, and it weakens this result.** `ben-10`'s
-description says the requests arrive over four business days; the generated
-fixture actually spans nine hours of a single day. Both sides therefore report
-`distinct_days: 1`, so "they differ only in timing" holds partly because the
-fixture does not do what it says. Had the baseline genuinely spanned four days,
-`distinct_days` would separate the pair as well. The conclusion is directionally
-sound — pacing is free for an attacker — but the measurement supporting it is
-weaker than it reads, and the fixture needs fixing before it is cited again.
+**The fixture now genuinely spans the four days its description claims.** It
+previously delivered nine hours of a single day, so both sides reported one
+distinct day and the result held partly because the fixture did not do what it
+said. `SpansDays` is now a declared claim checked against the generated stream,
+so that class of drift fails generation rather than surviving into a conclusion.
+
+With the fixture corrected, **three** features separate them rather than two:
+
+```text
+span_seconds    281843 vs 441   (640x)
+median_gap       15771 vs  62   (250x)
+distinct_days        4 vs   1     (4x)
+```
+
+Every one of them is temporal, and **not one structural feature separates them
+at all** — same relations, same cascade order, same fan-out. So the conclusion is
+stronger than before rather than weaker: an attacker who paces the work removes
+all three at once, and nothing about the shape of what they did gives them away.
+
+The test guarding this now fails if a *structural* feature ever appears in that
+list, because that would be good news worth noticing.
 
 #### Key features are not merely wrong on UUID keys, they are inapplicable
 
@@ -674,6 +687,23 @@ mal-01 mass delete      vs the same declaration  [1/3]  relations=DIFFERS schedu
 The attack fails on the dimension that matters — it touched `public.orders`,
 a relation the job never declared. **The cold-start gap closes without any
 policy decision about learning periods.**
+
+#### A composite key is not an unordered key
+
+`ben-18-purge-composite-key` exists because the corpus had no scenario keyed on
+more than one column, and partitioned and multi-tenant tables are keyed that way
+as a matter of course.
+
+Without it, a composite key reported exactly what a UUID key reports — no usable
+numeric keys, extent and density zero — and §6.4.1 documents those zeros as
+meaning the keys carry no order. For a composite key they mean the opposite: the
+keys may be perfectly ordered, and the feature cannot say which column orders
+them.
+
+`composite_keys` now separates the two cases. It does not make the key features
+computable on a composite key; it makes the reason they are unavailable
+readable, which is the difference between a consumer knowing it has no signal
+and a consumer believing it has a bad one.
 
 #### A declaration is evidence, never a suppression
 
