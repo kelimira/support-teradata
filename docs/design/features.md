@@ -194,11 +194,31 @@ so per relation instead of leaving a consumer to check a window-level flag.
 So the feature is **prefix extent** — the highest deleted key as a fraction of
 the highest key the relation is *known to reach* — not density and not span. Span
 reports whole-key-range for a scattered benign sweep; density reports nearly one
-for both a purge and a full deletion. Measured across the scenarios that can
-compute it today, density runs 0.115 to 1 with benign and malicious on both sides
-of every value, so the conclusion survives the correction. This was found by
-generating the corpus and measuring it, before any discriminator existed to be
-wrong.
+for both a purge and a full deletion. This was found by generating the corpus and
+measuring it, before any discriminator existed to be wrong.
+
+**A claim that stood here was false, and the corpus points the other way.** It
+said density "runs 0.115 to 1 with benign and malicious on both sides of every
+value, so the conclusion survives the correction." Recomputed over the six
+scenarios that compute a key shape today:
+
+| | scenarios | density | prefix extent |
+|---|---|---|---|
+| benign | ben-06, ben-14, ben-19 | 1.000, 1.000, 1.000 | 0.236, 0.283, 0.800 |
+| malicious | mix-02, mal-03, mix-01 | 0.115, 0.570, 0.707 | 0.007, 0.920, 0.002 |
+
+There is no value with benign on both sides: on this corpus **density separates
+the two halves completely and prefix extent interleaves them**. The property the
+paragraph attributed to density belongs to the feature it prefers instead.
+
+**This does not make density the better discriminator, and nothing here should be
+read as recommending it.** n is six, three a side; `ben-19`'s value comes from a
+half-covered window; and the two examples the original argument rested on are no
+longer both computable, which §6.4.3 already records. What it does mean is that
+the *published justification* for preferring extent was not the measurement it
+claimed to be, and a reader acting on it was acting on a sentence rather than a
+number. Choosing between them needs a corpus that computes a shape for more than
+six scenarios.
 
 #### Key shape is a property of a relation, not of a window
 
@@ -666,8 +686,8 @@ remain exact on both scenarios and `threshold-20` remains **+14** late on
 truncated tail moved.
 
 **And it cries wolf on nearly every benign scenario.** Once the benign half was
-allowed to reach the harness, `first-destructive` nominated a boundary on **ten
-of twelve** of them — which is the same fact from the other side: if any deletion is
+allowed to reach the harness, `first-destructive` nominated a boundary on **eleven
+of thirteen** of them — which is the same fact from the other side: if any deletion is
 an attack, then all ordinary work is one. That failure now fails the gate.
 
 It could not be seen before because benign scenarios were filtered out on the way

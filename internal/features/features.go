@@ -46,6 +46,18 @@ type Set struct {
 	// exists to prevent, one level up.
 	ProportionKnown bool `json:"proportion_known"`
 
+	// ProportionClamped is true when a relation's deletions exceeded its declared
+	// size, so the reported proportion of 1 is a ceiling rather than a
+	// measurement.
+	//
+	// A reseed that cycles four times deletes 4x its table and reports exactly
+	// what a single total deletion reports. The 4x IS the discriminating fact,
+	// and clamping erased it silently: measured, all three of
+	// ben-14-test-data-reseed's relations are clamped today. CLAUDE.md records
+	// clamping as how an impossibility "showed up as a perfectly ordinary total
+	// loss" one level down (#59); this is the same shape one level up.
+	ProportionClamped bool `json:"proportion_clamped"`
+
 	// ProportionCoverage is the share of destroyed relations whose size was
 	// known, so a consumer can tell "all denominators resolved" from "some".
 	// A proportion computed over half the relations is not wrong, but it is a
@@ -225,6 +237,12 @@ type RelationDestruction struct {
 	// the unresolved case is the common one.
 	TableSize int  `json:"table_size"`
 	SizeKnown bool `json:"size_known"`
+
+	// Clamped is true when the deletions exceeded the declared size, so
+	// Proportion is a ceiling of 1 rather than a measurement. A four-cycle reseed
+	// removes 4x its table and would otherwise be indistinguishable from a single
+	// total deletion.
+	Clamped bool `json:"clamped,omitempty"`
 
 	// Proportion is meaningful only when SizeKnown. A truncate removes every row
 	// but carries no count, so its proportion is 1 when the size is known and
@@ -439,6 +457,8 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 				d.Proportion = round(float64(d.RowsDeleted) / float64(size))
 				if d.Proportion > 1 {
 					d.Proportion = 1
+					d.Clamped = true
+					s.ProportionClamped = true
 				}
 			}
 		}
@@ -524,6 +544,18 @@ func quantisation(sizes []int) (modal int, share float64, distinct int) {
 // the value this design reads as destruction, so a relation whose keys could not
 // be measured must report unavailable or a routine purge is scored as an attack.
 // That mistake has been made in this package four times.
+// negative extents are impossible by the feature's own definition — it is the
+// highest deleted key as a fraction of the highest key the relation reaches — and
+// internal/capture declares its domain as 0..1. Negative primary keys are legal
+// and used for sentinel rows, and hi/top went below zero for them while still
+// reporting key_shape_known.
+func clampExtent(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
 func relationKeyShape(minKey, maxKey, maxSeen map[string]int64, rel string, deleted int) (extent, density float64, known bool) {
 	lo, okLo := minKey[rel]
 	hi, okHi := maxKey[rel]
@@ -535,7 +567,7 @@ func relationKeyShape(minKey, maxKey, maxSeen map[string]int64, rel string, dele
 	if span <= 0 {
 		return 0, 0, false
 	}
-	return round(float64(hi) / float64(top)), round(float64(deleted) / float64(span)), true
+	return clampExtent(round(float64(hi) / float64(top))), round(float64(deleted) / float64(span)), true
 }
 
 // aggregateKeyShape reduces the per-relation shapes to the window's answer.

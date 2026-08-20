@@ -239,7 +239,7 @@ discriminator has explained contributes its evidence to the record and nothing t
 the verdict.
 
 Re-measured: **0 false positives in the same 20 runs**, with corpus grading
-unchanged at 5/11/0. And the converse is tested — a real deletion sharing a window
+unchanged at 5/12/0 — twelve true negatives since ben-19-purge-mixed-key-shapes joined the benign half in #54. And the converse is tested — a real deletion sharing a window
 with a legitimate reload still fires, because otherwise an attacker would only
 need to trigger an ETL job to go quiet.
 

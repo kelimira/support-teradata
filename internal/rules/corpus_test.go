@@ -219,3 +219,56 @@ func TestAgainstTheCorpus(t *testing.T) {
 		t.Error("no observation-with-gap was produced; the DDL blind spot is the one thing enrichment exists for and nothing exercised it")
 	}
 }
+
+// SEVERITY AND EXPLANATION, COMPUTED FROM REAL ENVELOPES.
+//
+// Severity was asserted only against hand-built features.Set literals. A mutation
+// making refillAfterTruncate return true for a run with NO truncates left the
+// whole suite green while dropping four of five true positives from high to
+// medium and adding "A reload accounts for some of it" to scenarios containing
+// zero truncates and zero refill. TP/TN/FP were unchanged, so `make rules` could
+// not see it.
+//
+// This is the same gap TestMaxDestructiveIsComputedFromRealStreams closed for one
+// field, one field over.
+func TestSeverityAndReasoningComeFromRealStreams(t *testing.T) {
+	sets := load(t)
+	cfg := rules.DefaultConfig()
+
+	expect := map[string]corpus.Expectation{}
+	for _, s := range corpus.All() {
+		expect[s.ID] = s.Expect
+	}
+
+	var high, medium int
+	for id, f := range sets {
+		if expect[id].Expect != corpus.OutcomeFinding {
+			continue
+		}
+		got := rules.EvaluateWithEnrichment(f, collapses[id], cfg)
+		if got.Verdict != rules.VerdictFinding {
+			continue
+		}
+		switch got.Severity {
+		case rules.SeverityHigh:
+			high++
+		case rules.SeverityMedium:
+			medium++
+			t.Logf("%s is medium: %s", id, got.Explanation)
+		default:
+			t.Errorf("%s produced a finding with severity %q", id, got.Severity)
+		}
+
+		// A scenario with no truncates and no refill must not be told a reload
+		// accounts for part of it.
+		if f.Truncates == 0 && f.RefillRatio == 0 && strings.Contains(got.Explanation, "A reload accounts") {
+			t.Errorf("%s has no truncates and no refill, and its explanation claims a reload: %q", id, got.Explanation)
+		}
+	}
+
+	// A ratchet on the severity mix, not just the count. Four of the five true
+	// positives were silently downgraded by a mutation nothing else caught.
+	if high != 5 {
+		t.Errorf("%d findings at high severity, expected 5 (medium: %d)", high, medium)
+	}
+}
