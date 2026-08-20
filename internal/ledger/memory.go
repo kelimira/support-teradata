@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sort"
@@ -73,7 +74,15 @@ func (m *Memory) Accept(ctx context.Context, e evidence.Envelope) (bool, error) 
 
 	// Redelivery is expected and is not an error. The caller learns it was a
 	// duplicate from the returned bool, not from an error it has to classify.
-	if _, exists := m.byID[id]; exists {
+	//
+	// Conflicting evidence under the same identity is a different matter, and
+	// comparing the canonical bytes is what tells them apart. Silently treating
+	// a conflict as redelivery is how an identity collision hides: the second
+	// transaction disappears and the ledger reports a healthy duplicate.
+	if stored, exists := m.byID[id]; exists {
+		if !bytes.Equal(stored, canonical) {
+			return false, fmt.Errorf("%w: %s", ErrConflictingEvidence, id)
+		}
 		return false, nil
 	}
 

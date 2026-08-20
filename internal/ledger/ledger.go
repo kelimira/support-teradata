@@ -22,6 +22,16 @@ import (
 // evidence; it does not repair it.
 var ErrInvalidEvidence = errors.New("invalid evidence")
 
+// ErrConflictingEvidence is returned when a transaction arrives under an
+// identity that is already stored, carrying different evidence.
+//
+// Redelivery of the same transaction is expected and reports itself through the
+// returned bool. A conflict is a different thing entirely: invariant 3 calls
+// duplicate logical evidence a defect, and without this the two are
+// indistinguishable to every caller — a genuine identity collision would look
+// exactly like a healthy retry.
+var ErrConflictingEvidence = errors.New("conflicting evidence under an existing logical id")
+
 // Ledger stores accepted transactions and answers what has been accepted.
 //
 // Implementations must be safe for concurrent use. Single-writer-per-source is

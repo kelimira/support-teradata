@@ -32,6 +32,11 @@ func RunConformance(t *testing.T, newLedger New) {
 		run  func(*testing.T, ledger.Ledger)
 	}{
 		{"accepts evidence", acceptsEvidence},
+		{"everything accepted comes back", everythingAcceptedComesBack},
+		{"since returns evidence unaltered", sinceReturnsEvidenceUnaltered},
+		{"accepted is scoped to one lineage", acceptedIsScopedToOneLineage},
+		{"stored evidence is not aliased to the caller", storedEvidenceIsNotAliased},
+		{"conflicting evidence under one id is refused", conflictingEvidenceIsRefused},
 		{"redelivery yields one record", redeliveryYieldsOneRecord},
 		{"rejects invalid evidence and stores nothing", rejectsInvalidEvidence},
 		{"reused transaction ref does not collide", reusedTransactionRefDoesNotCollide},
@@ -107,6 +112,157 @@ func acceptsEvidence(t *testing.T, l ledger.Ledger) {
 	}
 	if got.LogicalID() != e.LogicalID() {
 		t.Errorf("retrieved %s, accepted %s", got.LogicalID(), e.LogicalID())
+	}
+}
+
+// The property the suite was missing, and the one that let a ledger which
+// silently evicts pass every case: accept a meaningful number of transactions
+// and require every single one back. The previous cases accepted four or ten
+// and asserted on three, so a store that kept the first few and dropped the
+// rest looked healthy.
+func everythingAcceptedComesBack(t *testing.T, l ledger.Ledger) {
+	const n = 100
+
+	want := make([]string, 0, n)
+	for i := 1; i <= n; i++ {
+		e := envelopeAt(uint64(i) * 0x10)
+		if !accept(t, l, e) {
+			t.Fatalf("envelope %d was not accepted", i)
+		}
+		want = append(want, e.LogicalID())
+	}
+
+	got, err := l.Since(context.Background(), "prod-postgres-01", "1", evidence.Position{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != n {
+		t.Fatalf("accepted %d transactions, read back %d; evidence was lost between acceptance and retrieval", n, len(got))
+	}
+	for i, e := range got {
+		if e.LogicalID() != want[i] {
+			t.Fatalf("position %d: read %s, accepted %s", i, e.LogicalID(), want[i])
+		}
+	}
+}
+
+// Byte identity was only ever checked through Get, but Since is the path replay
+// and every downstream consumer actually use. A ledger that altered evidence on
+// the way out through Since alone passed the whole suite.
+func sinceReturnsEvidenceUnaltered(t *testing.T, l ledger.Ledger) {
+	e := envelopeAt(0x100)
+	want, err := evidence.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, l, e)
+
+	got, err := l.Since(context.Background(), e.SourceID, e.Lineage, evidence.Position{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("read back %d transactions, expected 1", len(got))
+	}
+	gotBytes, err := evidence.Marshal(got[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBytes) != string(want) {
+		t.Errorf("Since altered evidence on the way out\naccepted:  %s\nretrieved: %s", want, gotBytes)
+	}
+}
+
+// Since was scoped per lineage but Accepted was only ever queried for one, so a
+// ledger that fell back to another lineage's position passed. That is precisely
+// the failover case lineage exists to separate: acknowledging a position from
+// the history before a promotion would skip everything after it.
+func acceptedIsScopedToOneLineage(t *testing.T, l ledger.Ledger) {
+	before := envelopeAt(0x900)
+	after := envelopeAt(0x100)
+	after.Lineage = "2"
+
+	accept(t, l, before)
+	accept(t, l, after)
+
+	pos, found, err := l.Accepted(context.Background(), "prod-postgres-01", "2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Fatal("expected lineage 2 to report a position")
+	}
+	if pos.Ordinal != 0x100 {
+		t.Errorf("lineage 2 reports %x, which belongs to lineage 1; acknowledging it would skip evidence", pos.Ordinal)
+	}
+
+	// A lineage that has accepted nothing must not borrow another's position.
+	if _, found, err := l.Accepted(context.Background(), "prod-postgres-01", "3"); err != nil {
+		t.Fatal(err)
+	} else if found {
+		t.Error("an untouched lineage reported a position")
+	}
+}
+
+// The anti-aliasing property was tested only for the in-memory implementation,
+// so the stated reason for storing canonical bytes was never a requirement any
+// other implementation had to meet.
+func storedEvidenceIsNotAliased(t *testing.T, l ledger.Ledger) {
+	original := "199.00"
+	values := map[string]*string{"id": ptr("1"), "amount": &original}
+
+	e := envelopeAt(0x100)
+	e.Changes[0].Old = values
+	accept(t, l, e)
+
+	tampered := "0.00"
+	values["amount"] = &tampered
+	values["injected"] = &tampered
+
+	got, ok, err := l.Get(context.Background(), e.LogicalID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("evidence is not retrievable")
+	}
+	stored := got.Changes[0].Old
+	if stored["amount"] == nil || *stored["amount"] != "199.00" {
+		t.Errorf("stored evidence changed after the caller mutated its map: %v", stored["amount"])
+	}
+	if _, present := stored["injected"]; present {
+		t.Error("a key the caller added after acceptance appeared in stored evidence")
+	}
+}
+
+// Deduplication and conflict were indistinguishable: two envelopes sharing an
+// identity but carrying different evidence produced a silent "already present".
+// Invariant 3 calls duplicate logical evidence a defect, so it needs a detector
+// rather than a shrug.
+func conflictingEvidenceIsRefused(t *testing.T, l ledger.Ledger) {
+	first := envelopeAt(0x100)
+	conflicting := envelopeAt(0x100)
+	conflicting.Changes[0].Table = "customers" // same identity, different evidence
+
+	if !accept(t, l, first) {
+		t.Fatal("the first transaction should be new")
+	}
+
+	isNew, err := l.Accept(context.Background(), conflicting)
+	if err == nil {
+		t.Error("conflicting evidence under one logical id was accepted silently; a real conflict is indistinguishable from redelivery")
+	}
+	if isNew {
+		t.Error("conflicting evidence reported itself as newly accepted")
+	}
+
+	// The original must survive: a conflict is refused, not applied.
+	got, ok, err := l.Get(context.Background(), first.LogicalID())
+	if err != nil || !ok {
+		t.Fatalf("the original evidence is gone: %v", err)
+	}
+	if got.Changes[0].Table != "orders" {
+		t.Errorf("the conflicting write overwrote the original: table is %q", got.Changes[0].Table)
 	}
 }
 
@@ -342,6 +498,11 @@ func absentPositionIsZero(t *testing.T, l ledger.Ledger) {
 	}
 }
 
+// This case asserts the documented behaviour on deliberately out-of-order
+// input, which locks in a precondition worth naming: Accepted reports the
+// HIGHEST position, and that is safe to acknowledge only because a Source
+// delivers in commit order. A ledger cannot detect a gap on its own, because it
+// does not know what it was never sent (see MVP-DESIGN 6.2).
 func acceptedTracksHighestPosition(t *testing.T, l ledger.Ledger) {
 	for _, ordinal := range []uint64{0x100, 0x300, 0x200} {
 		accept(t, l, envelopeAt(ordinal))

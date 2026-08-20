@@ -249,3 +249,80 @@ func TestGoldenFixturesReplay(t *testing.T) {
 		t.Errorf("expected 1 accepted and 1 duplicate, got %d and %d", result.Accepted, result.Duplicates)
 	}
 }
+
+// divergentLedger reports an accepted position that disagrees with what its
+// read path returns.
+//
+// It exists because two views of a correct ledger always agree, so no test
+// against a correct one can prove which view replay actually consulted. That
+// distinction is the acknowledgement invariant: the ledger is the sole
+// authority on what a source may acknowledge, and deriving the position from
+// the last record read back would quietly relocate that authority.
+type divergentLedger struct {
+	ledger.Ledger
+	claim evidence.Position
+}
+
+func (d divergentLedger) Accepted(ctx context.Context, sourceID, lineage string) (evidence.Position, bool, error) {
+	return d.claim, true, nil
+}
+
+func TestAcknowledgeablePositionComesFromTheLedger(t *testing.T) {
+	claim := evidence.Position{Raw: "0/DEAD", Ordinal: 0xDEAD}
+	led := divergentLedger{Ledger: ledger.NewMemory(), claim: claim}
+
+	src := fixture.New("corpus", []evidence.Envelope{
+		envelopeAt(0x100, "1"), envelopeAt(0x200, "1"),
+	})
+	defer src.Close()
+
+	result, err := replay.Run(context.Background(), src, led)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Lineages) != 1 {
+		t.Fatalf("expected one lineage, got %d", len(result.Lineages))
+	}
+	if got := result.Lineages[0].HighestAccepted; got != claim {
+		t.Errorf("reported %+v; the acknowledgeable position must come from the ledger, not from the last record read back", got)
+	}
+}
+
+// The determinism claim used to hold only while nothing was rejected. Validation
+// errors were joined in map-iteration order, and replay embeds that message
+// verbatim, so the artifact varied run to run exactly when something had gone
+// wrong — the case where a reproducible record matters most.
+func TestResultIsDeterministicWhenEvidenceIsRejected(t *testing.T) {
+	bad := envelopeAt(0x200, "1")
+	bad.Changes[0].Key = nil
+	bad.Changes[0].Table = ""
+	bad.Changes[0].Schema = ""
+	blank := ""
+	bad.Actor = evidence.Actor{Username: &blank, ClientAddr: &blank, Application: &blank}
+
+	envelopes := []evidence.Envelope{envelopeAt(0x100, "1"), bad, envelopeAt(0x300, "1")}
+
+	first, err := replay.Marshal(runOver(t, envelopes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Map iteration order varies per run within a process too, so repeat.
+	for i := 0; i < 50; i++ {
+		again, err := replay.Marshal(runOver(t, envelopes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(first, again) {
+			t.Fatalf("run %d produced different bytes with a rejection present\n--- first ---\n%s\n--- run %d ---\n%s",
+				i, first, i, again)
+		}
+	}
+
+	result := runOver(t, envelopes)
+	if len(result.Rejected) != 1 {
+		t.Fatalf("expected 1 rejection, got %d", len(result.Rejected))
+	}
+	if !strings.Contains(result.Rejected[0].Reason, ";") {
+		t.Error("the rejection should report several problems at once; this test is only meaningful if it does")
+	}
+}

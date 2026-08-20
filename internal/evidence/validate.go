@@ -3,6 +3,7 @@ package evidence
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -22,11 +23,20 @@ func (e ValidationError) Error() string { return e.Field + ": " + e.Reason }
 // fix into several round trips.
 type ValidationErrors []ValidationError
 
+// Error renders every problem, in a stable order.
+//
+// Sorting is not cosmetic. Several checks iterate maps — the actor fields, and
+// the key, old and new column maps — and Go randomises map iteration, so the
+// same invalid envelope produced a different message on each run. That message
+// is embedded verbatim in the replay artifact, which made the artifact
+// non-deterministic exactly when something went wrong: the one case where a
+// reproducible record matters most.
 func (errs ValidationErrors) Error() string {
 	parts := make([]string, len(errs))
 	for i, e := range errs {
 		parts[i] = e.Error()
 	}
+	sort.Strings(parts)
 	return strings.Join(parts, "; ")
 }
 
@@ -65,6 +75,14 @@ func (e Envelope) Validate() error {
 	// put in a source id, so this must fail loudly at configuration time.
 	checkIdentityPart("source_id", e.SourceID, add)
 	checkIdentityPart("lineage", e.Lineage, add)
+
+	// The UTF-8 rule was applied to change contents but not to the two fields
+	// identity is built from — the half that actually loses evidence. Invalid
+	// bytes here are rewritten to U+FFFD on the wire, so two distinct sources
+	// collapse into one identity on reload and the second transaction is
+	// dropped as a duplicate.
+	checkUTF8("source_id", e.SourceID, add)
+	checkUTF8("lineage", e.Lineage, add)
 	switch e.SourceType {
 	case SourcePostgreSQL, SourceMySQL:
 	case "":
@@ -85,6 +103,14 @@ func (e Envelope) Validate() error {
 	// is the whole reason Raw exists beside Ordinal.
 	if e.Commit.Raw == "" {
 		add("commit.raw", "is required; a position with no engine rendering cannot be resumed from")
+	}
+	// Since uses an exclusive lower bound and the zero Position means "from the
+	// beginning", so a transaction at ordinal 0 would be accepted, acknowledged,
+	// and yet unreachable — the ledger would report a position whose evidence
+	// cannot be read back. PostgreSQL never issues LSN 0/0; rejecting it here
+	// keeps the hole closed for engines that derive their own ordinals.
+	if e.Commit.Ordinal == 0 {
+		add("commit.ordinal", "must not be zero; the zero position means 'from the beginning', so evidence there cannot be retrieved")
 	}
 	if e.Commit.Ordinal < e.Begin.Ordinal {
 		add("commit", fmt.Sprintf("ordinal %d precedes begin ordinal %d", e.Commit.Ordinal, e.Begin.Ordinal))

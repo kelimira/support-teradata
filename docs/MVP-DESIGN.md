@@ -246,7 +246,19 @@ stored record and every downstream consumer.
 Three of these exist because an adversarial review found the path by which each
 one silently lost or corrupted evidence.
 
-**Identity components may not contain the separator.** A logical id is
+**A commit ordinal may not be zero.** `Since` uses an exclusive lower bound and
+the zero position means "from the beginning", so a transaction at ordinal zero
+would be accepted, acknowledged, and yet unreachable — the ledger would report a
+position whose evidence cannot be read back. PostgreSQL never issues LSN 0/0;
+the rule exists for engines that derive their own ordinals.
+
+**Validation messages are rendered in a stable order.** Several checks iterate
+maps, and Go randomises map iteration, so the same invalid envelope produced a
+different message on each run. That message is embedded in the replay artifact,
+which made the artifact non-deterministic **exactly when something had gone
+wrong** — the case where a reproducible record matters most.
+
+**Identity components may not contain the separator, and must be valid UTF-8.** A logical id is
 `source:lineage:ordinal`. With a colon permitted inside either field the join is
 ambiguous, and source `pg.example.com:5432` with lineage `1` produces the same id
 as source `pg.example.com` with lineage `5432:1` — so the ledger drops one
@@ -308,6 +320,12 @@ Get(ctx, logicalID) (envelope, found bool, err error)
 Since(ctx, sourceID, lineage, after Position, limit) ([]envelope, error)
 Accepted(ctx, sourceID, lineage) (Position, found bool, err error)
 ```
+
+**A conflict is not a duplicate.** Two transactions sharing an identity but
+carrying different evidence are refused, by comparing canonical bytes on the
+duplicate path. Redelivery reports itself through the returned flag; treating a
+conflict the same way is how a genuine identity collision hides, because the
+second transaction disappears and the ledger reports a healthy duplicate.
 
 `Accepted` is the load-bearing method. **A source may acknowledge up to that
 position and never past it.** The prototype advanced its replication position on

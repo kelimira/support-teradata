@@ -9,6 +9,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,8 +46,6 @@ func run(path string, maxLine int) error {
 		return err
 	}
 	if len(files) == 0 {
-		// A run over nothing is not a clean run. Reporting success here would
-		// be the same vacuous pass the CI guard exists to prevent.
 		return fmt.Errorf("no .ndjson fixtures found under %s", path)
 	}
 
@@ -62,6 +61,13 @@ func run(path string, maxLine int) error {
 			return fmt.Errorf("%s: %w", f, err)
 		}
 		envelopes = append(envelopes, batch...)
+	}
+
+	// Counting files is not counting evidence. A directory of empty fixtures,
+	// or a generation step that wrote nothing, would otherwise report success —
+	// the same vacuous pass the CI guard exists to prevent.
+	if len(envelopes) == 0 {
+		return fmt.Errorf("%d fixture file(s) under %s contained no envelopes; a run over nothing is not a clean run", len(files), path)
 	}
 
 	src := fixture.New(filepath.Base(path), envelopes)
@@ -97,15 +103,20 @@ func fixtureFiles(path string) ([]string, error) {
 		return []string{path}, nil
 	}
 
-	entries, err := os.ReadDir(path)
+	// Walk rather than list: a fixture in a subdirectory used to be skipped in
+	// silence, so a corpus could replay a third of itself and exit zero.
+	var files []string
+	err = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && filepath.Ext(d.Name()) == ".ndjson" {
+			files = append(files, p)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	var files []string
-	for _, e := range entries {
-		if !e.IsDir() && filepath.Ext(e.Name()) == ".ndjson" {
-			files = append(files, filepath.Join(path, e.Name()))
-		}
 	}
 	sort.Strings(files)
 	return files, nil

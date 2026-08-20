@@ -108,6 +108,14 @@ func Run(ctx context.Context, src source.Source, led ledger.Ledger) (Result, err
 		return result, fmt.Errorf("replay %s: %w", src.ID(), err)
 	}
 
+	// A source is allowed to stop on cancellation and close its channels
+	// without an error, so a closed stream alone cannot distinguish "ended"
+	// from "truncated". Without this, cancelling mid-replay produced a Result
+	// that looked complete with almost every transaction missing.
+	if err := ctx.Err(); err != nil {
+		return result, fmt.Errorf("replay %s stopped after %d envelopes: %w", src.ID(), result.Envelopes, err)
+	}
+
 	keys := make([]streamKey, 0, len(seen))
 	for k := range seen {
 		keys = append(keys, k)
@@ -150,6 +158,21 @@ func Run(ctx context.Context, src source.Source, led ledger.Ledger) (Result, err
 			HighestAccepted: highest,
 			LogicalIDs:      ids,
 		})
+	}
+
+	// Cross-check the two independent views of the same run: what Accept
+	// reported, and what the ledger hands back. They are computed separately
+	// and should agree exactly. A ledger that quietly evicts, or a read path
+	// that returns a subset, shows up here and nowhere else — the counts would
+	// otherwise disagree in the artifact with nothing to notice it.
+	stored := 0
+	for _, l := range result.Lineages {
+		stored += len(l.LogicalIDs)
+	}
+	if stored != result.Accepted {
+		return result, fmt.Errorf(
+			"replay %s: accepted %d transactions but the ledger returned %d; evidence was lost between acceptance and retrieval",
+			src.ID(), result.Accepted, stored)
 	}
 
 	return result, nil
