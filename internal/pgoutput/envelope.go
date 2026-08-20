@@ -108,11 +108,25 @@ func (s *Stream) Apply(msg any) (*evidence.Envelope, error) {
 		// tables is four destructive events, not one — collapsing them would
 		// make the count of what was destroyed depend on how the statement was
 		// written.
+		// All or nothing. Appending as it went meant a truncate of four tables
+		// that failed on the third left two changes in the open transaction, and
+		// a later COMMIT shipped that envelope as complete: four tables emptied,
+		// two recorded, Seq contiguous, passing the contract. That is the
+		// "silently short record" this package exists to prevent, and it defeats
+		// the reason a truncate expands 1:N in the first place — the count of
+		// what was destroyed must not depend on how the statement was written.
+		if len(m.RelationOIDs) == 0 {
+			return nil, fmt.Errorf("TRUNCATE names no relations; a truncate of nothing is not a message this stream can record")
+		}
+		staged := make([]evidence.Change, 0, len(m.RelationOIDs))
 		for _, oid := range m.RelationOIDs {
-			if err := s.change(oid, evidence.OpTruncate, nil, nil); err != nil {
+			c, err := s.describe(oid, evidence.OpTruncate, nil, nil, len(s.open.Changes)+len(staged))
+			if err != nil {
 				return nil, err
 			}
+			staged = append(staged, c)
 		}
+		s.open.Changes = append(s.open.Changes, staged...)
 		return nil, nil
 	}
 
@@ -124,6 +138,20 @@ func (s *Stream) change(oid uint32, op evidence.Operation, old, new *Tuple) erro
 	if s.open == nil {
 		return fmt.Errorf("%s for relation %d arrived with no open transaction", op, oid)
 	}
+	c, err := s.describe(oid, op, old, new, len(s.open.Changes))
+	if err != nil {
+		return err
+	}
+	s.open.Changes = append(s.open.Changes, c)
+	return nil
+}
+
+// describe builds one change without recording it, so a caller producing several
+// from one message can stage them and append only if every one succeeds.
+func (s *Stream) describe(oid uint32, op evidence.Operation, old, new *Tuple, seq int) (evidence.Change, error) {
+	if s.open == nil {
+		return evidence.Change{}, fmt.Errorf("%s for relation %d arrived with no open transaction", op, oid)
+	}
 
 	rel, ok := s.relations[oid]
 	if !ok {
@@ -132,12 +160,12 @@ func (s *Stream) change(oid uint32, op evidence.Operation, old, new *Tuple) erro
 		// or messages were dropped. Either way the change cannot be named, and
 		// an unnamed change is not evidence — it is a gap, and gaps are reported
 		// rather than guessed at.
-		return fmt.Errorf("change to relation %d arrived before its definition; "+
+		return evidence.Change{}, fmt.Errorf("change to relation %d arrived before its definition; "+
 			"the stream was joined after the relation message or evidence was lost", oid)
 	}
 
 	c := evidence.Change{
-		Seq:         len(s.open.Changes),
+		Seq:         seq,
 		Operation:   op,
 		Schema:      rel.Namespace,
 		Table:       rel.Name,
@@ -169,12 +197,21 @@ func (s *Stream) change(oid uint32, op evidence.Operation, old, new *Tuple) erro
 		c.Warnings = append(c.Warnings, warnings...)
 		c.New = values
 		if c.Key == nil {
+			// The key is being taken from the NEW tuple because the old one gave
+			// none. On a key-changing UPDATE that is the row the change moved
+			// TO, not the row that changed, so it is recorded rather than
+			// silently substituted.
 			c.Key = keyOf(rel, values)
+			if old != nil && len(c.Key) > 0 {
+				c.Warnings = append(c.Warnings, evidence.Warning{
+					Code:   evidence.WarnSchemaDrift,
+					Detail: "the identifying tuple yielded no key, so this change is identified by its new key; on a key-changing update that names the row it became",
+				})
+			}
 		}
 	}
 
-	s.open.Changes = append(s.open.Changes, c)
-	return nil
+	return c, nil
 }
 
 // columns renders a tuple against its relation definition.
@@ -191,18 +228,36 @@ func columns(rel Relation, t Tuple) (map[string]*string, []evidence.Warning) {
 	out := make(map[string]*string, len(t.Values))
 	var warnings []evidence.Warning
 
+	// Drift is reported in BOTH directions, once.
+	//
+	// Only the wide case warned. A tuple NARROWER than the cached definition is
+	// the same fact — we are working from a stale copy — and it was accepted
+	// silently, with the values landing on whichever columns happened to sit at
+	// those indices. Constructed: a table cached as (id, email, name) whose live
+	// form is (email, name) produced key {id: "alice@example.com"} with zero
+	// warnings, passing the evidence contract. The surviving values are
+	// attributed to columns that did not send them, and the key-extent estimator
+	// reads that key.
+	if len(t.Values) != len(rel.Columns) {
+		warnings = append(warnings, evidence.Warning{
+			Code: evidence.WarnSchemaDrift,
+			Detail: fmt.Sprintf("%s.%s sent %d column(s), the cached definition has %d; "+
+				"values are named by position and may be attributed to the wrong columns",
+				rel.Namespace, rel.Name, len(t.Values), len(rel.Columns)),
+		})
+	}
+
 	for i, v := range t.Values {
-		name := fmt.Sprintf("column_%d", i)
+		var name string
 		if i < len(rel.Columns) {
 			name = rel.Columns[i].Name
 		} else {
-			// More values than the cached definition has columns: the relation
-			// changed and we are working from a stale copy. Naming the column by
-			// position is honest about what is known.
-			warnings = append(warnings, evidence.Warning{
-				Code:   evidence.WarnSchemaDrift,
-				Detail: fmt.Sprintf("%s.%s sent %d columns, the cached definition has %d", rel.Namespace, rel.Name, len(t.Values), len(rel.Columns)),
-			})
+			// A positional fallback must not be able to collide with a real
+			// column name. "column_2" is a legal PostgreSQL identifier, and a
+			// relation carrying one had its transmitted value destroyed and
+			// replaced by a different column's. The bracket is not legal in an
+			// unquoted identifier, so this name cannot be a column's.
+			name = fmt.Sprintf("[unnamed column %d]", i)
 		}
 
 		switch {
@@ -247,6 +302,15 @@ func keyOf(rel Relation, values map[string]*string) map[string]*string {
 		if !ok {
 			// A key column that was not captured means the key is incomplete,
 			// and a partial key identifies the wrong row. Better none.
+			return nil
+		}
+		if v == nil {
+			// A key column that arrived as SQL NULL identifies nothing: WHERE id
+			// IS NULL is exactly as useless as no key at all. It was accepted,
+			// and because len(Key) was then 1 the contract's rule -- "a deletion
+			// that cannot name its row is not evidence" -- passed. For
+			// IDENTIFICATION, "is NULL" and "not captured" are the same fact,
+			// and only the second was disqualifying.
 			return nil
 		}
 		if out == nil {

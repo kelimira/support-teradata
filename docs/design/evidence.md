@@ -120,6 +120,35 @@ position equals its `Commit` position on this protocol. pgoutput's Begin message
 carries the transaction's *final* LSN, which is its commit LSN, and the protocol
 has no separate begin position.
 
+**What a review found in the assembly stage, and the shape of it.** Eighteen
+mutations survived the suite while all eight of the reviewer's controls died —
+not because the tests were weak, but because of a structural gap. The golden test
+pinned the decoded *messages*; the envelope tests covered the *change contents*;
+and between "the message decoded correctly" and "the envelope is valid" sat every
+field `Stream` writes, asserted by nothing. Survivors included the commit
+position taken from the end LSN rather than the commit LSN — changing every
+transaction's logical id — and the commit time shifted by an hour.
+
+Four defects came with it, and each is the same family: a record that reads as
+evidence and is not.
+
+- **A tuple narrower than the cached relation was accepted silently.** Only the
+  wider direction warned, though both mean the same thing: we are decoding
+  against a stale copy. A table cached as `(id, email, name)` whose live form is
+  `(email, name)` produced `key {id: "alice@example.com"}` with zero warnings,
+  passing the contract, with values attributed to columns that did not send them.
+- **The positional fallback `column_N` could collide with a real column.**
+  `column_2` is a legal identifier; a relation carrying one had its transmitted
+  value destroyed and replaced by another column's.
+- **A key column arriving as SQL NULL was accepted as a key.** `WHERE id IS NULL`
+  identifies nothing, but `len(Key)` was 1, so the contract's rule that a
+  deletion must name its row passed. For identification, "is NULL" and "not
+  captured" are the same fact.
+- **A multi-relation TRUNCATE applied partially before erroring.** Four tables
+  emptied, two recorded, `Seq` contiguous, passing the contract — the silently
+  short record this stage exists to prevent, and the defeat of the reason a
+  truncate expands one-to-many at all.
+
 **What the protocol still cannot give**, unchanged by the move: `TRUNCATE`
 carries relation OIDs and **no row count**, so the size of a truncation remains a
 catalog question; and a `DELETE` under the default replica identity carries only

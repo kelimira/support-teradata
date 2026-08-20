@@ -234,8 +234,11 @@ func keyNames(m map[string]*string) []string {
 // there — this is the case that distinguishes them.
 func TestATruncateOfSeveralRelationsIsSeveralChanges(t *testing.T) {
 	s := pgoutput.NewStream("s", "1")
-	for oid, name := range map[uint32]string{1: "a", 2: "b", 3: "c"} {
-		s.Apply(pgoutput.Relation{OID: oid, Namespace: "public", Name: name,
+	for _, r := range []struct {
+		oid  uint32
+		name string
+	}{{1, "a"}, {2, "b"}, {3, "c"}} {
+		s.Apply(pgoutput.Relation{OID: r.oid, Namespace: "public", Name: r.name,
 			Columns: []pgoutput.Column{{Key: true, Name: "id"}}})
 	}
 	s.Apply(pgoutput.Begin{XID: 1})
@@ -250,16 +253,19 @@ func TestATruncateOfSeveralRelationsIsSeveralChanges(t *testing.T) {
 	if len(env.Changes) != 3 {
 		t.Fatalf("a truncate of three relations produced %d change(s); the count of what was destroyed must not depend on how the statement was written", len(env.Changes))
 	}
-	named := map[string]bool{}
-	for _, c := range env.Changes {
+	// In the order the message named them. The record is evidence about what the
+	// stream said, and reordering it is a change to that evidence — Seq is
+	// meaningless if the sequence is arbitrary.
+	want := []string{"a", "b", "c"}
+	for i, c := range env.Changes {
 		if c.Operation != evidence.OpTruncate {
-			t.Errorf("change is %s, expected TRUNCATE", c.Operation)
+			t.Errorf("change %d is %s, expected TRUNCATE", i, c.Operation)
 		}
-		named[c.Table] = true
-	}
-	for _, want := range []string{"a", "b", "c"} {
-		if !named[want] {
-			t.Errorf("relation %s was truncated and does not appear", want)
+		if c.Table != want[i] {
+			t.Errorf("change %d is %s, expected %s — the truncate order is not preserved", i, c.Table, want[i])
+		}
+		if c.Seq != i {
+			t.Errorf("change %d has Seq %d", i, c.Seq)
 		}
 	}
 }
@@ -413,5 +419,183 @@ func TestEachValueIsNamedByTheColumnAtItsIndex(t *testing.T) {
 		if *got != want {
 			t.Errorf("%s holds %q, expected %q — values are not landing on their own columns", name, *got, want)
 		}
+	}
+}
+
+// A tuple NARROWER than the cached relation is the same fact as a wider one —
+// we are working from a stale copy — and only the wide case warned.
+//
+// Constructed: a table cached as (id, email, name) whose live form is
+// (email, name) produced key {id: "alice@example.com"} with ZERO warnings,
+// passing the evidence contract. The surviving values are attributed to columns
+// that did not send them, and the key-extent estimator reads that key.
+func TestANarrowTupleReportsDriftLikeAWideOne(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	s.Apply(pgoutput.Relation{OID: 1, Namespace: "app", Name: "users",
+		Columns: []pgoutput.Column{
+			{Key: true, Name: "id"},
+			{Name: "email"},
+			{Name: "name"},
+		}})
+	s.Apply(pgoutput.Begin{XID: 1, FinalLSN: 1})
+	// The live table has two columns; the redefinition never arrived.
+	s.Apply(pgoutput.Delete{RelationOID: 1, Old: pgoutput.Tuple{
+		Kind:   pgoutput.TupleKey,
+		Values: []pgoutput.ColumnValue{{Text: "alice@example.com"}, {Text: "Alice"}},
+	}})
+	env, err := s.Apply(pgoutput.Commit{CommitLSN: 2, EndLSN: 3, CommitTime: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := env.Changes[0]
+	var drift bool
+	for _, w := range c.Warnings {
+		if w.Code == evidence.WarnSchemaDrift {
+			drift = true
+		}
+	}
+	if !drift {
+		t.Errorf("a tuple narrower than the cached definition produced no drift warning; warnings=%v", c.Warnings)
+	}
+
+	// And the wide direction still warns, so the two are symmetric.
+	s2 := pgoutput.NewStream("s", "1")
+	s2.Apply(pgoutput.Relation{OID: 1, Namespace: "app", Name: "users",
+		Columns: []pgoutput.Column{{Key: true, Name: "id"}}})
+	s2.Apply(pgoutput.Begin{XID: 1, FinalLSN: 1})
+	s2.Apply(pgoutput.Insert{RelationOID: 1, New: pgoutput.Tuple{Kind: pgoutput.TupleNew,
+		Values: []pgoutput.ColumnValue{{Text: "1"}, {Text: "extra"}}}})
+	env2, _ := s2.Apply(pgoutput.Commit{CommitLSN: 2, EndLSN: 3, CommitTime: time.Now()})
+	var wideDrift bool
+	for _, w := range env2.Changes[0].Warnings {
+		if w.Code == evidence.WarnSchemaDrift {
+			wideDrift = true
+		}
+	}
+	if !wideDrift {
+		t.Error("a tuple wider than the cached definition produced no drift warning")
+	}
+}
+
+// The positional fallback must not be able to collide with a real column name.
+// "column_2" is a legal PostgreSQL identifier: a relation carrying one had its
+// transmitted value destroyed and replaced by a different column's.
+func TestThePositionalFallbackCannotCollideWithARealColumn(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	s.Apply(pgoutput.Relation{OID: 1, Namespace: "app", Name: "t",
+		Columns: []pgoutput.Column{{Key: true, Name: "id"}, {Name: "column_2"}}})
+	s.Apply(pgoutput.Begin{XID: 1, FinalLSN: 1})
+	s.Apply(pgoutput.Insert{RelationOID: 1, New: pgoutput.Tuple{Kind: pgoutput.TupleNew,
+		Values: []pgoutput.ColumnValue{{Text: "real-id"}, {Text: "real-column_2"}, {Text: "drifted"}}}})
+	env, _ := s.Apply(pgoutput.Commit{CommitLSN: 2, EndLSN: 3, CommitTime: time.Now()})
+
+	c := env.Changes[0]
+	if len(c.New) != 3 {
+		t.Errorf("the map holds %d entries for 3 transmitted values; one was destroyed: %v", len(c.New), c.New)
+	}
+	if v := c.New["column_2"]; v == nil || *v != "real-column_2" {
+		t.Errorf("the real column_2 holds %v, expected real-column_2", c.New["column_2"])
+	}
+}
+
+// A key column that arrives as SQL NULL identifies nothing: WHERE id IS NULL is
+// exactly as useless as no key. It was accepted, and because len(Key) was then 1
+// the contract's rule — "a deletion that cannot name its row is not evidence" —
+// passed.
+func TestANullKeyColumnIsNoKey(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	s.Apply(pgoutput.Relation{OID: 1, Namespace: "app", Name: "t",
+		Columns: []pgoutput.Column{{Key: true, Name: "id"}, {Name: "body"}}})
+	s.Apply(pgoutput.Begin{XID: 1, FinalLSN: 1})
+	s.Apply(pgoutput.Delete{RelationOID: 1, Old: pgoutput.Tuple{
+		Kind:   pgoutput.TupleKey,
+		Values: []pgoutput.ColumnValue{{Null: true}, {Null: true}},
+	}})
+	env, err := s.Apply(pgoutput.Commit{CommitLSN: 2, EndLSN: 3, CommitTime: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(env.Changes[0].Key) != 0 {
+		t.Errorf("a NULL key column was accepted as a key: %v", env.Changes[0].Key)
+	}
+	// The contract must now catch it, which is the point: a deletion that cannot
+	// name its row is not evidence.
+	if err := env.Validate(); err == nil {
+		t.Error("a deletion identifying nothing passed the evidence contract")
+	}
+}
+
+// A multi-relation TRUNCATE is all-or-nothing. Appending as it went meant a
+// truncate of four tables failing on the third left two changes in the open
+// transaction, and a later COMMIT shipped that envelope as complete — four
+// tables emptied, two recorded, Seq contiguous, passing the contract.
+func TestAPartlyUndecodableTruncateRecordsNothing(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	for oid, name := range map[uint32]string{1: "a", 2: "b"} {
+		s.Apply(pgoutput.Relation{OID: oid, Namespace: "app", Name: name,
+			Columns: []pgoutput.Column{{Key: true, Name: "id"}}})
+	}
+	s.Apply(pgoutput.Begin{XID: 1, FinalLSN: 1})
+
+	// Relation 3 was never defined.
+	if _, err := s.Apply(pgoutput.Truncate{RelationOIDs: []uint32{1, 2, 3, 4}}); err == nil {
+		t.Fatal("a truncate naming an undefined relation was accepted")
+	}
+
+	env, err := s.Apply(pgoutput.Commit{CommitLSN: 2, EndLSN: 3, CommitTime: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(env.Changes) != 0 {
+		t.Errorf("a failed truncate left %d change(s) in the transaction; four tables were emptied and the record would claim %d",
+			len(env.Changes), len(env.Changes))
+	}
+}
+
+// A TRUNCATE naming no relations is not a message this stream can record.
+func TestATruncateOfNothingIsRefused(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	s.Apply(pgoutput.Begin{XID: 1, FinalLSN: 1})
+	if _, err := s.Apply(pgoutput.Truncate{}); err == nil {
+		t.Error("a truncate naming zero relations was accepted and would vanish")
+	}
+}
+
+// Invalid UTF-8 must be rendered as hex with a warning, never left for the
+// encoder to replace with U+FFFD — that records a value the database never held.
+// No test fed invalid UTF-8 through Stream, so the branch was unpinned.
+func TestInvalidUTF8IsRenderedAsHexThroughTheStream(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	s.Apply(pgoutput.Relation{OID: 1, Namespace: "app", Name: "t",
+		Columns: []pgoutput.Column{{Key: true, Name: "id"}, {Name: "blob"}}})
+	s.Apply(pgoutput.Begin{XID: 1, FinalLSN: 1})
+	s.Apply(pgoutput.Insert{RelationOID: 1, New: pgoutput.Tuple{Kind: pgoutput.TupleNew,
+		Values: []pgoutput.ColumnValue{{Text: "1"}, {Text: "\xff\xfe"}}}})
+	env, _ := s.Apply(pgoutput.Commit{CommitLSN: 2, EndLSN: 3, CommitTime: time.Now()})
+
+	c := env.Changes[0]
+	v := c.New["blob"]
+	if v == nil {
+		t.Fatal("the invalid value is absent")
+	}
+	if !strings.HasPrefix(*v, `\x`) {
+		t.Errorf("invalid UTF-8 rendered as %q, expected a hex rendering", *v)
+	}
+	if strings.ContainsRune(*v, '�') {
+		t.Errorf("U+FFFD reached the record: %q", *v)
+	}
+	var warned bool
+	for _, w := range c.Warnings {
+		if w.Code == evidence.WarnNonUTF8Value {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Error("no non-UTF8 warning was recorded")
+	}
+	if err := env.Validate(); err != nil {
+		t.Errorf("the hex rendering does not satisfy the contract: %v", err)
 	}
 }
