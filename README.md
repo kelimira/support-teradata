@@ -116,6 +116,10 @@ scripts/capture-stream.sh <container> <db> <user> <slot> | go run ./cmd/quell-ca
 
 # does a batched job's quantisation survive being measured inside a real stream?
 scripts/probe-stream-dilution.sh <container> <db> <user>
+
+# drive real versions of all ten benign scenarios and capture each one twice:
+# alone, and with ordinary application traffic committing beside it
+scripts/workload.sh <container> <db> <user> ./captured
 ```
 
 ## Milestones
