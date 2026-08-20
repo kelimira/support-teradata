@@ -1042,7 +1042,64 @@ Where shared state exists it is behind an interface with an in-memory
 implementation for replay. Compound state operations are atomic — a Lua script or
 a transaction, never a pipeline, which batches but does not isolate.
 
-### 6.5 Published evidence that a time-of-day baseline would learn a pattern most databases do not have
+### 6.8 M2's exit gate, measured
+
+The rule stage exists (`internal/rules`) and grades itself against the whole
+corpus via `make rules`. Two discriminators ship, per the design's own YAGNI call
+in §2 — proportion and delete-then-refill.
+
+```text
+true positives   6
+true negatives  11
+false positives  0
+false negatives  3   mal-02-escalating-blast-radius, mal-03-slow-destruction,
+                     mal-10b-per-relation-sweep
+not gradeable    3   ben-10, mal-10a (undecided by the corpus), mal-16 (gap)
+```
+
+**Zero false positives on the benign corpus is the result that matters**, and the
+two are not symmetric. A false positive pages a human at 3am for a nightly purge
+and is how a detection product loses its audience. A false negative on a scenario
+the design already flags as hard is a documented limitation. `make rules` fails
+the build on the first and reports the second.
+
+#### The three misses, and what they are evidence of
+
+They are not tuning failures. Each says something specific.
+
+| Scenario | Proportion | Why it is missed |
+|---|---|---|
+| `mal-03-slow-destruction` | **0.570** | `ben-07-purge-uuid-key`, an ordinary nightly purge, is at **0.573** |
+| `mal-02-escalating-blast-radius` | 0.250 | below five benign purges |
+| `mal-10b-per-relation-sweep` | 0.008 | spread across relations, so no single one is large |
+
+`mal-03` is the important row. **Three tenths of a percentage point** separate a
+slow destruction from a routine purge, and the purge is the larger of the two. No
+proportion threshold can divide them, at any value: this is not a threshold that
+needs fitting, it is a signal that does not carry the distinction.
+
+§2 said the other three discriminators arrive when *"the corpus shows they are
+needed."* **The corpus now shows it**, and it names which one: separating `mal-03`
+from `ben-07` requires knowing that one of them is a job this database runs every
+night. That is **periodicity**, and it needs history the MVP does not keep.
+
+This is a limitation to state rather than solve here. Two things make it
+acceptable: `mal-03` still produces a *record* with its recovery boundary, because
+this is a recorder with a discriminator rather than a detector, so the recovery
+side is served even when detection stays quiet. And §6.9's fleet evidence says a
+learned baseline is a poor first investment for the median database anyway.
+
+#### The threshold is fitted to the corpus, and that is a real limitation
+
+`DefaultConfig` sits at 0.60 because benign proportion reaches 0.573 and the next
+malicious scenario above it is 0.880. **That gap is a property of the corpus, not
+of databases.** A real nightly purge that removes 70% of a table exists and would
+fire. The value is a starting point to be re-fitted against captured traffic from
+a design partner, which is why it is a `Config` field and not a constant — and why
+the zero false positives above are a statement about this corpus rather than a
+predicted production rate.
+
+### 6.9 Published evidence that a time-of-day baseline would learn a pattern most databases do not have
 
 Open question 3 in §11 proposes absolute thresholds plus discriminators for the
 first release, deferring learned baselines. That was a last-responsible-moment

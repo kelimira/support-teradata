@@ -106,6 +106,7 @@ make test           # unit and property tests
 make corpus         # replay the fixture corpus, emit a results table
 make separation     # which features separate which scenario pairs, and by how much
 make boundary       # recovery-boundary accuracy against declared onsets
+make rules          # M2 exit gate: findings on the malicious corpus, none on the benign
 ```
 
 Two measurement instruments need a live PostgreSQL and are not part of `make check`:

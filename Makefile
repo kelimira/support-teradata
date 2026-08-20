@@ -14,6 +14,7 @@ help:
 	@echo "  corpus-gen    regenerate testdata/corpus, then show the diff"
 	@echo "  separation    feature table per scenario, and whether the risky pairs differ"
 	@echo "  boundary      how far each estimator misses the transaction where an attack began"
+	@echo "  rules         M2 exit gate: findings on the malicious corpus, none on the benign"
 	@echo ""
 	@echo "Arriving with M2:"
 	@echo "  corpus-ablate corpus with each discriminator disabled"
@@ -58,10 +59,19 @@ separation:
 boundary:
 	go test ./internal/boundary -v
 
+# M2's exit gate. Same reasoning as `boundary`: the measurement and the gate that
+# judges it live in one place so they cannot drift apart. A false positive on the
+# benign corpus fails the build; a false negative is reported and does not, because
+# the two are not symmetric — see docs/MVP-DESIGN.md 6.6.
+rules:
+	go test ./internal/rules -run AgainstTheCorpus -v
+
 check-docs:
 	@python3 scripts/check-text.py --self-test
 	@python3 scripts/check-links.py --self-test
+	@python3 scripts/check-sections.py --self-test
 	@python3 scripts/check-text.py
 	@python3 scripts/check-links.py
+	@python3 scripts/check-sections.py
 
 check: check-docs test test-race
