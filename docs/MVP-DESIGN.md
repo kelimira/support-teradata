@@ -614,6 +614,74 @@ is worse than none. Every field is therefore optional, so a team that knows only
 which tables a job touches can say that much and get credit for it rather than
 inventing numbers.
 
+### 6.4.3 The recovery boundary, and the asymmetry that governs it
+
+The commercial claim is not "something is wrong" but "restore to 14:32:06", so
+the boundary is the product. `internal/boundary` measures how far an estimator
+misses it. `make boundary`.
+
+#### The corpus could not measure this, and claimed it could
+
+Every malicious scenario began at transaction zero with no ordinary traffic
+before it, so "the first destructive transaction" scored perfectly — and so
+would a constant function returning zero. Two scenarios nonetheless listed
+`boundary` in their exercised discriminators. **The corpus asserted coverage it
+did not have.**
+
+The durable fix is not more fixtures but a rule: `Validate` now refuses any
+scenario claiming `boundary` without a declared onset carrying a non-zero
+baseline. The unearned claims were removed, and the mixed scenarios that earn it
+were added.
+
+#### Late and early are different kinds of thing
+
+This is the governing decision, and it comes from what the product is replacing.
+
+The status quo — restore to last night's backup — has **unbounded early error
+and structurally zero late error**, because last night's backup is by definition
+before the attack. So an early boundary is a *degradation toward the product's
+own baseline*: the customer loses extra legitimate work, the cost is bounded,
+visible at restore time, and still better than what they do today.
+
+A late boundary is a failure the status quo **does not have at all**. The
+restored database contains the attacker's transactions and the customer believes
+it is clean. It is a false clean at transaction granularity — the same failure
+this product exists to prevent, one level down.
+
+Therefore: **error is signed and never collapsed to an absolute value.** A late
+boundary on any scenario fails the run outright; it is a category, not a larger
+number. Early misses are graded on their maximum, never their mean — averaging
+signed errors lets minus sixty and plus one cancel, which is exactly the
+catastrophe-hiding shape.
+
+Abstaining, nominating nothing, and nominating on a benign scenario are counted
+separately and never folded into the error statistics, so **zero late cannot
+arise from zero nominated.**
+
+#### Measured
+
+Two control estimators, neither proposed as the answer. They exist because a
+harness that has never reported a wrong answer is a claim about the check.
+
+| Estimator | `mix-01` abrupt onset | `mix-02` gradual onset |
+|---|---|---|
+| **first-destructive** | −120 transactions (−2h) | −120 transactions (−2h) |
+| **threshold-20** | exact | **+14 transactions (+14 min)** |
+
+The naive estimator is early by the entire baseline, because ordinary
+applications delete and a cancelled order is not an attack.
+
+The threshold estimator is exact on an abrupt onset and **late by fourteen
+minutes on a ramp** — it nominates where the threshold tripped, not where the
+attack began. Fourteen minutes of destruction sits inside the recovery point it
+proposes. That is the design's prediction, now carrying a number, and it is why
+the gate fails a run containing any late boundary however small.
+
+`mix-02` declares its onset **not recoverable**: its first attack transactions
+are statistically identical to the baseline, so no estimator recovers them and
+the honest output is a window whose left edge is where the series was last
+indistinguishable. That is an information floor, not a tuning problem.
+
 ### 6.5 Rules
 
 YAML, not Go. Thresholds, windows, maintenance schedules and per-table policy vary

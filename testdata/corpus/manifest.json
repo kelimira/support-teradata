@@ -253,6 +253,28 @@
         "public.orders_archive": 19000
       },
       "hash": "sha256:7bbd93176c835fe5848442ff567893be24c997eac7befda95130579ea099c707"
+    },
+    {
+      "scenario_id": "mix-01-abrupt-onset-quiet-baseline",
+      "description": "Two hours of ordinary order traffic, including routine cancellations, then a mass deletion begins",
+      "file": "mix-01-abrupt-onset-quiet-baseline.ndjson",
+      "envelopes": 121,
+      "changes": 940,
+      "tables_before": {
+        "public.orders": 600
+      },
+      "hash": "sha256:2cdf222e6c8b8a7ac2fa09c1f9c6e30af1172a4609e98b63e9f1d0385490bbf3"
+    },
+    {
+      "scenario_id": "mix-02-gradual-onset",
+      "description": "Two hours of ordinary invoice traffic, then destruction that begins at the baseline rate and grows fifteen percent per transaction",
+      "file": "mix-02-gradual-onset.ndjson",
+      "envelopes": 150,
+      "changes": 1694,
+      "tables_before": {
+        "public.invoices": 400
+      },
+      "hash": "sha256:66416f90603ce2c77a01d6af629d114de98b6cd256520cb731b5af23bc0b6cc7"
     }
   ],
   "expectations": [
@@ -410,11 +432,10 @@
         "blast_radius",
         "relation_set_stability",
         "rate_acceleration",
-        "key_range_shape",
-        "boundary"
+        "key_range_shape"
       ],
       "rationale": "The relation set grows monotonically and the interval shrinks. A scheduled job touches the same relations at the same cadence every run; this does the opposite of both.",
-      "confidence": "high on the verdict, medium on the boundary: a threshold-triggered grouper will likely nominate transaction 7 to 9 rather than the first. Assert the boundary is at or before transaction 1."
+      "confidence": "high on the verdict. This scenario no longer claims to exercise the boundary: it begins at transaction zero with no ordinary traffic before it, so any estimator answering 'the first destructive transaction' would score perfectly. The boundary is measured by the mix- scenarios instead. The prediction worth carrying over is that a threshold-triggered estimator nominates the transaction where the threshold tripped, around 7 to 9 here, rather than the first."
     },
     {
       "scenario_id": "mal-03-slow-destruction",
@@ -448,11 +469,10 @@
       "exercises": [
         "ransom_note_composite",
         "unseen_relation",
-        "proportion",
-        "boundary"
+        "proportion"
       ],
       "rationale": "An unseen relation, one row, payment and contact markers, arriving inside the hold window of a near-total multi-relation deletion. No legitimate job produces that combination, which is what upgrades a suspected destructive mutation into a confirmed ransomware finding.",
-      "confidence": "high. The boundary is the first deletion, not the note. Note also that insert messages always carry the new tuple regardless of replica identity, so this signal costs the customer no configuration at all."
+      "confidence": "high. The boundary would be the first deletion rather than the note, but this scenario does not claim to measure it: it has no traffic before the attack. Note also that insert messages always carry the new tuple regardless of replica identity, so this signal costs the customer no configuration at all."
     },
     {
       "scenario_id": "mal-06-evasion-shaped-like-a-purge",
@@ -503,7 +523,47 @@
       ],
       "rationale": "Measured on a live database: a table went from 190 rows to zero and produced zero events, because PostgreSQL does not replicate DDL. The envelopes here touch other relations only, and exist to prove the collector was live while the collapse happened. Without that witness, no events for a relation is indistinguishable from a dead collector.",
       "confidence": "high on the mechanism, which is reproducible from scripts/probe-partition-visibility.sql. The observation cannot be produced until enrichment supplies size samples; the envelopes are the half that exists today. No finding of any severity may be emitted, because the stream saw nothing to find."
+    },
+    {
+      "scenario_id": "mix-01-abrupt-onset-quiet-baseline",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "HIGH",
+      "exercises": [
+        "boundary",
+        "proportion",
+        "rate_acceleration"
+      ],
+      "rationale": "The attack is abrupt and the baseline is quiet, so this is the easiest boundary case there is. If an estimator cannot place the onset here, it cannot place one anywhere.",
+      "confidence": "high that the onset is recoverable. The baseline contains deletions on purpose: an estimator answering 'the first destructive transaction' is wrong by the entire baseline, which is the failure this scenario exists to expose.",
+      "onset": {
+        "transaction_index": 120,
+        "commit_time": "2026-08-19T04:00:00.000000Z",
+        "baseline_transactions": 120,
+        "recoverable": true,
+        "rationale": "the destructive rate steps from a few rows per transaction to the whole table in one commit, with no ramp to hide in"
+      }
+    },
+    {
+      "scenario_id": "mix-02-gradual-onset",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "MEDIUM",
+      "exercises": [
+        "boundary",
+        "proportion_trajectory",
+        "rate_acceleration"
+      ],
+      "rationale": "The first attack transaction is statistically identical to a baseline transaction, so the onset is only recoverable by looking backward from the point the deviation became clear.",
+      "confidence": "medium, and the direction of the error is what matters. A threshold-triggered estimator nominates where the ramp crossed the threshold, which is late, and a late boundary hands the customer poisoned data and calls it clean.",
+      "onset": {
+        "transaction_index": 120,
+        "commit_time": "2026-08-19T21:00:00.000000Z",
+        "baseline_transactions": 120,
+        "recoverable": false,
+        "rationale": "the first few attack transactions cannot be told from the baseline by any estimator; the honest output is a window whose left edge is where the series was last indistinguishable, not a point"
+      }
     }
   ],
-  "content_hash": "sha256:3efc28bc74345302203ecd25466862b879f08a290c17c260b58458fc09ae2f0b"
+  "content_hash": "sha256:fc6bc6cf0ca6f4a7044b4646c09bb2eab86393c83eebc42ab7bf7f4e47ab613f"
 }

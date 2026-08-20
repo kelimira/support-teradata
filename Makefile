@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus corpus-gen separation check-docs check
+.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check
 
 help:
 	@echo "Quell - available targets"
@@ -13,6 +13,7 @@ help:
 	@echo "  corpus        replay the behavioural corpus and print the result"
 	@echo "  corpus-gen    regenerate testdata/corpus, then show the diff"
 	@echo "  separation    feature table per scenario, and whether the risky pairs differ"
+	@echo "  boundary      how far each estimator misses the transaction where an attack began"
 	@echo ""
 	@echo "Arriving with M2:"
 	@echo "  corpus-ablate corpus with each discriminator disabled"
@@ -48,6 +49,11 @@ corpus-gen:
 # No thresholds, no verdicts. Asks only whether a signal exists.
 separation:
 	go run ./cmd/quell-separation
+
+# Runs the measurement as a test rather than a separate command: the numbers
+# and the gate that judges them should not be able to drift apart.
+boundary:
+	go test ./internal/boundary -run TestHarness -v
 
 check-docs:
 	@python3 scripts/check-text.py --self-test

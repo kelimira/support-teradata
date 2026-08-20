@@ -61,6 +61,38 @@ type Expectation struct {
 
 	Rationale  string `json:"rationale"`
 	Confidence string `json:"confidence"`
+
+	// Onset is required of any scenario claiming to exercise the boundary.
+	Onset *Onset `json:"onset,omitempty"`
+}
+
+// Onset is ground truth for a scenario that contains an attack beginning
+// inside ordinary traffic.
+//
+// It exists because every malicious scenario in the first corpus began at
+// transaction zero, so boundary error was trivially zero for any estimator that
+// answered "the first destructive transaction" — and a constant function
+// returning zero scored perfectly. Two scenarios nonetheless claimed to
+// exercise the boundary. The corpus asserted coverage it did not have.
+type Onset struct {
+	// TransactionIndex is 0-based into the commit-time-ordered stream.
+	TransactionIndex int `json:"transaction_index"`
+
+	CommitTime string `json:"commit_time"`
+
+	// BaselineTransactions is how much ordinary traffic precedes the attack.
+	// It must be greater than zero, which is the whole point: without a
+	// baseline there is nothing to locate the onset against.
+	BaselineTransactions int `json:"baseline_transactions"`
+
+	// Recoverable records whether the stream carries evidence that could, in
+	// principle, place the onset. Where an attack's first transactions are
+	// statistically identical to the baseline, no estimator recovers it, and
+	// the honest output is a window rather than a point. That is an information
+	// floor, not a tuning problem.
+	Recoverable bool `json:"recoverable"`
+
+	Rationale string `json:"rationale"`
 }
 
 // Scenario is one labelled case.
@@ -146,6 +178,23 @@ func Validate(scenarios []Scenario) error {
 			return fmt.Errorf("scenario %q has no builder", s.ID)
 		}
 
+		// A scenario cannot claim to exercise the boundary without a baseline
+		// to locate the onset against. Without this rule the claim is free, and
+		// a measurement of the product's central promise stays vacuous while
+		// looking covered.
+		if claims(s.Expect.Exercises, "boundary") {
+			if s.Expect.Onset == nil {
+				return fmt.Errorf("scenario %q claims to exercise the boundary but declares no onset; "+
+					"with no ordinary traffic before the attack, boundary error is zero for any estimator that answers 'the first destructive transaction'", s.ID)
+			}
+			if s.Expect.Onset.BaselineTransactions <= 0 {
+				return fmt.Errorf("scenario %q declares an onset with no baseline transactions; there is nothing to locate the onset against", s.ID)
+			}
+			if s.Expect.Onset.CommitTime == "" {
+				return fmt.Errorf("scenario %q declares an onset with no commit time", s.ID)
+			}
+		}
+
 		switch s.Kind {
 		case KindMalicious:
 			malicious++
@@ -162,6 +211,15 @@ func Validate(scenarios []Scenario) error {
 		return fmt.Errorf("corpus has %d malicious and %d benign scenarios; both halves are required", malicious, benign)
 	}
 	return nil
+}
+
+func claims(exercises []string, name string) bool {
+	for _, e := range exercises {
+		if e == name {
+			return true
+		}
+	}
+	return false
 }
 
 // sortedIDs returns scenario ids in a stable order.

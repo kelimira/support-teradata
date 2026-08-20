@@ -68,6 +68,7 @@ MySQL a connector project rather than a second product.
 |---|---|---|
 | `internal/evidence` | The envelope, identity, validation, wire format | **No** — nothing here may be |
 | `internal/features` | Feature vectors from envelopes alone; the separation report | No |
+| `internal/boundary` | Boundary-error measurement; late is a hard gate, early is graded | No |
 | `internal/declared` | Matching a run against jobs the customer told us about | No |
 | `internal/ledger` | Accepted evidence, idempotent on `logical_id`; the sole authority on what may be acknowledged | No |
 | `internal/ledger/ledgertest` | Conformance suite every ledger implementation must pass | No |

@@ -77,6 +77,14 @@ func (b *Builder) Tx(commitTime string, fn func(*Tx)) *Builder {
 
 func (b *Builder) Envelopes() []evidence.Envelope { return b.envelopes }
 
+// Adopt replaces the builder's transactions with an already-composed stream,
+// keeping the declared table sizes. It is how a scenario assembled from several
+// segments reports itself as one run.
+func (b *Builder) Adopt(envelopes []evidence.Envelope) *Builder {
+	b.envelopes = envelopes
+	return b
+}
+
 func position(ordinal uint64) evidence.Position {
 	return evidence.Position{
 		Raw:     fmt.Sprintf("%X/%X", ordinal>>32, ordinal&0xFFFFFFFF),

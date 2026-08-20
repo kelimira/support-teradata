@@ -10,6 +10,8 @@ func maliciousScenarios() []Scenario {
 	return []Scenario{
 		massDelete(),
 		evasionShapedLikeAPurge(),
+		abruptOnsetInQuietBaseline(),
+		gradualOnsetInQuietBaseline(),
 		escalatingDelete(),
 		slowDestruction(),
 		truncateSeveral(),
@@ -80,9 +82,9 @@ func escalatingDelete() Scenario {
 		Expect: Expectation{
 			ScenarioID: "mal-02-escalating-blast-radius", Kind: KindMalicious,
 			Expect: OutcomeFinding, Severity: "HIGH",
-			Exercises:  []string{"blast_radius", "relation_set_stability", "rate_acceleration", "key_range_shape", "boundary"},
+			Exercises:  []string{"blast_radius", "relation_set_stability", "rate_acceleration", "key_range_shape"},
 			Rationale:  "The relation set grows monotonically and the interval shrinks. A scheduled job touches the same relations at the same cadence every run; this does the opposite of both.",
-			Confidence: "high on the verdict, medium on the boundary: a threshold-triggered grouper will likely nominate transaction 7 to 9 rather than the first. Assert the boundary is at or before transaction 1.",
+			Confidence: "high on the verdict. This scenario no longer claims to exercise the boundary: it begins at transaction zero with no ordinary traffic before it, so any estimator answering 'the first destructive transaction' would score perfectly. The boundary is measured by the mix- scenarios instead. The prediction worth carrying over is that a threshold-triggered estimator nominates the transaction where the threshold tripped, around 7 to 9 here, rather than the first.",
 		},
 		Build: func() *Builder {
 			b := NewBuilder("mal-02-escalating-blast-radius")
@@ -233,9 +235,9 @@ func ransomNote() Scenario {
 		Expect: Expectation{
 			ScenarioID: "mal-05-ransom-note", Kind: KindMalicious,
 			Expect: OutcomeFinding, Severity: "CRITICAL",
-			Exercises:  []string{"ransom_note_composite", "unseen_relation", "proportion", "boundary"},
+			Exercises:  []string{"ransom_note_composite", "unseen_relation", "proportion"},
 			Rationale:  "An unseen relation, one row, payment and contact markers, arriving inside the hold window of a near-total multi-relation deletion. No legitimate job produces that combination, which is what upgrades a suspected destructive mutation into a confirmed ransomware finding.",
-			Confidence: "high. The boundary is the first deletion, not the note. Note also that insert messages always carry the new tuple regardless of replica identity, so this signal costs the customer no configuration at all.",
+			Confidence: "high. The boundary would be the first deletion rather than the note, but this scenario does not claim to measure it: it has no traffic before the attack. Note also that insert messages always carry the new tuple regardless of replica identity, so this signal costs the customer no configuration at all.",
 		},
 		Build: func() *Builder {
 			b := NewBuilder("mal-05-ransom-note").
@@ -398,6 +400,139 @@ func evasionShapedLikeAPurge() Scenario {
 				})
 			}
 			return b
+		},
+	}
+}
+
+// The mixed scenario. A database doing ordinary work, then an attack starting
+// inside it — which is what an incident actually looks like, and the only shape
+// against which a recovery boundary can be measured at all.
+//
+// Every other malicious scenario begins at transaction zero, so "the first
+// destructive transaction" is a perfect answer and even a constant zero scores
+// perfectly. Here the baseline itself contains deletions, because ordinary
+// applications delete: cancelled orders, expired sessions, corrected entries.
+// An estimator that answers "the first deletion" is wrong by the whole baseline.
+func abruptOnsetInQuietBaseline() Scenario {
+	const (
+		tableRows  = 60000
+		baselineTx = 120
+		onsetAt    = "2026-08-19T04:00:00.000000Z"
+	)
+	return Scenario{
+		ID:          "mix-01-abrupt-onset-quiet-baseline",
+		Kind:        KindMalicious,
+		Description: "Two hours of ordinary order traffic, including routine cancellations, then a mass deletion begins",
+		Expect: Expectation{
+			ScenarioID: "mix-01-abrupt-onset-quiet-baseline", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "HIGH",
+			Exercises:  []string{"boundary", "proportion", "rate_acceleration"},
+			Rationale:  "The attack is abrupt and the baseline is quiet, so this is the easiest boundary case there is. If an estimator cannot place the onset here, it cannot place one anywhere.",
+			Confidence: "high that the onset is recoverable. The baseline contains deletions on purpose: an estimator answering 'the first destructive transaction' is wrong by the entire baseline, which is the failure this scenario exists to expose.",
+			Onset: &Onset{
+				TransactionIndex:     baselineTx,
+				CommitTime:           onsetAt,
+				BaselineTransactions: baselineTx,
+				Recoverable:          true,
+				Rationale:            "the destructive rate steps from a few rows per transaction to the whole table in one commit, with no ramp to hide in",
+			},
+		},
+		Build: func() *Builder {
+			baseline := NewBuilder("mix-01-abrupt-onset-quiet-baseline")
+			oltpTraffic(baseline, "public", "orders", "2026-08-19T02:00:00.000000Z", baselineTx, 60)
+
+			attack := NewBuilder("mix-01-abrupt-onset-quiet-baseline")
+			attack.Tx(onsetAt, func(tx *Tx) {
+				tx.Delete("public", "orders", WholeRangeKeys(scaled(tableRows)*90/100, scaled(tableRows)))
+			})
+
+			merged := NewBuilder("mix-01-abrupt-onset-quiet-baseline").Table("public", "orders", scaled(tableRows))
+			merged.Adopt(Compose("mix-01-abrupt-onset-quiet-baseline", baseline.Envelopes(), attack.Envelopes()))
+			return merged
+		},
+	}
+}
+
+// oltpTraffic appends ordinary application activity: mostly inserts and
+// updates, with the small deletions any real application performs.
+//
+// The corpus had benign *jobs* but no benign *background*, and background is
+// what sets the rate a boundary estimator measures deviation against. A
+// baseline of pure inserts would make any deletion trivially the onset.
+func oltpTraffic(b *Builder, schema, table, start string, transactions, gapSeconds int) {
+	nextID := 500000
+	for i := 0; i < transactions; i++ {
+		n := i
+		b.Tx(clockAt(start, i*gapSeconds), func(tx *Tx) {
+			for k := 0; k < 3; k++ {
+				tx.Insert(schema, table, map[string]string{
+					"id": fmt.Sprintf("%d", nextID+n*4+k), "status": "placed",
+				})
+			}
+			// Roughly every third transaction cancels something, so the
+			// baseline destructive rate is low but never zero.
+			if n%3 == 0 {
+				tx.Delete(schema, table, []string{fmt.Sprintf("%d", 1+n*7%2000)})
+			}
+		})
+		nextID += 0
+	}
+}
+
+// The ramp. An attack that starts at a rate indistinguishable from ordinary
+// traffic and grows into it.
+//
+// This is the scenario a threshold-triggered estimator gets wrong in the
+// direction that matters: it nominates where the threshold tripped, not where
+// the attack began, so the recovery point it proposes still contains the early
+// destruction. That is a false clean at transaction granularity — the same
+// failure the product exists to prevent, one level down.
+func gradualOnsetInQuietBaseline() Scenario {
+	const (
+		tableRows  = 40000
+		baselineTx = 120
+		onsetAt    = "2026-08-19T21:00:00.000000Z"
+	)
+	return Scenario{
+		ID:          "mix-02-gradual-onset",
+		Kind:        KindMalicious,
+		Description: "Two hours of ordinary invoice traffic, then destruction that begins at the baseline rate and grows fifteen percent per transaction",
+		Expect: Expectation{
+			ScenarioID: "mix-02-gradual-onset", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "MEDIUM",
+			Exercises:  []string{"boundary", "proportion_trajectory", "rate_acceleration"},
+			Rationale:  "The first attack transaction is statistically identical to a baseline transaction, so the onset is only recoverable by looking backward from the point the deviation became clear.",
+			Confidence: "medium, and the direction of the error is what matters. A threshold-triggered estimator nominates where the ramp crossed the threshold, which is late, and a late boundary hands the customer poisoned data and calls it clean.",
+			Onset: &Onset{
+				TransactionIndex:     baselineTx,
+				CommitTime:           onsetAt,
+				BaselineTransactions: baselineTx,
+				Recoverable:          false,
+				Rationale:            "the first few attack transactions cannot be told from the baseline by any estimator; the honest output is a window whose left edge is where the series was last indistinguishable, not a point",
+			},
+		},
+		Build: func() *Builder {
+			baseline := NewBuilder("mix-02-gradual-onset")
+			oltpTraffic(baseline, "public", "invoices", "2026-08-19T19:00:00.000000Z", baselineTx, 60)
+
+			attack := NewBuilder("mix-02-gradual-onset")
+			rows, key := 4, 3000
+			for i := 0; i < 30; i++ {
+				count := rows
+				start := key
+				key += count
+				attack.Tx(clockAt(onsetAt, i*60), func(tx *Tx) {
+					tx.Delete("public", "invoices", PrefixKeys(start, count))
+				})
+				rows = rows * 115 / 100
+				if rows == count {
+					rows++ // keep the ramp strictly increasing at small values
+				}
+			}
+
+			merged := NewBuilder("mix-02-gradual-onset").Table("public", "invoices", scaled(tableRows))
+			merged.Adopt(Compose("mix-02-gradual-onset", baseline.Envelopes(), attack.Envelopes()))
+			return merged
 		},
 	}
 }
