@@ -42,6 +42,7 @@ func RunConformance(t *testing.T, newLedger New) {
 		{"since respects limit", sinceRespectsLimit},
 		{"since is scoped to one lineage", sinceIsScopedToOneLineage},
 		{"empty ledger has no accepted position", emptyLedgerHasNoAcceptedPosition},
+		{"absent position is the zero value", absentPositionIsZero},
 		{"accepted tracks the highest position", acceptedTracksHighestPosition},
 		{"accepted never exceeds what was accepted", acceptedNeverExceedsWhatWasAccepted},
 		{"concurrent redelivery yields one record", concurrentRedeliveryYieldsOneRecord},
@@ -321,6 +322,23 @@ func emptyLedgerHasNoAcceptedPosition(t *testing.T, l ledger.Ledger) {
 	}
 	if found {
 		t.Errorf("an empty ledger reported an accepted position: %+v", pos)
+	}
+}
+
+// Callers read the position alongside the found flag, and a defensive caller
+// that zeroes it when found is false would otherwise be guarding an assumption
+// no implementation is obliged to honour. Making it a contract is what lets that
+// guard mean something.
+func absentPositionIsZero(t *testing.T, l ledger.Ledger) {
+	pos, found, err := l.Accepted(context.Background(), "prod-postgres-01", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found {
+		t.Fatal("expected nothing to be accepted")
+	}
+	if pos != (evidence.Position{}) {
+		t.Errorf("position is %+v when nothing was accepted; it must be the zero value so a caller reading it cannot acknowledge evidence that does not exist", pos)
 	}
 }
 

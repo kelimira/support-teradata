@@ -186,6 +186,7 @@ make build          # compile all packages
 make test           # go vet + go test
 make test-race      # race detector
 make fixtures       # regenerate golden envelope fixtures, then show the diff
+make corpus         # replay the fixture corpus and print the result
 make check-docs     # self-test the checkers, then scan the tree
 make check          # everything CI runs
 ```
@@ -201,7 +202,7 @@ exists. `scripts/check-links.py` verifies relative links resolve. Both take
 `--self-test`, which proves the detector fires on known-bad input before it is
 trusted on real input.
 
-Arriving with later M1 slices: `make corpus` and `make corpus-ablate`.
+`make corpus` output is deterministic — the same fixtures always produce the same bytes, which is what makes it usable as a regression artifact. `make corpus-ablate` arrives with M2.
 
 ## Workflow
 

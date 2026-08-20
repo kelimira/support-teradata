@@ -55,6 +55,8 @@ type Ledger interface {
 	// prototype advanced its replication position on receipt instead, so a
 	// crash produced a silent gap — and an attacker able to crash the engine
 	// got a free blind window. The second return value exists so that an empty
-	// ledger cannot be misread as "acknowledged up to position zero".
+	// ledger cannot be misread as "acknowledged up to position zero". When the
+	// flag is false the position must be the zero value, so that a caller which
+	// ignores the flag still cannot acknowledge evidence that does not exist.
 	Accepted(ctx context.Context, sourceID, lineage string) (evidence.Position, bool, error)
 }

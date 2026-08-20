@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures check-docs check
+.PHONY: help build test test-race fixtures corpus check-docs check
 
 help:
 	@echo "Quell - available targets"
@@ -10,8 +10,9 @@ help:
 	@echo "  check-docs    self-test the checkers, then scan the tree"
 	@echo "  check         everything CI runs"
 	@echo ""
-	@echo "Arriving with later M1 slices:"
-	@echo "  corpus        replay the behavioural corpus, emit a results table"
+	@echo "  corpus        replay the fixture corpus and print the result"
+	@echo ""
+	@echo "Arriving with M2:"
 	@echo "  corpus-ablate corpus with each discriminator disabled"
 
 build:
@@ -30,6 +31,11 @@ test-race:
 fixtures:
 	go test ./internal/evidence -run TestGolden -update
 	@git --no-pager diff --stat -- testdata/envelopes || true
+
+# Deterministic: the same fixtures always produce the same bytes, so the output
+# is usable as a regression artifact and not only as something to read.
+corpus:
+	go run ./cmd/quell-replay testdata/envelopes
 
 check-docs:
 	@python3 scripts/check-text.py --self-test
