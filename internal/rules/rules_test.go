@@ -1,6 +1,8 @@
 package rules_test
 
 import (
+	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -15,7 +17,10 @@ func destructive() features.Set {
 		Relations:           []string{"public.orders"},
 		DestroyedRelations:  []string{"public.orders"},
 		UnrefilledRelations: []string{"public.orders"},
-		Proportion:          0.95, ProportionKnown: true, ProportionCoverage: 1,
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.orders", RowsDeleted: 500, TableSize: 526, SizeKnown: true, Proportion: 0.95},
+		},
+		Proportion: 0.95, ProportionKnown: true, ProportionCoverage: 1,
 	}
 }
 
@@ -24,6 +29,9 @@ func destructive() features.Set {
 func reloaded() features.Set {
 	s := destructive()
 	s.UnrefilledRelations = nil
+	s.Destroyed = []features.RelationDestruction{
+		{Relation: "public.orders", RowsDeleted: 500, TableSize: 526, SizeKnown: true, Proportion: 0.95, Refilled: true},
+	}
 	return s
 }
 
@@ -78,6 +86,9 @@ func TestAReloadIsSuppressedByEitherShape(t *testing.T) {
 func TestATruncateWithoutRefillIsNotSuppressed(t *testing.T) {
 	attack := destructive()
 	attack.Deletes, attack.Truncates, attack.RefillAfterTruncate = 0, 3, false
+	attack.Destroyed = []features.RelationDestruction{
+		{Relation: "public.orders", Truncated: true, TableSize: 526, SizeKnown: true, Proportion: 1},
+	}
 
 	f := rules.Evaluate(attack, rules.DefaultConfig())
 	if f.Verdict == rules.VerdictSuppressed {
@@ -97,6 +108,7 @@ func TestATruncateWithoutRefillIsNotSuppressed(t *testing.T) {
 func TestAnUnknownProportionIsNotASmallOne(t *testing.T) {
 	unknown := destructive()
 	unknown.Proportion, unknown.ProportionKnown, unknown.ProportionCoverage = 0, false, 0
+	unknown.Destroyed = []features.RelationDestruction{{Relation: "public.orders", RowsDeleted: 500}}
 
 	f := rules.Evaluate(unknown, rules.DefaultConfig())
 	if f.Verdict == rules.VerdictBelowThreshold {
@@ -113,6 +125,7 @@ func TestAnUnknownProportionIsNotASmallOne(t *testing.T) {
 func TestASmallDeletionIsBelowThreshold(t *testing.T) {
 	small := destructive()
 	small.Proportion = 0.10
+	small.Destroyed[0].Proportion = 0.10
 
 	f := rules.Evaluate(small, rules.DefaultConfig())
 	if f.Verdict != rules.VerdictBelowThreshold {
@@ -178,6 +191,7 @@ func TestQuantisationNeverSuppresses(t *testing.T) {
 func TestTheThresholdIsConfigurable(t *testing.T) {
 	s := destructive()
 	s.Proportion = 0.5
+	s.Destroyed[0].Proportion = 0.5
 
 	if f := rules.Evaluate(s, rules.DefaultConfig()); f.Verdict != rules.VerdictBelowThreshold {
 		t.Fatalf("verdict is %q at the default threshold", f.Verdict)
@@ -196,6 +210,7 @@ func TestAProportionExactlyAtTheThresholdIsAFinding(t *testing.T) {
 
 	at := destructive()
 	at.Proportion = cfg.ProportionThreshold
+	at.Destroyed[0].Proportion = cfg.ProportionThreshold
 	if f := rules.Evaluate(at, cfg); f.Verdict != rules.VerdictFinding {
 		t.Errorf("proportion exactly at the threshold reported %q, expected finding", f.Verdict)
 	}
@@ -203,6 +218,7 @@ func TestAProportionExactlyAtTheThresholdIsAFinding(t *testing.T) {
 	// And the smallest step below it is not.
 	just := destructive()
 	just.Proportion = cfg.ProportionThreshold - 0.0001
+	just.Destroyed[0].Proportion = cfg.ProportionThreshold - 0.0001
 	if f := rules.Evaluate(just, cfg); f.Verdict != rules.VerdictBelowThreshold {
 		t.Errorf("proportion just below the threshold reported %q, expected below_threshold", f.Verdict)
 	}
@@ -220,7 +236,11 @@ func TestAReloadOfOneRelationDoesNotExplainDestructionOfAnother(t *testing.T) {
 		DestroyedRelations:  []string{"public.orders", "public.staging_scratch"},
 		UnrefilledRelations: []string{"public.orders"}, // the scratch table WAS reloaded
 		RefillAfterTruncate: true,
-		Proportion:          1.0, ProportionKnown: true, ProportionCoverage: 1,
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.orders", RowsDeleted: 95000, TableSize: 100000, SizeKnown: true, Proportion: 0.95},
+			{Relation: "public.staging_scratch", Truncated: true, TableSize: 10, SizeKnown: true, Proportion: 1, Refilled: true},
+		},
+		Proportion: 1.0, ProportionKnown: true, ProportionCoverage: 1,
 	}
 
 	f := rules.Evaluate(decoy, rules.DefaultConfig())
@@ -251,7 +271,11 @@ func TestADecoyReloadDoesNotOverrideAnUnknownProportion(t *testing.T) {
 		DestroyedRelations:  []string{"public.scratch", "public.unsized_secrets"},
 		UnrefilledRelations: []string{"public.unsized_secrets"},
 		RefillRatio:         1.0,
-		Proportion:          0, ProportionKnown: false, ProportionCoverage: 0,
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.scratch", RowsDeleted: 1, TableSize: 10, SizeKnown: true, Proportion: 0.1, Refilled: true},
+			{Relation: "public.unsized_secrets", RowsDeleted: 50000},
+		},
+		Proportion: 0, ProportionKnown: false, ProportionCoverage: 0,
 	}
 
 	f := rules.Evaluate(unsized, rules.DefaultConfig())
@@ -308,7 +332,10 @@ func TestAFindingNamesTheDestroyedRelationsNotEveryRelationTouched(t *testing.T)
 		Relations:           []string{"public.audit_log", "public.orders", "public.sessions"},
 		DestroyedRelations:  []string{"public.orders"},
 		UnrefilledRelations: []string{"public.orders"},
-		Proportion:          0.95, ProportionKnown: true, ProportionCoverage: 1,
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.orders", RowsDeleted: 95000, TableSize: 100000, SizeKnown: true, Proportion: 0.95},
+		},
+		Proportion: 0.95, ProportionKnown: true, ProportionCoverage: 1,
 	}
 
 	f := rules.Evaluate(s, rules.DefaultConfig())
@@ -400,5 +427,127 @@ func TestTruncateOperationsAreNotCountedAsRelations(t *testing.T) {
 	}
 	if strings.Contains(f.Explanation, "6 relation") {
 		t.Errorf("the explanation reports truncate operations as relations: %q", f.Explanation)
+	}
+}
+
+// THE VERDICT IS JUDGED ON WHAT NOTHING ACCOUNTED FOR.
+//
+// Measured on real captured traffic: a test-data reseed running alongside
+// ordinary session expiry reported "up to 100.0% of a single relation" at
+// severity HIGH. The 100% was the reseed — fully refilled and correctly
+// explained — while the only unexplained destruction was 180 expired sessions,
+// 2.3% of their table. Three of twenty benign real-traffic runs fired this way,
+// all in windows containing a job plus ordinary traffic, which is every window a
+// production database produces.
+func TestTheVerdictIgnoresDestructionADiscriminatorExplained(t *testing.T) {
+	s := features.Set{
+		Deletes: 6180, DistinctSizes: 2,
+		Relations:           []string{"qw.cart_items", "qw.sessions"},
+		DestroyedRelations:  []string{"qw.cart_items", "qw.sessions"},
+		UnrefilledRelations: []string{"qw.sessions"}, // the reseed WAS refilled
+		Destroyed: []features.RelationDestruction{
+			{Relation: "qw.cart_items", RowsDeleted: 6000, TableSize: 6000, SizeKnown: true, Proportion: 1.0, Refilled: true},
+			{Relation: "qw.sessions", RowsDeleted: 180, TableSize: 8000, SizeKnown: true, Proportion: 0.023},
+		},
+		Proportion: 1.0, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(s, rules.DefaultConfig())
+	if f.Verdict == rules.VerdictFinding {
+		t.Fatalf("a reload took its severity from the relation it had just explained: %s", f.Explanation)
+	}
+	if f.Verdict != rules.VerdictBelowThreshold {
+		t.Errorf("verdict is %q, expected below_threshold", f.Verdict)
+	}
+	if !strings.Contains(f.Explanation, "2.3%") {
+		t.Errorf("the explanation does not report the UNEXPLAINED share: %q", f.Explanation)
+	}
+	if strings.Contains(f.Explanation, "100.0%") {
+		t.Errorf("the explanation reports the explained relation's share: %q", f.Explanation)
+	}
+}
+
+// And the converse, which is what stops this being a hole: real destruction
+// sharing a window with a legitimate reload must still fire. If it did not, an
+// attacker would only need to trigger an ETL job to go quiet.
+func TestARealDeletionBesideALegitimateReloadStillFires(t *testing.T) {
+	s := features.Set{
+		Deletes: 6950, DistinctSizes: 2,
+		Relations:           []string{"qw.cart_items", "public.orders"},
+		DestroyedRelations:  []string{"public.orders", "qw.cart_items"},
+		UnrefilledRelations: []string{"public.orders"},
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.orders", RowsDeleted: 950, TableSize: 1000, SizeKnown: true, Proportion: 0.95},
+			{Relation: "qw.cart_items", RowsDeleted: 6000, TableSize: 6000, SizeKnown: true, Proportion: 1.0, Refilled: true},
+		},
+		Proportion: 1.0, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(s, rules.DefaultConfig())
+	if f.Verdict != rules.VerdictFinding {
+		t.Fatalf("verdict is %q; destruction beside a reload must still be reported: %s", f.Verdict, f.Explanation)
+	}
+	if !strings.Contains(f.Explanation, "95.0%") {
+		t.Errorf("the explanation does not report the unexplained relation's share: %q", f.Explanation)
+	}
+}
+
+// An unexplained relation with no known size is undecidable, not small — the same
+// invariant one level down. Without this, an attacker destroying an unsized table
+// beside an explained reload would read as below threshold.
+func TestAnUnsizedUnexplainedRelationIsUndecidable(t *testing.T) {
+	s := features.Set{
+		Deletes: 50000, DistinctSizes: 2,
+		Relations:           []string{"public.secrets", "qw.cart_items"},
+		DestroyedRelations:  []string{"public.secrets", "qw.cart_items"},
+		UnrefilledRelations: []string{"public.secrets"},
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.secrets", RowsDeleted: 50000, SizeKnown: false},
+			{Relation: "qw.cart_items", RowsDeleted: 6000, TableSize: 6000, SizeKnown: true, Proportion: 1.0, Refilled: true},
+		},
+		Proportion: 1.0, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(s, rules.DefaultConfig())
+	if f.Verdict == rules.VerdictBelowThreshold {
+		t.Fatalf("destruction of an unsized relation read as small: %s", f.Explanation)
+	}
+	if f.Verdict != rules.VerdictUndecidable {
+		t.Errorf("verdict is %q, expected undecidable", f.Verdict)
+	}
+}
+
+// A finding must always serialise. This does NOT pin the empty-set guard in
+// unexplainedProportion — removing that guard is an equivalent mutation, checked
+// and confirmed — but a NaN anywhere in a finding makes it unserialisable, and a
+// finding that cannot be emitted is worse than one that is wrong. Cheap to hold.
+func TestAFullyExplainedWindowReportsNumbersAndNotNaN(t *testing.T) {
+	// Truncate with no refill, and nothing recorded as unrefilled — reachable,
+	// and the only shape that reaches the threshold check with nothing
+	// unexplained.
+	s := features.Set{
+		Truncates: 1, DistinctSizes: 1,
+		DestroyedRelations: []string{"a.b"},
+		ProportionKnown:    true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(s, rules.DefaultConfig())
+	if math.IsNaN(f.ProportionCoverage) {
+		t.Error("proportion coverage is NaN")
+	}
+	for _, bad := range []string{"NaN", "+Inf", "-Inf"} {
+		if strings.Contains(f.Explanation, bad) {
+			t.Errorf("the explanation contains %s: %q", bad, f.Explanation)
+		}
+	}
+	b, err := json.Marshal(f)
+	if err != nil {
+		// encoding/json refuses NaN outright, so this is the sharpest possible
+		// check: a NaN anywhere in the finding makes it unserialisable, and a
+		// finding that cannot be emitted is worse than a wrong one.
+		t.Fatalf("the finding will not serialise: %v", err)
+	}
+	if strings.Contains(string(b), "NaN") {
+		t.Errorf("NaN reached the JSON output: %s", b)
 	}
 }

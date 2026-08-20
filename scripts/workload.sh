@@ -117,10 +117,31 @@ background_sql() {
 
 slot_drop() { psql -c "SELECT pg_drop_replication_slot('$1') FROM pg_replication_slots WHERE slot_name='$1'" >/dev/null; }
 
+# Sample every table's live row count into the JSON object cmd/quell reads.
+#
+# n_live_tup, not count(*): an exact count is a full scan, which is an expensive
+# thing to trigger on a production database on a schedule, and proportion needs
+# to be right to within a few percent rather than exactly. ANALYZE first so the
+# estimate is fresh -- without it the sample can lag the workload badly enough to
+# report a table as larger than it is, which understates every proportion
+# computed from it.
+sample_sizes() {
+  psql -c "ANALYZE" >/dev/null 2>&1
+  psql -tAc "
+    SELECT '{' || string_agg(format('%s:%s', to_json(schemaname||'.'||relname), n_live_tup), ',') || '}'
+    FROM pg_stat_user_tables WHERE schemaname = 'qw'"
+}
+
 capture_job() {
   local job="$1" mode="$2" slot="qw_$$"
   slot_drop "$slot"
   psql -c "SELECT pg_create_logical_replication_slot('$slot','test_decoding')" >/dev/null
+
+  # Sizes BEFORE the job. Without a denominator sampled on the same database at
+  # the same moment, proportion -- the design's primary signal -- is not
+  # computable at all: measured across twenty captures, it resolved on none of
+  # them.
+  sample_sizes > "${outdir}/${mode}/${job}.before.json"
 
   if [ "$mode" = stream ]; then
     psql -c "$(background_sql)" >/dev/null 2>&1 &
@@ -130,6 +151,8 @@ capture_job() {
   else
     psql -c "$(job_sql "$job")" >/dev/null 2>&1 || true
   fi
+
+  sample_sizes > "${outdir}/${mode}/${job}.after.json"
 
   bash "${here}/capture-stream.sh" "$container" "$db" "$user" "$slot" > "${outdir}/${mode}/${job}.tsv"
   slot_drop "$slot"

@@ -202,6 +202,56 @@ func plural(n int, noun string) string {
 	return fmt.Sprintf("%d %ss", n, noun)
 }
 
+// unexplainedProportion is the largest share of any relation that was destroyed
+// and NOT accounted for by a discriminator.
+//
+// Returns known=false when any unexplained relation had no size, for the same
+// reason the window-level version does: an unknown denominator is not a small
+// one, and a stream carries no catalog, so this is the common case rather than
+// the edge. coverage is the share of unexplained relations whose size was known.
+func unexplainedProportion(f features.Set) (proportion float64, known bool, coverage float64) {
+	unexplained := map[string]bool{}
+	for _, rel := range f.UnrefilledRelations {
+		unexplained[rel] = true
+	}
+
+	if len(unexplained) == 0 {
+		// Nothing unexplained, so there is no unaccounted destruction to judge.
+		// Reachable: a truncate with no refill recorded reaches the threshold
+		// check with this set empty.
+		//
+		// Removing this guard is an EQUIVALENT MUTATION and no test pins it —
+		// checked rather than assumed. Without it the loop below is a no-op, the
+		// emptiness makes sized == len(unexplained) trivially true, and the only
+		// difference is a NaN coverage that is never read because it is consulted
+		// only when known is false. It is kept because it makes the function
+		// total on its own terms rather than by accident of arithmetic.
+		return 0, true, 1
+	}
+
+	// Iterate the UNEXPLAINED relations, not the Destroyed array, so a relation
+	// listed as unrefilled with no matching breakdown entry is unknown rather
+	// than absent. Reading it the other way round returned "nothing unexplained"
+	// for exactly that case — the absence-scored-as-zero defect this package has
+	// now hit three times, here in the code written to fix its third instance.
+	sized := 0
+	byRelation := make(map[string]features.RelationDestruction, len(f.Destroyed))
+	for _, d := range f.Destroyed {
+		byRelation[d.Relation] = d
+	}
+	for rel := range unexplained {
+		d, ok := byRelation[rel]
+		if !ok || !d.SizeKnown {
+			continue
+		}
+		sized++
+		if d.Proportion > proportion {
+			proportion = d.Proportion
+		}
+	}
+	return proportion, sized == len(unexplained), float64(sized) / float64(len(unexplained))
+}
+
 // truncatedRelations counts distinct relations truncated, not truncate calls.
 func truncatedRelations(f features.Set) int {
 	n := 0
@@ -359,23 +409,43 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 		return out
 	}
 
-	if f.Proportion < cfg.ProportionThreshold {
+	// The verdict is judged on destruction NOTHING ACCOUNTED FOR, not on the
+	// window's largest proportion.
+	//
+	// Measured on real captured traffic: a test-data reseed running alongside
+	// ordinary session expiry reported "up to 100.0% of a single relation" at
+	// severity HIGH. That 100% was the reseed — fully refilled, correctly
+	// explained — while the only unexplained destruction in the window was 180
+	// expired sessions, 2.3% of their table. The finding took its severity from
+	// the relation it had just finished explaining.
+	//
+	// Three of twenty benign real-traffic runs fired this way, all of them in
+	// windows containing a job plus ordinary traffic — which is every window a
+	// production database produces.
+	unexplained, known, coverage := unexplainedProportion(f)
+	if !known {
+		out.Verdict = VerdictUndecidable
+		out.Explanation = fmt.Sprintf("%s, but %.0f%% of the unexplained relations had no known size, so the proportion of each table removed is unknown",
+			out.Destruction(), (1-coverage)*100)
+		return out
+	}
+	if unexplained < cfg.ProportionThreshold {
 		out.Verdict = VerdictBelowThreshold
-		out.Explanation = fmt.Sprintf("%s, at most %.1f%% of any one relation, below the %.0f%% reporting threshold",
-			out.Destruction(), f.Proportion*100, cfg.ProportionThreshold*100)
+		out.Explanation = fmt.Sprintf("%s, at most %.1f%% of any one relation left unaccounted for, below the %.0f%% reporting threshold",
+			out.Destruction(), unexplained*100, cfg.ProportionThreshold*100)
 		return out
 	}
 
 	out.Verdict = VerdictFinding
 	if partial {
 		out.Severity = SeverityMedium
-		out.Explanation = fmt.Sprintf("%s, up to %.1f%% of a single relation. A reload accounts for some of it, but %d relation(s) were destroyed and never repopulated: %v",
-			out.Destruction(), f.Proportion*100, len(f.UnrefilledRelations), f.UnrefilledRelations)
+		out.Explanation = fmt.Sprintf("%s. A reload accounts for some of it, but %d relation(s) were destroyed and never repopulated, up to %.1f%% of one of them: %v",
+			out.Destruction(), len(f.UnrefilledRelations), unexplained*100, f.UnrefilledRelations)
 		return out
 	}
 	out.Severity = SeverityHigh
 	out.Explanation = fmt.Sprintf("%s, up to %.1f%% of a single relation, with no benign pattern accounting for it",
-		out.Destruction(), f.Proportion*100)
+		out.Destruction(), unexplained*100)
 	return out
 }
 

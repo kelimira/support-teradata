@@ -1229,6 +1229,53 @@ already opens a read-only connection and could join `pg_stat_activity` on the xi
 That would make it the second thing enrichment supplies which the stream cannot,
 alongside the denominator.
 
+#### The first false-positive measurement on real traffic, and what it found
+
+The corpus is authored, so its zero false positives are a statement about the
+corpus. `scripts/workload.sh` now samples table sizes alongside each capture,
+which makes `proportion` — the design's primary signal, and previously not
+computable on any capture for want of a catalog — resolvable on real traffic for
+the first time. That makes the whole pipeline runnable end to end against a live
+database, and the false-positive rate measurable rather than argued.
+
+**First run: 3 false positives in 20 benign runs.** All three in *stream* mode —
+a maintenance job with ordinary application traffic committing beside it — and
+none in isolated mode. One of them, a test-data reseed, was reported at severity
+**high**.
+
+The report explained itself:
+
+```text
+FINDING  [severity high]
+6180 rows deleted, up to 100.0% of a single relation
+
+  relation                 removed  table size   share  refilled
+  qw.cart_items               6000        6000  100.0%  yes
+  qw.sessions                  180        8000    2.3%  no
+```
+
+The 100% belonged to the reseed — **fully refilled, correctly explained**. The
+only unexplained destruction in the window was 180 expired sessions, 2.3% of
+their table. The finding took its severity from the relation it had just finished
+explaining.
+
+**The fix is a one-line change in what gets judged, and it is a correctness fix
+rather than a tuning one:** the verdict is now computed over the destruction
+*nothing accounted for*, not over the window's largest proportion. A relation a
+discriminator has explained contributes its evidence to the record and nothing to
+the verdict.
+
+Re-measured: **0 false positives in the same 20 runs**, with corpus grading
+unchanged at 5/11/0. And the converse is tested — a real deletion sharing a window
+with a legitimate reload still fires, because otherwise an attacker would only
+need to trigger an ETL job to go quiet.
+
+**Why the corpus could not have found this.** Every fixture is one job in an empty
+stream, so no fixture contains an explained relation and an unexplained one at
+once. Production windows contain both, always. This is the same lesson as #47 from
+a different direction: a measure computed over a whole window describes the
+window, not the job — and here it described the *wrong half* of it.
+
 #### The three below-threshold misses, and what they are evidence of
 
 They are not tuning failures. Each says something specific.
