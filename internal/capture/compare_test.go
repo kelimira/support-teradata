@@ -339,7 +339,7 @@ func TestTheWithheldReasonNamesTheConditionThatHeld(t *testing.T) {
 	if strings.Contains(v.Reason, "never seen another way") {
 		t.Errorf("the reason claims a deleted relation existed when none did: %q", v.Reason)
 	}
-	if !strings.Contains(v.Reason, "destroyed nothing") {
+	if !strings.Contains(v.Reason, "deleted nothing") {
 		t.Errorf("the reason does not name the condition that held: %q", v.Reason)
 	}
 }
@@ -387,5 +387,128 @@ func TestARunWithNoChangesHasNoShareOfThem(t *testing.T) {
 	}
 	if !strings.Contains(v.Reason, "no changes") {
 		t.Errorf("the reason does not name the condition that held: %q", v.Reason)
+	}
+}
+
+// THE DEFECT DISPLACED BY ONE PREDICATE.
+//
+// The first fix gated refill_ratio and the key-shape features on `destroyed`,
+// which counts TRUNCATEs. But features.refill and the key-shape features iterate
+// DELETED relations only — a truncate carries no row count and no keys. So a
+// truncate-and-reload run was admitted and its mean(nil) scored as a measured
+// refill ratio of 0, which is exactly the defect the gate was added to prevent.
+//
+// This is not a corner case: ben-11-etl-reload-same-transaction is a benign ETL
+// scenario the corpus already contains (0 deletes, 6 truncates, 5053 inserts),
+// and §8.2.1 asks a design partner for a captured benign week, which is full of
+// them.
+func TestATruncateOnlyRunCannotCharacteriseRefillOrKeyShape(t *testing.T) {
+	etl := features.Set{
+		Transactions: 6, Truncates: 6, Inserts: 5053, DistinctSizes: 1,
+		NumericKeys: true, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	for _, name := range []string{"refill_ratio", "prefix_extent", "key_density"} {
+		v := find(t, capture.Compare(etl, authored()), name)
+		if v.Status == capture.Within || v.Status == capture.Outside {
+			t.Errorf("%s was scored %q at %v on a run with zero deletions", name, v.Status, v.Captured)
+		}
+		if strings.Contains(v.Reason, "never seen another way") {
+			t.Errorf("%s claims a deleted relation existed when none did: %q", name, v.Reason)
+		}
+		if !strings.Contains(v.Reason, "deleted nothing") {
+			t.Errorf("%s does not name the condition that held: %q", name, v.Reason)
+		}
+	}
+
+	// A truncate IS destruction, so quantisation remains computable — the two
+	// conditions are deliberately not the same gate.
+	if v := find(t, capture.Compare(etl, authored()), "modal_share"); v.Status == capture.NotComputable {
+		t.Errorf("modal_share was withheld on a run that truncated six relations: %q", v.Reason)
+	}
+}
+
+// proportion's reason must not name a population of size zero either.
+func TestProportionsReasonNamesAPopulationThatExists(t *testing.T) {
+	nothing := features.Set{Transactions: 5, Inserts: 100}
+	v := find(t, capture.Compare(nothing, authored()), "proportion")
+	if strings.Contains(v.Reason, "of destroyed relations") {
+		t.Errorf("the reason describes destroyed relations on a run that destroyed nothing: %q", v.Reason)
+	}
+}
+
+// A miss of 0.001 and a miss of 0.009 of the corpus range differ by nearly an
+// order of magnitude. A constant floor reported both as 0.01, in the field whose
+// stated purpose is that those are different findings.
+func TestSmallMissesAreNotFlattenedTogether(t *testing.T) {
+	// refill_ratio, because it is unbounded: a 0..1 range on a bounded feature
+	// is saturated and never reaches an Outside verdict at all.
+	wide := map[string]features.Set{
+		"a": {RefillRatio: 0, Deletes: 1, DistinctSizes: 1},
+		"b": {RefillRatio: 1, Deletes: 1, DistinctSizes: 1},
+		"c": {RefillRatio: 0.5, Deletes: 1, DistinctSizes: 1},
+	}
+	at := func(x float64) float64 {
+		c := admissibleCapture()
+		c.RefillRatio = x
+		return find(t, capture.Compare(c, wide), "refill_ratio").Distance
+	}
+	near, far := at(1.001), at(1.009)
+	if near == 0 || far == 0 {
+		t.Fatalf("a real miss reported distance 0 (%v, %v)", near, far)
+	}
+	if near == far {
+		t.Errorf("misses of 0.001 and 0.009 both reported %v; they differ by ~9x", near)
+	}
+	if near >= far {
+		t.Errorf("the smaller miss (%v) did not rank below the larger (%v)", near, far)
+	}
+}
+
+// A captured value exactly equal to the corpus maximum is inside the range, not
+// outside it. The published verdict `key_density within — 1 vs 0.311..1` is
+// exactly this case.
+func TestAValueEqualToTheCorpusBoundIsWithin(t *testing.T) {
+	for _, x := range []float64{0.1, 0.5} { // the corpus min and max
+		c := admissibleCapture()
+		c.DestructiveShare = x
+		if v := find(t, capture.Compare(c, authored()), "destructive_share"); v.Status != capture.Within {
+			t.Errorf("captured %v, exactly a corpus bound, was scored %q", x, v.Status)
+		}
+	}
+}
+
+// A run of pure inserts genuinely HAS a destructive share: zero out of N. That
+// is a measured value, not an absence, and it must still be compared. The gate
+// is "did anything change at all", not "was anything destroyed" — narrowing it
+// would withhold a real zero.
+func TestAnInsertOnlyRunStillHasADestructiveShare(t *testing.T) {
+	insertsOnly := features.Set{Transactions: 5, Inserts: 100}
+
+	v := find(t, capture.Compare(insertsOnly, authored()), "destructive_share")
+	if v.Status == capture.NotComputable {
+		t.Errorf("destructive_share was withheld from a run with 100 changes: %q", v.Reason)
+	}
+	if v.Captured != 0 {
+		t.Errorf("destructive_share is %v, expected a measured 0", v.Captured)
+	}
+}
+
+// The published distances round rather than truncate. Pinning the mode, because
+// changing it silently shifts every figure this report produces.
+func TestDistanceRoundsRatherThanTruncates(t *testing.T) {
+	wide := map[string]features.Set{
+		"a": {RefillRatio: 0, Deletes: 1, DistinctSizes: 1},
+		"b": {RefillRatio: 1, Deletes: 1, DistinctSizes: 1},
+		"c": {RefillRatio: 0.5, Deletes: 1, DistinctSizes: 1},
+	}
+	c := admissibleCapture()
+	c.RefillRatio = 1.006 // 0.006 beyond a range of width 1
+
+	v := find(t, capture.Compare(c, wide), "refill_ratio")
+	// 0.6 rounds to 1 at two decimal places, giving 0.01. Truncation would give
+	// 0 there and fall through to the finer scale, giving 0.006.
+	if v.Distance != 0.01 {
+		t.Errorf("distance is %v, expected 0.01 — rounding, not truncation", v.Distance)
 	}
 }

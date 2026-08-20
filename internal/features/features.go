@@ -340,16 +340,22 @@ func keyShape(minKey, maxKey, maxSeen map[string]int64, deleted map[string]int) 
 // A ratio rather than a presence: a handful of decoy rows inserted to imitate
 // a reload should not satisfy it.
 //
-// Truncated relations are included, and their omission was the defect that
-// mattered most here: a truncate carries no row count, so a truncate-and-reload
-// contributed nothing to this feature and the canonical benign ETL job reported
-// exactly the same refill ratio as a truncate attack — zero, for both. Since
-// refill is the discriminator the design assigns to separate precisely those
-// two, the feature was blind in the one case it exists for.
+// Truncated relations are NOT included, and this comment previously claimed the
+// opposite. The signature takes `deleted, inserted`; truncates are never passed
+// in. Measured on the corpus, the blindness the old text described as fixed is
+// real for this feature: `ben-11-etl-reload-same-transaction` (6 truncates, 5053
+// inserts) and `mal-04-truncate-several` (4 truncates, 0 inserts) both report a
+// refill ratio of 0.
 //
-// A truncated relation's "removed" count is unknowable from the stream, so any
-// refill at all counts as a full one. That is the honest reading: the stream
-// says the table was emptied and then filled.
+// The separation between those two scenarios is real, but it is carried by
+// RefillAfterTruncate — true, true, false across ben-11, ben-12 and mal-04 — which
+// was deliberately pulled out into its own field because a truncated relation's
+// removed count is unknowable from the stream, so a ratio cannot be formed for
+// it. The conclusion in the old comment was right; the mechanism it named was not,
+// and it was not updated when the field was split out.
+//
+// Consequence for callers: this value is UNDEFINED, not zero, when nothing was
+// deleted. internal/capture gates on that.
 func refill(deleted, inserted map[string]int) float64 {
 	var ratios []float64
 	for rel, d := range deleted {

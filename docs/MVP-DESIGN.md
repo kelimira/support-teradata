@@ -1198,6 +1198,23 @@ defined modal share is at least `1/len(sizes)` and cannot be zero. An earlier
 draft of this section published 0..1 for `modal_share`, which made it look
 saturated; the range is real and the feature does discriminate.
 
+**"Destroyed something" and "deleted something" are different questions, and
+using one gate for both displaced the defect rather than removing it.** The first
+fix gated `refill_ratio` and the key-shape features on whether anything was
+destroyed — which counts `TRUNCATE`. But `refill` and the key-shape features
+iterate *deleted* relations only: a truncate carries no row count and no keys. So
+a truncate-and-reload run was admitted and its `mean(nil)` scored as a measured
+refill ratio of 0, which is the same defect one predicate to the left. It is not
+a corner case — `ben-11-etl-reload-same-transaction` is a benign ETL scenario the
+corpus already contains, and §8.2.1 asks a design partner for a captured benign
+week, which is full of them. Correcting the gate moved `refill_ratio` from 20
+admissible scenarios to **17**.
+
+The same root cause made the withheld *reason* false: every truncate-only run was
+told "some deleted relation was never seen another way" on a run with zero
+deletions. A comment in the code claimed the gate ordering prevented exactly that,
+and it did not.
+
 **A corpus range spanning a bounded feature's whole domain cannot discriminate.**
 `destructive_share` genuinely runs 0..1 across the authored scenarios, so no
 captured value can ever fall outside it. Such a feature is not *passing* the
@@ -1205,8 +1222,16 @@ comparison; it is incapable of failing it, and reporting that as agreement would
 precisely the vacuous pass this project has already been bitten by elsewhere.
 `Compare` reports it as `saturated` rather than `within`. A bound is declared only
 where the feature has one: `key_density` reaches **5** on a delete-and-reload cycle
-over fixed keys, and `refill_ratio` reaches 3.4 on the capture above, so declaring
-either bounded at 1 would suppress a real finding as vacuous.
+over fixed keys, and `refill_ratio` reaches 3.4 on the capture above, so `hi: 1`
+would state a domain neither obeys.
+
+That is an honesty argument rather than a behavioural one, and an earlier draft of
+this paragraph overstated it. Saturation also requires the corpus *minimum* to
+reach the declared floor, and `key_density`'s corpus minimum is **0.311** — so
+declaring it bounded would change no verdict today. For `refill_ratio`, whose
+corpus minimum is 0, it would. The distinction matters because the original
+sentence was true only under the earlier, defective admissibility rule, where
+eighteen undefined zeros dragged `key_density`'s minimum to 0.
 
 **A feature the capture cannot compute must never be scored.** `prefix_extent` is
 zero both when deletions are packed at the head of a key range and when no key was

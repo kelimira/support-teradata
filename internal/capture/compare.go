@@ -49,15 +49,32 @@ func changed(s features.Set) (bool, string) {
 	return true, ""
 }
 
-// destroyed reports whether anything was destroyed. Quantisation is computed
-// over destructive transactions only, and refill is computed per destroyed
-// relation, so both are undefined when nothing was destroyed. `quantisation(nil)`
-// and `mean(nil)` both return 0, so without this the absence of a deletion is
-// scored as the value zero — the exact defect this file exists to prevent, which
-// the first version of it committed for three of six features.
+// destroyed reports whether anything was destroyed, which is what quantisation
+// is computed over: `quantisation(nil)` returns 0, so without this the absence of
+// destruction is scored as the value zero.
+//
+// This counts TRUNCATEs, because a truncate is a destructive transaction and does
+// enter the size histogram.
 func destroyed(s features.Set) (bool, string) {
 	if s.DistinctSizes == 0 {
 		return false, "the run destroyed nothing, so there is no destruction to characterise"
+	}
+	return true, ""
+}
+
+// deleted reports whether anything was DELETED, which is a strictly narrower
+// question than whether anything was destroyed.
+//
+// `features.refill` and the key-shape features iterate deleted relations only; a
+// truncate carries no row count and no keys, so it contributes to neither. Gating
+// them on `destroyed` admitted a truncate-and-reload run — `ben-11`, a benign ETL
+// scenario the corpus already contains — and scored its `mean(nil)` as a measured
+// refill ratio of 0. That is the same defect the first version of this file
+// committed, displaced by exactly one predicate, which is why the two conditions
+// are now separate rather than one convenient shared gate.
+func deleted(s features.Set) (bool, string) {
+	if s.Deletes == 0 {
+		return false, "the run deleted nothing, so there is nothing whose refill or key range could be measured"
 	}
 	return true, ""
 }
@@ -69,11 +86,14 @@ func destroyed(s features.Set) (bool, string) {
 var comparables = []comparable{
 	{name: "destructive_share", value: func(s features.Set) float64 { return s.DestructiveShare }, admit: changed, lo: 0, hi: 1, bounded: true},
 	{name: "modal_share", value: func(s features.Set) float64 { return s.ModalShare }, admit: destroyed, lo: 0, hi: 1, bounded: true},
-	{name: "refill_ratio", value: func(s features.Set) float64 { return s.RefillRatio }, admit: destroyed},
+	{name: "refill_ratio", value: func(s features.Set) float64 { return s.RefillRatio }, admit: deleted},
 
 	{name: "proportion", lo: 0, hi: 1, bounded: true,
 		value: func(s features.Set) float64 { return s.Proportion },
 		admit: func(s features.Set) (bool, string) {
+			if ok, why := destroyed(s); !ok {
+				return false, why
+			}
 			if !s.ProportionKnown {
 				return false, fmt.Sprintf("only %.0f%% of destroyed relations had a known size", s.ProportionCoverage*100)
 			}
@@ -101,7 +121,11 @@ func keyShapeAdmissible(s features.Set) (bool, string) {
 	// never seen another way AND when nothing was deleted at all. Reporting the
 	// first cause for the second case states a fact that does not exist, in a
 	// report whose whole purpose is that a withheld value carries its reason.
-	if ok, why := destroyed(s); !ok {
+	//
+	// This gates on `deleted`, not `destroyed`. Gating on `destroyed` let every
+	// truncate-only run — zero deletions — through to the message below, which
+	// names a deleted relation that does not exist.
+	if ok, why := deleted(s); !ok {
 		return false, why
 	}
 	if !s.NumericKeys {
@@ -171,8 +195,12 @@ type Verdict struct {
 	// Distance is how far outside, as a multiple of the corpus range, so that
 	// "slightly outside" and "an order of magnitude outside" are not the same
 	// finding — the first is a fixture that could be widened, the second is a
-	// corpus describing something else entirely. Negative means the corpus
-	// covers a single point and has no width to measure against.
+	// corpus describing something else entirely.
+	//
+	// It is only ever set on an Outside verdict, and a zero-width range cannot
+	// reach one: SinglePoint is decided first. An earlier version documented a
+	// negative sentinel for that case and kept a report branch to print it; both
+	// were unreachable, so both are gone.
 	Distance float64 `json:"distance"`
 }
 
@@ -264,21 +292,22 @@ func Compare(captured features.Set, corpus map[string]features.Set) []Verdict {
 	return out
 }
 
-// distance expresses a miss as a multiple of the corpus range. A zero-width
-// range means the corpus has exactly one value for the feature, and any miss
-// against it is unbounded rather than infinite-by-arithmetic.
+// distance expresses a miss as a multiple of the corpus range. width is always
+// positive here — a zero-width range is decided as SinglePoint before any call.
 func distance(by, width float64) float64 {
-	if width <= 0 {
-		return -1
+	// Two decimals for the common case, but a miss smaller than half a percent
+	// of the corpus width rounds to zero, and "0x that range beyond it" reads as
+	// no miss at all. Returning a constant floor instead would conflate misses
+	// that differ by an order of magnitude — 0.001 and 0.009 of a range both
+	// became 0.01 — in the field whose stated purpose is that those are
+	// different findings. So add precision rather than a floor.
+	ratio := by / width
+	for _, places := range []float64{100, 1e4, 1e6, 1e8} {
+		if d := float64(int64(ratio*places+0.5)) / places; d != 0 {
+			return d
+		}
 	}
-	d := float64(int64(by/width*100+0.5)) / 100
-	if d == 0 {
-		// A miss under half a percent of the corpus width rounds to zero, and
-		// "0x that range beyond it" reads as no miss at all. Report the
-		// smallest value the rounding can express instead.
-		return 0.01
-	}
-	return d
+	return ratio
 }
 
 // Report renders the comparison for a human.
@@ -291,15 +320,8 @@ func Report(verdicts []Verdict, corpus map[string]features.Set) string {
 		switch v.Status {
 		case Outside:
 			outside++
-			r := ranges[v.Feature]
-			switch {
-			case v.Distance < 0:
-				fmt.Fprintf(&b, "> OUTSIDE   %-18s captured %-9.4g corpus covers only %g (%d scenarios)\n",
-					v.Feature, v.Captured, v.Min, r.Scenarios)
-			default:
-				fmt.Fprintf(&b, "> OUTSIDE   %-18s captured %-9.4g corpus %g..%g  (%.2gx that range beyond it)\n",
-					v.Feature, v.Captured, v.Min, v.Max, v.Distance)
-			}
+			fmt.Fprintf(&b, "> OUTSIDE   %-18s captured %-9.4g corpus %g..%g  (%.3gx that range beyond it)\n",
+				v.Feature, v.Captured, v.Min, v.Max, v.Distance)
 		case NotComputable:
 			blind++
 			fmt.Fprintf(&b, "  no data   %-18s not computable from this capture: %s\n", v.Feature, v.Reason)

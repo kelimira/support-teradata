@@ -73,8 +73,8 @@ func TestAPartialCorpusIsRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("a corpus with 1 of 3 scenario files loaded without error")
 	}
-	if !strings.Contains(err.Error(), "manifest lists 3") {
-		t.Errorf("the refusal does not say how many scenarios are missing: %v", err)
+	if !strings.Contains(err.Error(), "missing: [s1 s2]") {
+		t.Errorf("the refusal does not name the missing scenarios: %v", err)
 	}
 }
 
@@ -153,5 +153,43 @@ func TestABrokenScenarioFileIsRefused(t *testing.T) {
 		t.Fatal("a corpus with an unreadable scenario file loaded without error")
 	} else if !strings.Contains(err.Error(), "s1.ndjson") {
 		t.Errorf("the error does not name the file that failed: %v", err)
+	}
+}
+
+// The manifest match is by identity, not by count. A count matches when one
+// scenario has been renamed and another left behind, and that corpus loads clean
+// while silently changing a published range: removing ben-17-purge-throttled and
+// adding a stray file kept the count at 23 and moved modal_share's minimum from
+// 0.111 to 0.167.
+func TestACorpusWithTheRightCountButTheWrongScenariosIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeManifest(t, dir, 2) // lists s0, s1
+	writeScenario(t, dir, "s0")
+	writeScenario(t, dir, "zz-leftover-from-a-rename") // count is 2, identity is not
+
+	_, err := capture.LoadCorpusFeatures(dir)
+	if err == nil {
+		t.Fatal("a corpus with the right file count but the wrong scenarios loaded without error")
+	}
+	if !strings.Contains(err.Error(), "s1") || !strings.Contains(err.Error(), "zz-leftover-from-a-rename") {
+		t.Errorf("the refusal names neither the missing nor the unlisted scenario: %v", err)
+	}
+}
+
+// An extra scenario file that the manifest does not list is loaded into the
+// comparison and shifts every range it participates in, while the manifest's own
+// scenarios are all present. Nothing about the count reveals it.
+func TestAnUnlistedScenarioFileIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	writeManifest(t, dir, 1) // lists s0 only
+	writeScenario(t, dir, "s0")
+	writeScenario(t, dir, "zz-not-in-the-manifest")
+
+	_, err := capture.LoadCorpusFeatures(dir)
+	if err == nil {
+		t.Fatal("a corpus containing a scenario its manifest does not list loaded without error")
+	}
+	if !strings.Contains(err.Error(), "zz-not-in-the-manifest") {
+		t.Errorf("the refusal does not name the unlisted scenario: %v", err)
 	}
 }
