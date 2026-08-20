@@ -513,23 +513,46 @@ can be drawn through it. `make separation`.
 
 Five of the six risky pairs separate. Three results change the design.
 
-#### The unbatched purge and a mass deletion separate only on history
+#### CORRECTED: the unbatched purge and a mass deletion separate on proportion
 
-`ben-08` is a benign purge written inside a function, so it commits once.
-`mal-01` is destruction. They were built to be volumetrically identical, and
-every within-run feature agrees — including **prefix extent, which §6.4 expected
-to carry this pair**. They differ only in that one has four nights of history
-and the other has one event.
+**The earlier version of this section was wrong**, and it is left corrected
+rather than deleted because the mistake is instructive.
 
-The reason prefix extent fails is worth stating, because it generalises: **a job
-that only deletes never reveals how far its relation's keys actually reach**, so
-its deleted range looks like the whole table. The feature carries an
-`extent_observed` flag for exactly this, and it is false here.
+It concluded that `ben-08` and `mal-01` differ only on history, and that this was
+"the strongest argument that a new source's first week is a learning posture."
+An adversarial review found the reason that conclusion was reachable: **the
+feature set omitted proportion**, which this document calls the primary signal
+two sections earlier, and which the corpus builder had been recording table
+sizes for since the day it was written. Nothing read them.
 
-Consequence: **on a new source's first day these two are indistinguishable.**
-That is the cold-start problem, measured rather than predicted, and it is the
-strongest argument that a new source's first week is a learning posture rather
-than a detector pretending to knowledge it lacks.
+Measured with it present:
+
+| | proportion of table removed |
+|---|---|
+| `ben-08` benign unbatched purge | **0.40** |
+| `mal-01` mass deletion | **0.95** |
+
+Proportion separates them, and **it needs no history at all** — a table size is a
+catalog read, not a learned baseline. The conclusion was drawn from a
+measurement that excluded the one feature immune to the problem being measured.
+
+Two smaller claims in that section were also false: *"every within-run feature
+agrees"* (`key_density` differs 1.000 against 0.953, and `modal_size` 2000
+against 572, which the comparison did not even include), and the risky-pair
+rationale *"volumetrically identical by construction"* — 2,000 rows of 20,000
+against 572 of 600.
+
+**What survives.** Prefix extent still does not separate them, for the reason
+originally given: a job that only deletes never reveals how far its relation's
+keys reach. And cold start remains a real constraint for the history-dependent
+features. What does not survive is the claim that a first day is blind, because
+the primary signal works on it.
+
+**The general lesson, which is why this correction is kept in place:** a
+measurement that omits a feature reaches a conclusion about the feature set, not
+about the world — and it will read as a conclusion about the world unless the
+omission is stated. `ProportionKnown` now exists so that a missing denominator
+reports as unavailable rather than as zero.
 
 #### The erasure sweep and its mimic separate only on timing
 
@@ -545,6 +568,15 @@ shape, and cascade fan-out ratio does not rescue it.
 
 `mal-10b`, the per-relation sweep, separates cleanly — which is what makes the
 `mal-10a` result meaningful rather than a broken measurement.
+
+**One caveat found in review, and it weakens this result.** `ben-10`'s
+description says the requests arrive over four business days; the generated
+fixture actually spans nine hours of a single day. Both sides therefore report
+`distinct_days: 1`, so "they differ only in timing" holds partly because the
+fixture does not do what it says. Had the baseline genuinely spanned four days,
+`distinct_days` would separate the pair as well. The conclusion is directionally
+sound — pacing is free for an attacker — but the measurement supporting it is
+weaker than it reads, and the fixture needs fixing before it is cited again.
 
 #### Key features are not merely wrong on UUID keys, they are inapplicable
 
@@ -604,8 +636,30 @@ mal-06 evasion      vs the same one     [2/4]  relations=match shape=match
 
 It borrows exactly the two dimensions it was built to borrow, and fails the two
 it cannot: it ran once rather than nightly, and took 88% of the table rather
-than the declared ceiling. **Shaping activity like a declared job is not
-sufficient**, which is the property that makes declarations safe to accept.
+than the declared ceiling.
+
+**CORRECTED: that is not sufficient grounds for the claim it was used to make.**
+The original text concluded that "shaping activity like a declared job is not
+sufficient", but `mal-06` runs in a single night and therefore does not attempt
+the one change already established as free to an attacker: pacing. An attack
+spreading the identical destruction across the job's own cadence matches
+**every** stated dimension:
+
+```
+paced attack vs the same declaration  [4/4]  relations=match schedule=match
+                                             volume=match shape=match
+```
+
+So a declaration confers full credibility on total destruction if the attacker
+is patient. What remains true is narrower and still useful: **a declaration
+raises the cost of an evasion** — it must now be paced as well as shaped — and
+matching it is not free. What is not true is that matching a declaration is
+insufficient on its own.
+
+The design consequence follows directly and is the reason the per-dimension
+report exists: a declaration must never be the only thing standing between a run
+and a finding. Proportion is history-free and a paced attacker cannot hide from
+it, so a declared match must sit alongside it rather than override it.
 
 A related hazard, found by getting it wrong in the first draft of the test: an
 **inaccurate** declaration matches nothing, including the real job it describes.

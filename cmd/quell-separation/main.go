@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/kelimira/quell/internal/corpus"
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/features"
 )
@@ -88,6 +89,18 @@ func run(dir string) error {
 }
 
 func load(dir string) (map[string]features.Set, error) {
+	// The manifest has carried table sizes since the corpus was generated and
+	// nothing read them, which left proportion — the primary signal — out of
+	// every measurement made from this report.
+	manifest, err := corpus.LoadManifest(dir)
+	if err != nil {
+		return nil, fmt.Errorf("reading table sizes: %w", err)
+	}
+	tables := map[string]map[string]int{}
+	for _, e := range manifest.Scenarios {
+		tables[e.ScenarioID] = e.Tables
+	}
+
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -107,7 +120,7 @@ func load(dir string) (map[string]features.Set, error) {
 			return nil, fmt.Errorf("%s: %w", e.Name(), err)
 		}
 		id := e.Name()[:len(e.Name())-len(".ndjson")]
-		out[id] = features.Compute(envelopes)
+		out[id] = features.Compute(envelopes, tables[id])
 	}
 	return out, nil
 }

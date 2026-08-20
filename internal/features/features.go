@@ -23,6 +23,20 @@ import (
 type Set struct {
 	Transactions int `json:"transactions"`
 
+	// Proportion is the largest share of any single relation removed.
+	//
+	// The design calls this the primary signal and the ledger's own builder
+	// records table sizes for it, and it was nonetheless absent from the first
+	// feature set — which made a documented conclusion false. It needs a table
+	// size, which is a catalog read rather than a learned baseline, so unlike
+	// every history-dependent feature it is available on a source's first day.
+	Proportion float64 `json:"proportion"`
+
+	// ProportionKnown records whether any table size was supplied. Without one
+	// the feature is not zero, it is unavailable, and a consumer reading zero
+	// as "nothing much was removed" would have it exactly backwards.
+	ProportionKnown bool `json:"proportion_known"`
+
 	Deletes   int `json:"deletes"`
 	Inserts   int `json:"inserts"`
 	Updates   int `json:"updates"`
@@ -56,8 +70,14 @@ type Set struct {
 	// decoy rows cannot fake it.
 	RefillRatio float64 `json:"refill_ratio"`
 
-	// ExtentObserved records whether the relation's key space was ever seen
-	// through something other than a deletion.
+	// ExtentObserved records whether EVERY relation that was deleted from had
+	// its key space seen through something other than a deletion.
+	//
+	// It was previously a single flag set by any non-delete anywhere in the
+	// run, so one insert into an unrelated table made it true while the deleted
+	// relations remained unobserved. It exists to stop a consumer trusting a
+	// prefix extent of 1.0 that is an artefact of only ever having seen
+	// deletions, and in that form it did the opposite.
 	//
 	// Prefix extent compares the highest deleted key against the highest key
 	// known for the relation, and when a job only ever deletes, those are the
@@ -74,7 +94,11 @@ type Set struct {
 }
 
 // Compute derives the feature set from committed transactions.
-func Compute(envelopes []evidence.Envelope) Set {
+//
+// tables carries known row counts keyed "schema.table", and may be nil. A row
+// count without a denominator is not a signal, so proportion is reported as
+// unavailable rather than as zero when the denominator is missing.
+func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	var s Set
 	s.Transactions = len(envelopes)
 	if len(envelopes) == 0 {
@@ -85,6 +109,7 @@ func Compute(envelopes []evidence.Envelope) Set {
 	days := map[string]struct{}{}
 	deletedPerRelation := map[string]int{}
 	insertedPerRelation := map[string]int{}
+	truncatedPerRelation := map[string]bool{}
 
 	// Key extremes, per relation, so extent is measured against the relation's
 	// own key space rather than a global one.
@@ -93,7 +118,7 @@ func Compute(envelopes []evidence.Envelope) Set {
 	maxSeen := map[string]int64{}
 	sawNonNumeric := false
 	sawNumeric := false
-	extentObserved := false
+	nonDeleteKeys := map[string]struct{}{}
 
 	var sizes []int
 	var changes int
@@ -118,6 +143,7 @@ func Compute(envelopes []evidence.Envelope) Set {
 			case evidence.OpTruncate:
 				s.Truncates++
 				destructiveHere++
+				truncatedPerRelation[rel] = true
 			}
 
 			// Track the key space from every operation, so extent compares a
@@ -129,7 +155,7 @@ func Compute(envelopes []evidence.Envelope) Set {
 					maxSeen[rel] = k
 				}
 				if c.Operation != evidence.OpDelete {
-					extentObserved = true
+					nonDeleteKeys[rel] = struct{}{}
 				}
 				if c.Operation == evidence.OpDelete {
 					if cur, seen := minKey[rel]; !seen || k < cur {
@@ -165,13 +191,36 @@ func Compute(envelopes []evidence.Envelope) Set {
 	if s.NumericKeys {
 		s.PrefixExtent, s.KeyDensity = keyShape(minKey, maxKey, maxSeen, deletedPerRelation)
 	}
-	s.RefillRatio = refill(deletedPerRelation, insertedPerRelation)
-	s.ExtentObserved = extentObserved
+	s.RefillRatio = refill(deletedPerRelation, truncatedPerRelation, insertedPerRelation)
+	s.Proportion, s.ProportionKnown = proportion(deletedPerRelation, truncatedPerRelation, tables)
+
+	// Every deleted relation must have been observed some other way, or the
+	// extent of at least one of them is a deletion artefact.
+	s.ExtentObserved = len(deletedPerRelation) > 0
+	for rel := range deletedPerRelation {
+		if _, seen := nonDeleteKeys[rel]; !seen {
+			s.ExtentObserved = false
+			break
+		}
+	}
 	s.DistinctDays = len(days)
 	s.MedianGap = medianGap(envelopes)
 
-	first := envelopes[0].CommitTime.Time()
-	last := envelopes[len(envelopes)-1].CommitTime.Time()
+	// From the earliest and latest commit times rather than the first and last
+	// elements. Commit time governs ordering, and reading slice position made
+	// the feature a function of delivery sequence: a shuffled replay reported a
+	// negative span, silently, which contradicts this package's own claim to be
+	// a pure function of the evidence.
+	first, last := envelopes[0].CommitTime.Time(), envelopes[0].CommitTime.Time()
+	for _, e := range envelopes {
+		at := e.CommitTime.Time()
+		if at.Before(first) {
+			first = at
+		}
+		if at.After(last) {
+			last = at
+		}
+	}
 	s.SpanSeconds = round(last.Sub(first).Seconds())
 
 	return s
@@ -232,7 +281,18 @@ func keyShape(minKey, maxKey, maxSeen map[string]int64, deleted map[string]int) 
 //
 // A ratio rather than a presence: a handful of decoy rows inserted to imitate
 // a reload should not satisfy it.
-func refill(deleted, inserted map[string]int) float64 {
+//
+// Truncated relations are included, and their omission was the defect that
+// mattered most here: a truncate carries no row count, so a truncate-and-reload
+// contributed nothing to this feature and the canonical benign ETL job reported
+// exactly the same refill ratio as a truncate attack — zero, for both. Since
+// refill is the discriminator the design assigns to separate precisely those
+// two, the feature was blind in the one case it exists for.
+//
+// A truncated relation's "removed" count is unknowable from the stream, so any
+// refill at all counts as a full one. That is the honest reading: the stream
+// says the table was emptied and then filled.
+func refill(deleted map[string]int, truncated map[string]bool, inserted map[string]int) float64 {
 	var ratios []float64
 	for rel, d := range deleted {
 		if d == 0 {
@@ -240,7 +300,51 @@ func refill(deleted, inserted map[string]int) float64 {
 		}
 		ratios = append(ratios, float64(inserted[rel])/float64(d))
 	}
+	for rel := range truncated {
+		if _, alsoDeleted := deleted[rel]; alsoDeleted {
+			continue
+		}
+		if inserted[rel] > 0 {
+			ratios = append(ratios, 1)
+		} else {
+			ratios = append(ratios, 0)
+		}
+	}
 	return round(mean(ratios))
+}
+
+// proportion reports the largest share of any single relation removed.
+//
+// The maximum rather than the mean: an attack that takes one table entirely
+// while touching five others lightly is not nine percent destructive, and a
+// mean would report it that way.
+//
+// A truncated relation counts as all of it, which is what a truncate does.
+func proportion(deleted map[string]int, truncated map[string]bool, tables map[string]int) (float64, bool) {
+	if len(tables) == 0 {
+		return 0, false
+	}
+	worst, known := 0.0, false
+	for rel := range truncated {
+		if _, ok := tables[rel]; ok {
+			known = true
+			worst = 1
+		}
+	}
+	for rel, n := range deleted {
+		size, ok := tables[rel]
+		if !ok || size <= 0 {
+			continue
+		}
+		known = true
+		if share := float64(n) / float64(size); share > worst {
+			worst = share
+		}
+	}
+	if worst > 1 {
+		worst = 1
+	}
+	return round(worst), known
 }
 
 func numericKey(key map[string]*string) (int64, bool) {

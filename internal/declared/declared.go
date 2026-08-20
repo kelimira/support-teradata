@@ -39,7 +39,12 @@ type Job struct {
 	// RunsPerDay is roughly how often. Zero means unstated.
 	RunsPerDay int
 
-	// MaxRowsPerRun bounds what the job removes. Zero means unstated.
+	// MaxRowsPerRun bounds what the job removes in one run, where a run is one
+	// transaction — the same unit RunsPerDay counts.
+	//
+	// The two dimensions previously disagreed about what a run was: schedule
+	// counted transactions per day while volume divided total rows by days, so
+	// an accurate declaration was rejected by the very job it described.
 	MaxRowsPerRun int
 
 	// BatchSize is the modal transaction size when the job batches. Zero means
@@ -105,8 +110,7 @@ func Compare(job Job, f features.Set) Match {
 	// suddenly touches a table it never declared is exactly the case where a
 	// declaration should raise interest rather than lower it.
 	if len(job.Relations) > 0 {
-		declared := append([]string(nil), job.Relations...)
-		sort.Strings(declared)
+		declared := dedupe(job.Relations)
 		observed := strings.Join(f.Relations, ",")
 		want := strings.Join(declared, ",")
 		d := Dimension{
@@ -153,14 +157,14 @@ func Compare(job Job, f features.Set) Match {
 	// matches: a quiet night is not suspicious.
 	if job.MaxRowsPerRun > 0 {
 		perRun := f.Deletes
-		if f.DistinctDays > 1 {
-			perRun = f.Deletes / f.DistinctDays
+		if f.Transactions > 0 {
+			perRun = f.Deletes / f.Transactions
 		}
 		d := Dimension{
 			Name: "volume", Stated: true,
-			Observed: fmt.Sprintf("%d rows per run", perRun),
+			Observed: fmt.Sprintf("%d rows per transaction across %d", perRun, f.Transactions),
 			Declared: fmt.Sprintf("at most %d", job.MaxRowsPerRun),
-			Matched:  perRun <= job.MaxRowsPerRun,
+			Matched:  f.Transactions > 0 && perRun <= job.MaxRowsPerRun,
 		}
 		if !d.Matched {
 			d.Note = "removed more than the job was declared to remove"
@@ -185,6 +189,23 @@ func Compare(job Job, f features.Set) Match {
 	}
 
 	return m
+}
+
+// dedupe sorts and removes repeats. A duplicated relation is an onboarding
+// typo, and without this it made a declaration reject the job it described
+// while reporting that the job "touched fewer relations than declared".
+func dedupe(in []string) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func withinFactor(a, b, factor float64) bool {

@@ -68,6 +68,12 @@ func Separate(a, b Set, meta Pair) Separation {
 		d := Difference{Feature: name, A: fmt.Sprintf("%g", x), B: fmt.Sprintf("%g", y)}
 		if lo, hi := math.Min(x, y), math.Max(x, y); lo > 0 {
 			d.Ratio = float64(int64(hi/lo*100+0.5)) / 100
+		} else {
+			// A difference against zero is the strongest separation available,
+			// not the weakest. Leaving Ratio at zero sorted it last and then
+			// the report truncated it away, so the evidence a finding rested on
+			// was not displayed by the report that produced it.
+			d.Ratio = math.Inf(1)
 		}
 		out.Differences = append(out.Differences, d)
 	}
@@ -77,6 +83,9 @@ func Separate(a, b Set, meta Pair) Separation {
 		}
 	}
 
+	num("proportion", a.Proportion, b.Proportion)
+	str("proportion_known", fmt.Sprintf("%t", a.ProportionKnown), fmt.Sprintf("%t", b.ProportionKnown))
+	num("modal_size", float64(a.ModalSize), float64(b.ModalSize))
 	num("prefix_extent", a.PrefixExtent, b.PrefixExtent)
 	num("refill_ratio", a.RefillRatio, b.RefillRatio)
 	num("distinct_days", float64(a.DistinctDays), float64(b.DistinctDays))
@@ -120,6 +129,8 @@ func (s Set) Table() string {
 	row("modal_share", s.ModalShare)
 	row("distinct_sizes", s.DistinctSizes)
 	row("numeric_keys", s.NumericKeys)
+	row("proportion", s.Proportion)
+	row("proportion_known", s.ProportionKnown)
 	row("prefix_extent", s.PrefixExtent)
 	row("key_density", s.KeyDensity)
 	row("refill_ratio", s.RefillRatio)

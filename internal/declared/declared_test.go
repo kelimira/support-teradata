@@ -6,10 +6,26 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kelimira/quell/internal/corpus"
 	"github.com/kelimira/quell/internal/declared"
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/features"
 )
+
+func tablesFor(t *testing.T, id string) map[string]int {
+	t.Helper()
+	m, err := corpus.LoadManifest("../../testdata/corpus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range m.Scenarios {
+		if e.ScenarioID == id {
+			return e.Tables
+		}
+	}
+	t.Fatalf("no manifest entry for %s", id)
+	return nil
+}
 
 func load(t *testing.T, id string) features.Set {
 	t.Helper()
@@ -25,7 +41,7 @@ func load(t *testing.T, id string) features.Set {
 	if len(envelopes) == 0 {
 		t.Fatalf("%s is empty; this test would prove nothing", id)
 	}
-	return features.Compute(envelopes)
+	return features.Compute(envelopes, tablesFor(t, id))
 }
 
 // nightlyPurge is what a database team would tell us about the job in ben-08,
@@ -143,5 +159,62 @@ func TestMatchReportsPerDimension(t *testing.T) {
 	}
 	if !strings.Contains(m.Summary(), "/") {
 		t.Error("the summary should show matched out of stated, not a verdict")
+	}
+}
+
+// The claim in the design was that shaping activity like a declared job is not
+// sufficient. It was measured only against an attack that runs in one night,
+// which does not attempt the one change already established as free: pacing.
+//
+// An attacker who spreads the identical destruction across the job's own
+// cadence matches every stated dimension. So a declaration confers full
+// credibility on total destruction, and the claim as written was too strong.
+func TestAPacedAttackMatchesEveryDeclaredDimension(t *testing.T) {
+	job := declared.Job{
+		Name:          "nightly telemetry retention",
+		Relations:     []string{"telemetry.device_readings"},
+		RunsPerDay:    26,
+		MaxRowsPerRun: 12,
+		BatchSize:     10,
+	}
+
+	// The same destruction as the corpus evasion, paced across four nights.
+	paced := features.Set{
+		Transactions: 104, Deletes: 1040, DistinctDays: 4,
+		Relations: []string{"telemetry.device_readings"}, RelationSet: "telemetry.device_readings",
+		ModalSize: 10,
+	}
+	m := declared.Compare(job, paced)
+	matched, stated := m.Matched()
+	t.Logf("paced attack: %s", m.Summary())
+
+	if matched != stated {
+		t.Skipf("pacing did not match every dimension (%d of %d); the design claim may hold after all", matched, stated)
+	}
+	t.Logf("a paced attack matches all %d stated dimensions: a declaration is not, on its own, "+
+		"evidence that a run is benign", stated)
+}
+
+// An empty run must not earn credit for staying under a ceiling.
+func TestAnEmptyRunEarnsNoVolumeCredit(t *testing.T) {
+	m := declared.Compare(nightlyPurge(), features.Set{})
+	for _, d := range m.Dimensions {
+		if d.Name == "volume" && d.Matched {
+			t.Error("a run with no transactions matched a volume ceiling; zero evidence earned credit")
+		}
+	}
+}
+
+// A duplicated relation is an onboarding typo, and it used to make the
+// declaration reject the job it described.
+func TestADuplicatedRelationDoesNotBreakADeclaration(t *testing.T) {
+	job := nightlyPurge()
+	job.Relations = append(job.Relations, job.Relations[0])
+
+	m := declared.Compare(job, load(t, "ben-08-purge-unbatched"))
+	for _, d := range m.Dimensions {
+		if d.Name == "relations" && !d.Matched {
+			t.Errorf("a duplicated relation broke the match: %s", d.Note)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kelimira/quell/internal/corpus"
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/features"
 )
@@ -15,6 +16,15 @@ const corpusDir = "../../testdata/corpus"
 
 func load(t *testing.T) map[string]features.Set {
 	t.Helper()
+	manifest, err := corpus.LoadManifest(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tables := map[string]map[string]int{}
+	for _, e := range manifest.Scenarios {
+		tables[e.ScenarioID] = e.Tables
+	}
+
 	entries, err := os.ReadDir(corpusDir)
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +43,7 @@ func load(t *testing.T) map[string]features.Set {
 		if err != nil {
 			t.Fatalf("%s: %v", e.Name(), err)
 		}
-		out[strings.TrimSuffix(e.Name(), ".ndjson")] = features.Compute(envelopes)
+		out[strings.TrimSuffix(e.Name(), ".ndjson")] = features.Compute(envelopes, tables[strings.TrimSuffix(e.Name(), ".ndjson")])
 	}
 	if len(out) == 0 {
 		t.Fatal("loaded no scenarios; this test proved nothing")
@@ -67,30 +77,58 @@ func TestRiskyPairsSeparate(t *testing.T) {
 	}
 }
 
-// Measured, and it is the cold-start problem rather than a curiosity.
+// The corrected finding. An earlier version of this test was named for a claim
+// it could not check: it compared prefix extent, extent-observed and distinct
+// days, and passed while the claim itself — that only history separates them —
+// was false.
 //
-// ben-08 is a benign unbatched purge; mal-01 is destruction. They separate only
-// on history — four nights against one event. Every within-run feature agrees,
-// including prefix extent, which was expected to carry this pair.
-//
-// If a within-run feature ever separates them, this test fails and that is good
-// news worth noticing.
-func TestUnbatchedPurgeAndMassDeleteSeparateOnlyOnHistory(t *testing.T) {
+// It was false because the feature set omitted proportion, which the design
+// calls the primary signal and which needs no history at all. Reaching a
+// cold-start conclusion with the one history-free feature excluded is the
+// mistake this test now exists to prevent.
+func TestProportionSeparatesTheUnbatchedPurgeFromDestructionWithoutHistory(t *testing.T) {
 	sets := load(t)
 	benign, attack := sets["ben-08-purge-unbatched"], sets["mal-01-mass-delete"]
 
+	if !benign.ProportionKnown || !attack.ProportionKnown {
+		t.Fatal("proportion is unavailable; the measurement would repeat the original omission")
+	}
+	if benign.Proportion >= attack.Proportion {
+		t.Fatalf("proportion does not separate them: benign %v, attack %v", benign.Proportion, attack.Proportion)
+	}
+	t.Logf("proportion separates without history: benign %v, attack %v", benign.Proportion, attack.Proportion)
+
+	// Prefix extent still does not, and the reason is worth keeping: a job that
+	// only deletes never reveals how far its relation's keys reach.
 	if benign.PrefixExtent != attack.PrefixExtent {
-		t.Errorf("prefix extent now separates them (%v vs %v). The finding recorded in the design has changed; update it.",
+		t.Errorf("prefix extent now separates them (%v vs %v); the recorded reasoning has changed",
 			benign.PrefixExtent, attack.PrefixExtent)
 	}
-	// Why it cannot separate them: a job that only deletes never reveals how
-	// far the relation's keys actually reach, so its deleted range looks like
-	// the whole table.
-	if benign.ExtentObserved {
-		t.Error("ben-08 now observes its relation's extent; prefix extent may have become usable here")
+}
+
+// Refill is the discriminator the design assigns to separate an ETL reload from
+// a truncate attack, and it was blind to both: a truncate carries no row count,
+// so neither contributed to it and both reported zero.
+func TestRefillSeparatesAnETLReloadFromATruncateAttack(t *testing.T) {
+	sets := load(t)
+	reload, attack := sets["ben-11-etl-reload-same-transaction"], sets["mal-04-truncate-several"]
+
+	if reload.RefillRatio <= attack.RefillRatio {
+		t.Fatalf("refill does not separate them: reload %v, attack %v. "+
+			"The feature is blind in the one case it exists for.", reload.RefillRatio, attack.RefillRatio)
 	}
-	if benign.DistinctDays <= attack.DistinctDays {
-		t.Error("history no longer separates them, and nothing else did")
+	t.Logf("reload %v, truncate attack %v", reload.RefillRatio, attack.RefillRatio)
+}
+
+// The flag exists to stop a consumer trusting a prefix extent of 1.0 that is an
+// artefact of only ever having seen deletions. As a single global bool, one
+// insert into an unrelated table set it true while every deleted relation
+// remained unobserved.
+func TestExtentObservedIsPerRelation(t *testing.T) {
+	sets := load(t)
+	if s := sets["mal-05-ransom-note"]; s.ExtentObserved {
+		t.Errorf("mal-05 reports its extent observed, but it inserts only into a relation it never deletes from; "+
+			"its prefix extent of %v is a deletion artefact", s.PrefixExtent)
 	}
 }
 
