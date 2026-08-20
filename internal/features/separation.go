@@ -36,10 +36,15 @@ var RiskyPairs = []Pair{
 
 // Difference is one feature on which two scenarios differ.
 type Difference struct {
-	Feature string  `json:"feature"`
-	A       string  `json:"a"`
-	B       string  `json:"b"`
-	Ratio   float64 `json:"ratio,omitempty"`
+	Feature string `json:"feature"`
+	A       string `json:"a"`
+	B       string `json:"b"`
+	// Ratio is the larger value over the smaller. AgainstZero is separate
+	// because a difference against zero has no finite ratio, and encoding an
+	// infinity here would make the whole report unmarshallable — the struct
+	// carries json tags and is one consumer away from being emitted.
+	Ratio       float64 `json:"ratio,omitempty"`
+	AgainstZero bool    `json:"against_zero,omitempty"`
 }
 
 // Separation is the comparison of one pair.
@@ -71,9 +76,8 @@ func Separate(a, b Set, meta Pair) Separation {
 		} else {
 			// A difference against zero is the strongest separation available,
 			// not the weakest. Leaving Ratio at zero sorted it last and then
-			// the report truncated it away, so the evidence a finding rested on
-			// was not displayed by the report that produced it.
-			d.Ratio = math.Inf(1)
+			// the report truncated it away.
+			d.AgainstZero = true
 		}
 		out.Differences = append(out.Differences, d)
 	}
@@ -85,6 +89,7 @@ func Separate(a, b Set, meta Pair) Separation {
 
 	num("proportion", a.Proportion, b.Proportion)
 	str("proportion_known", fmt.Sprintf("%t", a.ProportionKnown), fmt.Sprintf("%t", b.ProportionKnown))
+	str("refill_after_truncate", fmt.Sprintf("%t", a.RefillAfterTruncate), fmt.Sprintf("%t", b.RefillAfterTruncate))
 	num("modal_size", float64(a.ModalSize), float64(b.ModalSize))
 	num("prefix_extent", a.PrefixExtent, b.PrefixExtent)
 	num("refill_ratio", a.RefillRatio, b.RefillRatio)
@@ -104,10 +109,14 @@ func Separate(a, b Set, meta Pair) Separation {
 	// Ordered by ratio so the strongest signal reads first, with a stable tie
 	// break: the report is an artifact and must not depend on sort instability.
 	sort.SliceStable(out.Differences, func(i, j int) bool {
-		if out.Differences[i].Ratio != out.Differences[j].Ratio {
-			return out.Differences[i].Ratio > out.Differences[j].Ratio
+		a, b := out.Differences[i], out.Differences[j]
+		if a.AgainstZero != b.AgainstZero {
+			return a.AgainstZero
 		}
-		return out.Differences[i].Feature < out.Differences[j].Feature
+		if a.Ratio != b.Ratio {
+			return a.Ratio > b.Ratio
+		}
+		return a.Feature < b.Feature
 	})
 
 	out.Separates = len(out.Differences) > 0
@@ -134,6 +143,10 @@ func (s Set) Table() string {
 	row("prefix_extent", s.PrefixExtent)
 	row("key_density", s.KeyDensity)
 	row("refill_ratio", s.RefillRatio)
+	row("refill_after_truncate", s.RefillAfterTruncate)
+	row("extent_observed", s.ExtentObserved)
+	row("median_gap", s.MedianGap)
+	row("relation_set", s.RelationSet)
 	row("distinct_days", s.DistinctDays)
 	row("span_seconds", s.SpanSeconds)
 	return b.String()

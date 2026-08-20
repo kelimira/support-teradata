@@ -23,7 +23,14 @@ import (
 type Set struct {
 	Transactions int `json:"transactions"`
 
-	// Proportion is the largest share of any single relation removed.
+	// Proportion is the largest share of any single relation removed, over the
+	// window of transactions supplied.
+	//
+	// The denominator is history-free — a table size is a catalog read — but
+	// the numerator is not: the same nightly job measured over ten nights
+	// reports ten times what it reports over one. A proportion is a statement
+	// about a window, and comparing two of them is only meaningful when the
+	// windows match.
 	//
 	// The design calls this the primary signal and the ledger's own builder
 	// records table sizes for it, and it was nonetheless absent from the first
@@ -65,10 +72,23 @@ type Set struct {
 	PrefixExtent float64 `json:"prefix_extent"`
 	KeyDensity   float64 `json:"key_density"`
 
-	// Refill. An ETL reload empties a relation and puts it back; destruction
-	// does not. Measured as a ratio rather than a presence, so a handful of
-	// decoy rows cannot fake it.
+	// RefillRatio is how much of what was DELETED came back, per relation. A
+	// true ratio: a handful of decoy rows scores near zero against a large
+	// deletion.
 	RefillRatio float64 `json:"refill_ratio"`
+
+	// RefillAfterTruncate is presence, not a ratio, and is separate for that
+	// reason.
+	//
+	// A truncate carries no row count, so there is no denominator and no honest
+	// ratio to compute. Folding it into RefillRatio made three single-row
+	// decoy inserts score identically to a five-thousand-row reload, while the
+	// field's own comment still promised that decoys could not fake it. Keeping
+	// it separate makes the weakness visible instead of hiding it inside a
+	// number that looks stronger than it is.
+	//
+	// It is evadable by one row per relation. Weigh it accordingly.
+	RefillAfterTruncate bool `json:"refill_after_truncate"`
 
 	// ExtentObserved records whether EVERY relation that was deleted from had
 	// its key space seen through something other than a deletion.
@@ -191,7 +211,8 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	if s.NumericKeys {
 		s.PrefixExtent, s.KeyDensity = keyShape(minKey, maxKey, maxSeen, deletedPerRelation)
 	}
-	s.RefillRatio = refill(deletedPerRelation, truncatedPerRelation, insertedPerRelation)
+	s.RefillRatio = refill(deletedPerRelation, insertedPerRelation)
+	s.RefillAfterTruncate = refillAfterTruncate(truncatedPerRelation, insertedPerRelation)
 	s.Proportion, s.ProportionKnown = proportion(deletedPerRelation, truncatedPerRelation, tables)
 
 	// Every deleted relation must have been observed some other way, or the
@@ -292,7 +313,7 @@ func keyShape(minKey, maxKey, maxSeen map[string]int64, deleted map[string]int) 
 // A truncated relation's "removed" count is unknowable from the stream, so any
 // refill at all counts as a full one. That is the honest reading: the stream
 // says the table was emptied and then filled.
-func refill(deleted map[string]int, truncated map[string]bool, inserted map[string]int) float64 {
+func refill(deleted, inserted map[string]int) float64 {
 	var ratios []float64
 	for rel, d := range deleted {
 		if d == 0 {
@@ -300,17 +321,22 @@ func refill(deleted map[string]int, truncated map[string]bool, inserted map[stri
 		}
 		ratios = append(ratios, float64(inserted[rel])/float64(d))
 	}
+	return round(mean(ratios))
+}
+
+// refillAfterTruncate reports whether every truncated relation was written to
+// again. Presence, because a truncate carries no row count and there is nothing
+// honest to divide by.
+func refillAfterTruncate(truncated map[string]bool, inserted map[string]int) bool {
+	if len(truncated) == 0 {
+		return false
+	}
 	for rel := range truncated {
-		if _, alsoDeleted := deleted[rel]; alsoDeleted {
-			continue
-		}
-		if inserted[rel] > 0 {
-			ratios = append(ratios, 1)
-		} else {
-			ratios = append(ratios, 0)
+		if inserted[rel] == 0 {
+			return false
 		}
 	}
-	return round(mean(ratios))
+	return true
 }
 
 // proportion reports the largest share of any single relation removed.
@@ -374,9 +400,24 @@ func medianGap(envelopes []evidence.Envelope) float64 {
 	if len(envelopes) < 2 {
 		return 0
 	}
-	gaps := make([]float64, 0, len(envelopes)-1)
-	for i := 1; i < len(envelopes); i++ {
-		gaps = append(gaps, envelopes[i].CommitTime.Time().Sub(envelopes[i-1].CommitTime.Time()).Seconds())
+
+	// Sort the commit times before differencing them.
+	//
+	// A previous change fixed exactly this defect in SpanSeconds and claimed in
+	// its commit message to have fixed it here too. It had not, and half a fix
+	// is worse than none, because the message became the record that it was
+	// handled. Reading slice position made a shuffled replay report a NEGATIVE
+	// median gap, silently — and this feature is the top-ranked difference in
+	// two of the pairs the design draws conclusions from.
+	times := make([]float64, len(envelopes))
+	for i, e := range envelopes {
+		times[i] = float64(e.CommitTime.Time().UnixNano())
+	}
+	sort.Float64s(times)
+
+	gaps := make([]float64, 0, len(times)-1)
+	for i := 1; i < len(times); i++ {
+		gaps = append(gaps, (times[i]-times[i-1])/1e9)
 	}
 	sort.Float64s(gaps)
 	return round(gaps[len(gaps)/2])

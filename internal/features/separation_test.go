@@ -113,11 +113,16 @@ func TestRefillSeparatesAnETLReloadFromATruncateAttack(t *testing.T) {
 	sets := load(t)
 	reload, attack := sets["ben-11-etl-reload-same-transaction"], sets["mal-04-truncate-several"]
 
-	if reload.RefillRatio <= attack.RefillRatio {
-		t.Fatalf("refill does not separate them: reload %v, attack %v. "+
-			"The feature is blind in the one case it exists for.", reload.RefillRatio, attack.RefillRatio)
+	// The separation lives in the presence field, because a truncate carries no
+	// row count and there is no honest ratio to compute. Folding it into the
+	// ratio made three decoy rows score like a five-thousand-row reload.
+	if !reload.RefillAfterTruncate {
+		t.Error("the ETL reload does not register as refilled after truncate")
 	}
-	t.Logf("reload %v, truncate attack %v", reload.RefillRatio, attack.RefillRatio)
+	if attack.RefillAfterTruncate {
+		t.Error("the truncate attack registers as refilled; it inserts nothing")
+	}
+	t.Logf("reload refill_after_truncate=%v, attack=%v", reload.RefillAfterTruncate, attack.RefillAfterTruncate)
 }
 
 // The flag exists to stop a consumer trusting a prefix extent of 1.0 that is an
@@ -186,4 +191,60 @@ func TestComputeIsDeterministic(t *testing.T) {
 			t.Errorf("%s produced different features on a second pass", id)
 		}
 	}
+}
+
+// The structural gap that let a claimed fix ship unfixed: nothing asserted that
+// Compute is invariant under permutation, so a feature reading slice position
+// rather than commit time passed every test.
+//
+// TestComputeIsDeterministic re-reads the same files in the same order and
+// proves only that the code is not randomised. This proves the property the
+// package actually claims.
+func TestComputeIsInvariantUnderPermutation(t *testing.T) {
+	manifest, err := corpus.LoadManifest(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tables := map[string]map[string]int{}
+	for _, e := range manifest.Scenarios {
+		tables[e.ScenarioID] = e.Tables
+	}
+
+	checked := 0
+	for _, entry := range manifest.Scenarios {
+		f, err := os.Open(filepath.Join(corpusDir, entry.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		envelopes, err := evidence.ReadNDJSON(f)
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(envelopes) < 3 {
+			continue
+		}
+		checked++
+
+		inOrder := features.Compute(envelopes, tables[entry.ScenarioID])
+
+		// A deterministic shuffle: reverse, then interleave. Delivery order is
+		// an accident of transport; commit time is the contract.
+		shuffled := make([]evidence.Envelope, 0, len(envelopes))
+		for i := len(envelopes) - 1; i >= 0; i-- {
+			shuffled = append(shuffled, envelopes[i])
+		}
+		for i := 0; i+1 < len(shuffled); i += 2 {
+			shuffled[i], shuffled[i+1] = shuffled[i+1], shuffled[i]
+		}
+
+		if got := features.Compute(shuffled, tables[entry.ScenarioID]); !reflect.DeepEqual(inOrder, got) {
+			t.Errorf("%s: features changed under permutation\n  in order: span=%v median_gap=%v\n  shuffled: span=%v median_gap=%v",
+				entry.ScenarioID, inOrder.SpanSeconds, inOrder.MedianGap, got.SpanSeconds, got.MedianGap)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("permuted no scenarios; this test proved nothing")
+	}
+	t.Logf("checked %d scenarios under permutation", checked)
 }

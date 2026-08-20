@@ -517,6 +517,23 @@ whole-key-range for a scattered benign sweep; density reports nearly one for
 both a purge and a full deletion. This was found by generating the corpus and
 measuring it, before any discriminator existed to be wrong.
 
+#### Refill is two features, because one of them cannot be a ratio
+
+A deletion has a denominator, so how much came back is a genuine ratio and a
+handful of decoy rows scores near zero against it. A **truncate carries no row
+count**, so there is nothing honest to divide by.
+
+An earlier fix folded the truncate case into the ratio by scoring any refill as
+a full one. That made three single-row decoy inserts score identically to a
+five-thousand-row reload, while the field's own comment still promised decoys
+could not fake it.
+
+They are now separate: `refill_ratio` for deletions, and `refill_after_truncate`
+as a boolean that says outright it is presence rather than proportion and is
+**evadable by one row per relation**. Keeping the weakness in its own field makes
+it visible to whatever weighs it, instead of hiding it inside a number that looks
+stronger than it is.
+
 #### Tenant correlation: what it would have needed
 
 The earlier design listed tenant correlation as the discriminator separating a GDPR
@@ -564,8 +581,17 @@ Measured with it present:
 | `ben-08` benign unbatched purge | **0.40** |
 | `mal-01` mass deletion | **0.95** |
 
-Proportion separates them, and **it needs no history at all** — a table size is a
-catalog read, not a learned baseline. The conclusion was drawn from a
+Proportion separates them, and the denominator needs no history at all — a table
+size is a catalog read, not a learned baseline.
+
+**With one qualification the corrected section also missed.** The denominator is
+history-free; the numerator is not. `ben-08`'s 0.40 is four nights of a nightly
+job measured together, and per night it is 0.10. Ten nights of the same benign
+job would report 1.0 — **above** `mal-01`'s 0.95, inverting the separation. A
+proportion is a statement about a window, and comparing two of them is only
+meaningful when the windows match. The fix is to compare per-run rather than
+per-file; until that exists this number should be read as what it is, a
+measurement over the corpus's chosen window. The conclusion was drawn from a
 measurement that excluded the one feature immune to the problem being measured.
 
 Two smaller claims in that section were also false: *"every within-run feature
@@ -662,15 +688,27 @@ and key direction:
 
 ```
 ben-06 real purge   vs its declaration  [4/4]
-mal-06 evasion      vs the same one     [2/4]  relations=match shape=match
-                                               schedule=DIFFERS volume=DIFFERS
+mal-06 evasion      vs the same one     [3/4]  relations=match shape=match
+                                               volume=match     schedule=DIFFERS
 ```
 
-It borrows exactly the two dimensions it was built to borrow, and fails the two
-it cannot: it ran once rather than nightly, and took 88% of the table rather
-than the declared ceiling.
+**This block previously read `[2/4]`, and the commit that changed the behaviour
+left the number standing.** Correcting the volume dimension — it had been
+dividing rows by days while the schedule dimension counted per transaction —
+flipped `mal-06` from failing volume to matching it: 2,992 deletes across 300
+transactions is about nine per transaction against a declared ceiling of 1,200.
+The paragraph beneath was rewritten and the measurement above it was not, which
+is the same failure that correction was written to fix, one section over.
 
-**CORRECTED: that is not sufficient grounds for the claim it was used to make.**
+The original text also mis-stated the mechanism: the volume dimension never
+compared table share, so "took 88% of the table" described `proportion`, a
+different feature entirely.
+
+So the evasion fails on **one** dimension rather than two, and that one is
+schedule — it ran once rather than nightly. A thinner margin than the original
+claimed, which makes what follows stronger rather than weaker.
+
+**And that margin does not survive a patient attacker.**
 The original text concluded that "shaping activity like a declared job is not
 sufficient", but `mal-06` runs in a single night and therefore does not attempt
 the one change already established as free to an attacker: pacing. An attack

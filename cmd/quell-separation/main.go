@@ -65,15 +65,18 @@ func run(dir string) error {
 			inseparable++
 		}
 		fmt.Printf("  %s\n  vs %s\n    %s\n    %s\n", p.A, p.B, p.Why, status)
-		for i, d := range sep.Differences {
-			if i >= 4 {
-				fmt.Printf("      ... and %d more\n", len(sep.Differences)-4)
-				break
-			}
-			if d.Ratio > 0 {
-				fmt.Printf("      %-18s %s vs %s  (%.2gx)\n", d.Feature, d.A, d.B, d.Ratio)
+		// Print every difference. The previous version showed four and hid the
+		// rest, and after proportion was added it ranked sixth — so the report
+		// cited as evidence for a finding did not display the feature that
+		// finding rested on. Truncating an artifact by rank is how the thing
+		// you were not looking at stays unseen.
+		for _, d := range sep.Differences {
+			if d.AgainstZero {
+				fmt.Printf("      %-22s %s vs %s  (against zero)\n", d.Feature, d.A, d.B)
+			} else if d.Ratio > 0 {
+				fmt.Printf("      %-22s %s vs %s  (%.2gx)\n", d.Feature, d.A, d.B, d.Ratio)
 			} else {
-				fmt.Printf("      %-18s %s vs %s\n", d.Feature, d.A, d.B)
+				fmt.Printf("      %-22s %s vs %s\n", d.Feature, d.A, d.B)
 			}
 		}
 		fmt.Println()
