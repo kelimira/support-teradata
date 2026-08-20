@@ -64,6 +64,16 @@ type Set struct {
 
 	Relations []string `json:"relations"`
 
+	// Destroyed is the per-relation breakdown, which is what a finding reports.
+	//
+	// Aggregates over a window are how a finding ends up making claims that are
+	// simply wrong: summing deleted rows with truncated relations produced "4
+	// rows removed" for four relations holding 8,580, and a single window-level
+	// proportion says nothing about which table it belongs to. The design's
+	// Finding schema (§6.6) specifies a per-table array for this reason and the
+	// first implementation shipped without one.
+	Destroyed []RelationDestruction `json:"destroyed"`
+
 	// DestroyedRelations is the relations that actually lost rows, as opposed to
 	// Relations, which is every relation the window touched at all. A finding
 	// that reports the second as the first names the attacker's own ransom-note
@@ -151,6 +161,31 @@ type Set struct {
 	DistinctDays int     `json:"distinct_days"`
 	SpanSeconds  float64 `json:"span_seconds"`
 	MedianGap    float64 `json:"median_gap_seconds"`
+}
+
+// RelationDestruction is what happened to one relation.
+type RelationDestruction struct {
+	Relation string `json:"relation"`
+
+	RowsDeleted int  `json:"rows_deleted"`
+	Truncated   bool `json:"truncated"`
+
+	// TableSize is the denominator, and SizeKnown says whether there was one. A
+	// zero size with SizeKnown false is an unresolved denominator, not an empty
+	// table, and the two must never be collapsed: a stream carries no catalog, so
+	// the unresolved case is the common one.
+	TableSize int  `json:"table_size"`
+	SizeKnown bool `json:"size_known"`
+
+	// Proportion is meaningful only when SizeKnown. A truncate removes every row
+	// but carries no count, so its proportion is 1 when the size is known and
+	// undefined otherwise.
+	Proportion float64 `json:"proportion"`
+
+	// Refilled reports whether this relation was repopulated after its own
+	// destruction. Per-relation, because a reload of one relation says nothing
+	// about another — a window-level answer let a decoy INSERT veto a finding.
+	Refilled bool `json:"refilled"`
 }
 
 // Compute derives the feature set from committed transactions.
@@ -309,6 +344,33 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	}
 	sort.Strings(s.DestroyedRelations)
 	s.UnrefilledRelations = unrefilled(deletedPerRelation, truncatedPerRelation, insertedAfterDestruction)
+
+	unrefilledSet := map[string]bool{}
+	for _, rel := range s.UnrefilledRelations {
+		unrefilledSet[rel] = true
+	}
+	for _, rel := range s.DestroyedRelations {
+		d := RelationDestruction{
+			Relation:    rel,
+			RowsDeleted: deletedPerRelation[rel],
+			Truncated:   truncatedPerRelation[rel],
+			Refilled:    !unrefilledSet[rel],
+		}
+		if size, ok := tables[rel]; ok && size > 0 {
+			d.TableSize, d.SizeKnown = size, true
+			switch {
+			case d.Truncated:
+				// A truncate removes everything and carries no row count.
+				d.Proportion = 1
+			default:
+				d.Proportion = round(float64(d.RowsDeleted) / float64(size))
+				if d.Proportion > 1 {
+					d.Proportion = 1
+				}
+			}
+		}
+		s.Destroyed = append(s.Destroyed, d)
+	}
 	s.Proportion, s.ProportionKnown, s.ProportionCoverage = proportion(deletedPerRelation, truncatedPerRelation, tables)
 
 	// Every deleted relation must have been observed some other way, or the

@@ -18,6 +18,8 @@
 package rules
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"sort"
 
@@ -82,10 +84,36 @@ type Check struct {
 	Detail     string `json:"detail,omitempty"`
 }
 
+// RulesetVersion and FeatureVersion identify what produced a verdict.
+//
+// A finding is meant to be defensible months later, and "the rule said so" is
+// only defensible if which rule can be established. Bump RulesetVersion when a
+// verdict could change for input that did not; bump FeatureVersion when a feature
+// value could.
+const (
+	RulesetVersion = "1"
+	FeatureVersion = "1"
+)
+
 // Finding is the versioned output of the rule stage.
 type Finding struct {
+	// FindingID is derived from the evidence, never random and never a clock, so
+	// that replaying the same window produces the same identifier. A finding
+	// whose id changes on replay cannot be deduplicated or cross-referenced.
+	FindingID string `json:"finding_id"`
+
+	RulesetVersion string `json:"ruleset_version"`
+	FeatureVersion string `json:"feature_version"`
+
+	SourceID string `json:"source_id,omitempty"`
+
 	Verdict  Verdict  `json:"verdict"`
 	Severity Severity `json:"severity"`
+
+	// Tables is the per-relation breakdown the design's Finding schema specifies.
+	// It is the answer to "how much of WHICH table", which no window-level
+	// aggregate can give.
+	Tables []features.RelationDestruction `json:"tables"`
 
 	// The evidence, carried whether or not a finding was produced, because the
 	// recovery boundary is consumed independently of detection.
@@ -102,7 +130,13 @@ type Finding struct {
 	// truncates four relations holding 8,580 rows and the summed field reported
 	// "4 rows removed", a 2,145x understatement of the field the recovery
 	// boundary is consumed from.
-	RowsDeleted        int `json:"rows_deleted"`
+	RowsDeleted int `json:"rows_deleted"`
+
+	// RelationsTruncated counts distinct RELATIONS, not truncate operations.
+	// features.Set.Truncates is the operation count, and a reload that truncates
+	// one table six times has Truncates == 6 — printing that as "6 relations
+	// truncated" is the same wrong-units error as summing truncates with rows,
+	// one level down.
 	RelationsTruncated int `json:"relations_truncated"`
 
 	Proportion      float64 `json:"proportion"`
@@ -123,15 +157,51 @@ type Finding struct {
 	Explanation string `json:"explanation"`
 }
 
+// WithIdentity stamps the finding with its source and a derived id.
+//
+// The id is a hash of what the finding says, not of when it was made: the same
+// window replayed must produce the same id, or deduplication and cross-reference
+// both break. sourceID is included because the same shape of destruction on two
+// databases is two findings.
+func (f Finding) WithIdentity(sourceID string) Finding {
+	f.SourceID = sourceID
+
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00", RulesetVersion, FeatureVersion, sourceID, f.Verdict)
+	for _, t := range f.Tables {
+		fmt.Fprintf(h, "%s\x00%d\x00%t\x00%d\x00%t\x00", t.Relation, t.RowsDeleted, t.Truncated, t.TableSize, t.SizeKnown)
+	}
+	f.FindingID = hex.EncodeToString(h.Sum(nil))[:16]
+	return f
+}
+
+func plural(n int, noun string) string {
+	if n == 1 {
+		return fmt.Sprintf("1 %s", noun)
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
+}
+
+// truncatedRelations counts distinct relations truncated, not truncate calls.
+func truncatedRelations(f features.Set) int {
+	n := 0
+	for _, d := range f.Destroyed {
+		if d.Truncated {
+			n++
+		}
+	}
+	return n
+}
+
 // Destruction renders what was destroyed without summing incommensurable units.
 func (f Finding) Destruction() string {
 	switch {
 	case f.RowsDeleted > 0 && f.RelationsTruncated > 0:
-		return fmt.Sprintf("%d rows deleted and %d relation(s) truncated", f.RowsDeleted, f.RelationsTruncated)
+		return fmt.Sprintf("%d rows deleted, and %s truncated", f.RowsDeleted, plural(f.RelationsTruncated, "relation"))
 	case f.RelationsTruncated > 0:
-		return fmt.Sprintf("%d relation(s) truncated", f.RelationsTruncated)
+		return fmt.Sprintf("%s truncated", plural(f.RelationsTruncated, "relation"))
 	default:
-		return fmt.Sprintf("%d rows deleted", f.RowsDeleted)
+		return fmt.Sprintf("%s deleted", plural(f.RowsDeleted, "row"))
 	}
 }
 
@@ -200,13 +270,15 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 		Relations:          f.DestroyedRelations,
 		RelationsTouched:   f.Relations,
 		RowsDeleted:        f.Deletes,
-		RelationsTruncated: f.Truncates,
+		RelationsTruncated: truncatedRelations(f),
 		Proportion:         f.Proportion,
 		ProportionKnown:    f.ProportionKnown,
 		Severity:           SeverityNone,
 	}
 
 	out.ProportionCoverage = f.ProportionCoverage
+	out.Tables = f.Destroyed
+	out.RulesetVersion, out.FeatureVersion = RulesetVersion, FeatureVersion
 
 	if f.Deletes == 0 && f.Truncates == 0 {
 		if len(collapses) > 0 {
@@ -243,8 +315,8 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	// severity none".
 	if suppressors := out.SuppressedBy(); len(suppressors) > 0 && len(f.UnrefilledRelations) == 0 {
 		out.Verdict = VerdictSuppressed
-		out.Explanation = fmt.Sprintf("%s across %d relation(s), and every one of them was repopulated: %v",
-			out.Destruction(), len(f.DestroyedRelations), suppressors)
+		out.Explanation = fmt.Sprintf("%s, and every relation destroyed was repopulated: %v",
+			out.Destruction(), suppressors)
 		return out
 	}
 
@@ -262,8 +334,8 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	// enrichment. So its absence is a first-class outcome, never a zero.
 	if !f.ProportionKnown {
 		out.Verdict = VerdictUndecidable
-		out.Explanation = fmt.Sprintf("%s across %d relation(s), but %.0f%% of the destroyed relations had no known size, so the proportion of each table removed is unknown",
-			out.Destruction(), len(f.DestroyedRelations), (1-f.ProportionCoverage)*100)
+		out.Explanation = fmt.Sprintf("%s, but %.0f%% of the destroyed relations had no known size, so the proportion of each table removed is unknown",
+			out.Destruction(), (1-f.ProportionCoverage)*100)
 		return out
 	}
 

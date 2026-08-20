@@ -1047,6 +1047,32 @@ Finding
 considered retention, reload and erasure — and why each was ruled out — is what
 earns trust after the first false positive. It is also a free test oracle.
 
+**Built**, as `cmd/quell`: evidence on stdin, a finding on stdout as a report or
+as JSON. Present today: `finding_id`, `ruleset_version`, `feature_version`,
+`source_id`, the per-table array, and `discrimination` with every
+`benign_patterns_checked` entry. Absent and deferred with a reason: `boundary`
+(no estimator is wired, and the fixture that would grade one is broken — #59,
+#60), `evidence_ids` (needs ledger integration), `actor` (M3, needs a live
+connection to sample), `candidate_recovery_point` (M4).
+
+**The per-table array is the part that had to exist rather than being deferred.**
+A window-level aggregate cannot answer "how much of *which* table", and trying to
+made the shipped finding say things that were false: summing deleted rows with
+truncated relations reported "4 rows removed" for four relations holding 8,580,
+and counting truncate *operations* as relations reported "6 relations truncated"
+for six truncates of one table. Both were caught by review rather than by a test,
+and both are impossible to express once the breakdown is per-relation.
+
+The finding id is a hash of what the finding says, never of when it was made, so
+replaying the same evidence produces the same id. A finding whose identity changes
+on replay cannot be deduplicated or cross-referenced, which would undo the point
+of having one.
+
+Exit status carries the verdict — 2 for a finding, 3 for undecidable or a gap, 1
+for a failure to run — so a cron or CI job can act without parsing. An undecidable
+verdict and a crash deliberately do not share a code: one means the evidence was
+incomplete, the other means the tool was.
+
 ### 6.7 Concurrency
 
 Stated as a constraint, because getting it wrong is the one unrecoverable mistake

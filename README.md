@@ -107,6 +107,10 @@ See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and §6.4.
 ## Getting started
 
 ```bash
+# report on recorded evidence -- the product's output surface
+go run ./cmd/quell -source db-prod-01 -sizes sizes.json < evidence.ndjson
+go run ./cmd/quell -json -sizes sizes.json < evidence.ndjson   # for a machine
+
 make check          # docs checks + test + test-race, the gate CI runs
 make test           # unit and property tests
 make corpus         # replay the fixture corpus, emit a results table

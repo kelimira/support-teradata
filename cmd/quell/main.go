@@ -1,0 +1,142 @@
+// Command quell runs the pipeline over recorded evidence and reports what it
+// found.
+//
+// This is the product's output surface: envelopes in, a finding out, as JSON for
+// a machine or a report for a person. The design's §2 table says the MVP output
+// is "JSON plus a CLI report" and nothing emitted a finding at all until this
+// existed — the rule stage was exercised only by its own tests.
+//
+// It reads recorded evidence rather than a live database on purpose. M1 and M2
+// need no connection, and keeping the decision path free of one means the whole
+// product is reproducible from a file: the same NDJSON in gives the same finding
+// id out, which is what makes a finding defensible months later.
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+
+	"github.com/kelimira/quell/internal/enrich"
+	"github.com/kelimira/quell/internal/evidence"
+	"github.com/kelimira/quell/internal/features"
+	"github.com/kelimira/quell/internal/rules"
+)
+
+func main() {
+	source := flag.String("source", "", "source id to stamp on the finding")
+	sizesPath := flag.String("sizes", "", "JSON object of {\"schema.table\": rows} sampled BEFORE the window")
+	afterPath := flag.String("sizes-after", "", "JSON object of table sizes sampled AFTER the window; enables reporting destruction the stream could not witness")
+	asJSON := flag.Bool("json", false, "emit the finding as JSON instead of a report")
+	threshold := flag.Float64("proportion-threshold", rules.DefaultConfig().ProportionThreshold,
+		"proportion of a relation at or above which destruction is reported")
+	flag.Parse()
+
+	envelopes, err := evidence.ReadNDJSON(os.Stdin)
+	if err != nil {
+		fail("reading evidence: %v", err)
+	}
+	if len(envelopes) == 0 {
+		// Not an error to report as "nothing happened": a run over no evidence
+		// establishes nothing, and saying "no finding" would be a claim.
+		fail("the input held no transactions; a verdict over nothing is not a verdict")
+	}
+
+	sizes := readSizes(*sizesPath)
+	f := features.Compute(envelopes, sizes)
+
+	var collapses []enrich.Delta
+	if *afterPath != "" {
+		if sizes == nil {
+			fail("-sizes-after needs -sizes: a collapse is a comparison, and there is nothing to compare against")
+		}
+		collapses = enrich.Collapses(enrich.Compare(
+			snapshot(sizes, 1), snapshot(readSizes(*afterPath), 2), removedPerRelation(envelopes, sizes)))
+	}
+
+	finding := rules.EvaluateWithEnrichment(f, collapses, rules.Config{ProportionThreshold: *threshold}).
+		WithIdentity(*source)
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(finding); err != nil {
+			fail("%v", err)
+		}
+	} else {
+		fmt.Print(rules.Report(finding))
+	}
+
+	// Exit status carries the verdict, so a CI job or a cron can act on it
+	// without parsing. Deliberately NOT "nonzero means error": an undecidable
+	// verdict and a crash are different things and must not share a code.
+	switch finding.Verdict {
+	case rules.VerdictFinding:
+		os.Exit(2)
+	case rules.VerdictObservationWithGap, rules.VerdictUndecidable:
+		os.Exit(3)
+	}
+}
+
+// readSizes loads a table-size map, refusing an unreadable one rather than
+// proceeding with no denominator. Silently continuing would turn every
+// proportion into "unknown" and look like a property of the data.
+func readSizes(path string) map[string]int {
+	if path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		fail("reading table sizes: %v", err)
+	}
+	var out map[string]int
+	if err := json.Unmarshal(b, &out); err != nil {
+		fail("table sizes in %s: %v", path, err)
+	}
+	if len(out) == 0 {
+		fail("table sizes in %s are empty; a file that supplies no denominator is worse than none, because it looks like one", path)
+	}
+	return out
+}
+
+func snapshot(sizes map[string]int, seq int64) enrich.Snapshot {
+	rows := make(map[string]int64, len(sizes))
+	for rel, n := range sizes {
+		rows[rel] = int64(n)
+	}
+	return enrich.Snapshot{Rows: rows, Sequence: seq}
+}
+
+// removedPerRelation counts what the stream actually said was removed.
+//
+// A truncate carries no row count in the replication stream, so the relation's
+// before-size stands in: a truncate removes everything. Passing zero instead
+// would make a fully explained truncate-and-reload look like a silent collapse,
+// which is the one conclusion this whole path exists to avoid drawing wrongly.
+func removedPerRelation(envelopes []evidence.Envelope, before map[string]int) map[string]int64 {
+	out := map[string]int64{}
+	truncated := map[string]bool{}
+	for _, e := range envelopes {
+		for _, c := range e.Changes {
+			rel := c.Schema + "." + c.Table
+			switch c.Operation {
+			case evidence.OpDelete:
+				out[rel]++
+			case evidence.OpTruncate:
+				truncated[rel] = true
+			}
+		}
+	}
+	for rel := range truncated {
+		if n, ok := before[rel]; ok {
+			out[rel] = int64(n)
+		}
+	}
+	return out
+}
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "quell: "+format+"\n", args...)
+	os.Exit(1)
+}

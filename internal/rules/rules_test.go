@@ -274,7 +274,13 @@ func TestTruncatedRelationsAreNotCountedAsRows(t *testing.T) {
 		Relations:           []string{"a.one", "b.two", "c.three", "d.four"},
 		DestroyedRelations:  []string{"a.one", "b.two", "c.three", "d.four"},
 		UnrefilledRelations: []string{"a.one", "b.two", "c.three", "d.four"},
-		Proportion:          1.0, ProportionKnown: true, ProportionCoverage: 1,
+		Destroyed: []features.RelationDestruction{
+			{Relation: "a.one", Truncated: true, TableSize: 5000, SizeKnown: true, Proportion: 1},
+			{Relation: "b.two", Truncated: true, TableSize: 2400, SizeKnown: true, Proportion: 1},
+			{Relation: "c.three", Truncated: true, TableSize: 600, SizeKnown: true, Proportion: 1},
+			{Relation: "d.four", Truncated: true, TableSize: 580, SizeKnown: true, Proportion: 1},
+		},
+		Proportion: 1.0, ProportionKnown: true, ProportionCoverage: 1,
 	}
 
 	f := rules.Evaluate(truncs, rules.DefaultConfig())
@@ -287,7 +293,7 @@ func TestTruncatedRelationsAreNotCountedAsRows(t *testing.T) {
 	if strings.Contains(f.Explanation, "4 rows") {
 		t.Errorf("the explanation reports truncated relations as a row count: %q", f.Explanation)
 	}
-	if !strings.Contains(f.Explanation, "4 relation(s) truncated") {
+	if !strings.Contains(f.Explanation, "4 relations truncated") {
 		t.Errorf("the explanation does not say what was truncated: %q", f.Explanation)
 	}
 }
@@ -370,5 +376,29 @@ func TestObservedDestructionIsNotDowngradedByACollapse(t *testing.T) {
 	f := rules.EvaluateWithEnrichment(destructive(), collapses, rules.DefaultConfig())
 	if f.Verdict != rules.VerdictFinding {
 		t.Errorf("verdict is %q; observed destruction must still be graded on itself", f.Verdict)
+	}
+}
+
+// features.Set.Truncates counts truncate OPERATIONS. A reload that truncates one
+// table six times has Truncates == 6, and reporting "6 relations truncated" is
+// the same wrong-units error as summing truncates with rows, one level down.
+// Measured on ben-11 before the fix: "6 relation(s) truncated across 1 relation(s)".
+func TestTruncateOperationsAreNotCountedAsRelations(t *testing.T) {
+	repeated := features.Set{
+		Truncates: 6, DistinctSizes: 1,
+		Relations:          []string{"analytics.dim_product"},
+		DestroyedRelations: []string{"analytics.dim_product"},
+		Destroyed: []features.RelationDestruction{
+			{Relation: "analytics.dim_product", Truncated: true, TableSize: 840, SizeKnown: true, Proportion: 1},
+		},
+		Proportion: 1.0, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(repeated, rules.DefaultConfig())
+	if f.RelationsTruncated != 1 {
+		t.Errorf("relations_truncated is %d for six truncates of one relation, expected 1", f.RelationsTruncated)
+	}
+	if strings.Contains(f.Explanation, "6 relation") {
+		t.Errorf("the explanation reports truncate operations as relations: %q", f.Explanation)
 	}
 }
