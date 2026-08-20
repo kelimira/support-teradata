@@ -1,6 +1,8 @@
 package evidence
 
 import (
+	"bytes"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -262,5 +264,87 @@ func validDelete() Change {
 	return Change{
 		Seq: 0, Operation: OpDelete, Schema: "public", Table: "orders",
 		Key: map[string]*string{"id": strPtr("1")},
+	}
+}
+
+// --- line limit -----------------------------------------------------------
+
+// bigEnvelope builds a transaction with many changes, which is what a mass
+// deletion actually looks like on the wire.
+func bigEnvelope(changes int) Envelope {
+	e := base(0x100, "2026-08-19T14:00:00.000000Z")
+	e.Changes = make([]Change, changes)
+	for i := range e.Changes {
+		id := strconv.Itoa(i)
+		e.Changes[i] = Change{
+			Seq: i, Operation: OpDelete, Schema: "public", Table: "orders",
+			Key: map[string]*string{"id": &id},
+		}
+	}
+	return e
+}
+
+// A file that was written but cannot be read back is evidence lost after the
+// fact. The scanner error path was untested before, which made it one careless
+// edit away from silent truncation.
+func TestOversizeTransactionIsAnActionableError(t *testing.T) {
+	line, err := Marshal(bigEnvelope(2000))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	limit := len(line) / 2
+	_, err = ReadNDJSON(bytes.NewReader(append(line, '\n')), WithMaxLineBytes(limit))
+	if err == nil {
+		t.Fatal("an oversize transaction was read without complaint")
+	}
+	for _, want := range []string{"line 1", strconv.Itoa(limit), "WithMaxLineBytes"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error should mention %q so it is actionable, got: %v", want, err)
+		}
+	}
+}
+
+// The same transaction must read back once the limit allows it, or the limit is
+// hiding a different defect.
+func TestLargeTransactionRoundTripsWithinTheLimit(t *testing.T) {
+	original := bigEnvelope(2000)
+	line, err := Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ReadNDJSON(bytes.NewReader(append(line, '\n')), WithMaxLineBytes(len(line)*2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("read %d envelopes, expected 1", len(got))
+	}
+	if n := len(got[0].Changes); n != 2000 {
+		t.Errorf("read %d changes, expected 2000", n)
+	}
+	again, err := Marshal(got[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(line, again) {
+		t.Error("a large transaction did not round trip byte-identically")
+	}
+}
+
+// The default has to be large enough for the event this product exists to
+// record. If it is not, the product cannot replay its own flagship case.
+func TestDefaultLimitHoldsARealisticMassDeletion(t *testing.T) {
+	line, err := Marshal(bigEnvelope(100_000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(line) > DefaultMaxLineBytes {
+		t.Fatalf("a 100,000 row deletion is %d bytes, past the %d byte default; "+
+			"the default cannot hold a realistic mass deletion", len(line), DefaultMaxLineBytes)
+	}
+	if _, err := ReadNDJSON(bytes.NewReader(append(line, '\n'))); err != nil {
+		t.Fatalf("a 100,000 row deletion did not read back at the default limit: %v", err)
 	}
 }

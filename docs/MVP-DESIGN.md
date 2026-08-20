@@ -280,6 +280,19 @@ off, sorted map keys, and a fixed-width microsecond timestamp layout.
 instant would serialize two different ways. Byte-stable replay is the fitness
 function for the whole pipeline (§8.1), and it starts here.
 
+**One transaction per line, and the line limit is a memory bound.** An envelope
+is a whole committed transaction held as a single value, and decoded it costs
+several times its wire size. `DefaultMaxLineBytes` is 64 MiB, which holds roughly
+730,000 row-changes — measured at about 92 bytes per single-column-key deletion,
+so a 100,000 row deletion is 8.7 MiB. It is configurable, and exceeding it is an
+error naming the line and the limit, never a truncation.
+
+Removing the bound would be worse than a low one: an unbounded reader turns a
+corrupt file with no newline into an out-of-memory crash rather than an error.
+For transactions genuinely beyond any sane cap, the answer is **streaming decode
+of in-progress transactions** (PostgreSQL 14+), which belongs with a live source
+at M3 — not a larger buffer.
+
 Golden fixtures live in `testdata/envelopes/` and are generated rather than
 hand-typed, so their bytes are canonical by construction: `make fixtures`.
 
