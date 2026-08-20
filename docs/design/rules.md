@@ -72,6 +72,14 @@ for a failure to run — so a cron or CI job can act without parsing. An undecid
 verdict and a crash deliberately do not share a code: one means the evidence was
 incomplete, the other means the tool was.
 
+That contract is now pinned by `cmd/quell/main_test.go`, which drives the compiled
+binary: the four codes and that they stay four *different* numbers, that a gap
+forces 3 whatever the destruction verdict alongside a control proving the same
+window exits 0 without one, that a finding outranks a gap at 2, the refusals and
+their stated reasons, and that a refusal leaves stdout empty. The file also states
+what it does **not** pin, and why, because a coverage figure invites the reader to
+assume the largest possible scope.
+
 ### 6.8 M2's exit gate, measured
 
 The rule stage exists (`internal/rules`) and grades itself against the whole

@@ -1,0 +1,979 @@
+// Tests for the product's only output surface.
+//
+// They drive a COMPILED BINARY rather than calling functions, because the three
+// things most worth pinning here are not visible from inside the process: the
+// exit status, which is what a cron or a CI job acts on without parsing; the
+// stdout/stderr split, which is what makes the output pipeable; and the refusals,
+// which call os.Exit and cannot be observed any other way.
+//
+// `go run .` is deliberately not used, unlike cmd/quell-capture's precedent: it
+// writes "exit status 3" to stderr on any non-zero exit, which would contaminate
+// every stderr assertion below with text the real binary never emits.
+//
+// COVERAGE. An exec-driven suite reports 0.0% under `go test -cover`, because the
+// statements execute in a subprocess. To measure the binary instead of the test
+// process:
+//
+//	mkdir -p /tmp/quellcov
+//	QUELL_COVERDIR=/tmp/quellcov go test ./cmd/quell
+//	go tool covdata percent -i=/tmp/quellcov
+//
+// The variable is our own rather than GOCOVERDIR, which the toolchain sets for
+// its own purposes: opting in explicitly keeps the two from writing into one
+// another's directory.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kelimira/quell/internal/evidence"
+	"github.com/kelimira/quell/internal/rules"
+)
+
+var binary string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "quell-cli-test")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "temp dir: %v\n", err)
+		os.Exit(1)
+	}
+	defer os.RemoveAll(dir)
+
+	binary = filepath.Join(dir, "quell")
+	args := []string{"build", "-o", binary}
+	if os.Getenv("QUELL_COVERDIR") != "" {
+		args = append(args, "-cover", "-coverpkg=github.com/kelimira/quell/cmd/quell")
+	}
+	args = append(args, ".")
+
+	build := exec.Command("go", args...)
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "building quell: %v\n", err)
+		os.Exit(1)
+	}
+
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// WITHOUT THIS TEST THE WHOLE FILE GOES STALE, SILENTLY.
+//
+// Measured on go1.26.2: edit cmd/quell/main.go so that the suite genuinely fails,
+// and `go test ./cmd/quell` still answers `ok (cached)` from a cleared cache,
+// while `go test -count=1` fails on the same tree. A syntax error IS caught, so
+// the package is compiled — it is the cached RESULT that is served for a binary
+// that no longer matches. `make test` runs plain `go test ./...`, so the
+// consequence is a gate reporting green on a CLI it never ran. That is the
+// failure class this repository already names twice: a check that never runs is
+// indistinguishable from a check that passes.
+//
+// The repair is to make the dependency visible to the toolchain. `go test`
+// records the files a test process opens and hashes them into the cache key, so
+// reading the sources here is enough — and the dependency is real, since the
+// suite compiles a binary out of exactly these bytes.
+//
+// IT MUST BE A TEST RATHER THAN PART OF TestMain. The recorder is installed by
+// testing.M.Run, so anything read before it — TestMain's own build step included
+// — is invisible. That was the first attempt and it changed nothing.
+func TestTheTestCacheSeesTheCommandSource(t *testing.T) {
+	sources, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("listing package sources: %v", err)
+	}
+	read := 0
+	for _, src := range sources {
+		if strings.HasSuffix(src, "_test.go") {
+			continue
+		}
+		if _, err := os.ReadFile(src); err != nil {
+			t.Fatalf("reading %s: %v", src, err)
+		}
+		read++
+	}
+	// The positive control. If the working directory ever stops being the package
+	// directory the glob returns nothing, every source goes undeclared, and the
+	// staleness returns with no symptom at all.
+	if read == 0 {
+		t.Fatal("no non-test sources were read; a change to the CLI would not invalidate the cached result")
+	}
+}
+
+// result is deliberately three separate fields. Merging the two streams is the
+// mistake this file exists to prevent, and a helper that merged them could not
+// prove they were separate.
+type result struct {
+	stdout string
+	stderr string
+	exit   int
+}
+
+func run(t *testing.T, stdin string, args ...string) result {
+	t.Helper()
+	cmd := exec.Command(binary, args...)
+	cmd.Stdin = strings.NewReader(stdin)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if dir := os.Getenv("QUELL_COVERDIR"); dir != "" {
+		cmd.Env = append(os.Environ(), "GOCOVERDIR="+dir)
+	}
+
+	err := cmd.Run()
+	r := result{stdout: out.String(), stderr: errb.String()}
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		r.exit = 0
+	case errors.As(err, &ee):
+		r.exit = ee.ExitCode()
+	default:
+		t.Fatalf("running quell %v: %v", args, err)
+	}
+	return r
+}
+
+// --- evidence construction -------------------------------------------------
+//
+// Built through internal/evidence rather than typed as JSON so the fixtures are
+// canonical by construction and cannot drift from the wire format the CLI reads.
+
+func split(rel string) (string, string) {
+	i := strings.Index(rel, ".")
+	return rel[:i], rel[i+1:]
+}
+
+func change(seq int, op evidence.Operation, rel string, key int) evidence.Change {
+	schema, table := split(rel)
+	c := evidence.Change{Seq: seq, Operation: op, Schema: schema, Table: table}
+	if op != evidence.OpTruncate {
+		id := fmt.Sprintf("%d", key)
+		c.Key = map[string]*string{"id": &id}
+	}
+	return c
+}
+
+// rows builds n changes of one operation against one relation, with distinct
+// keys. Invariant 10: a row can only be deleted once, so keys never repeat.
+func rows(op evidence.Operation, rel string, n, firstKey int) []evidence.Change {
+	out := make([]evidence.Change, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, change(i+1, op, rel, firstKey+i))
+	}
+	return out
+}
+
+func tx(ordinal uint64, changes ...evidence.Change) evidence.Envelope {
+	return evidence.Envelope{
+		SchemaVersion:  evidence.SchemaVersion,
+		SourceID:       "test",
+		SourceType:     evidence.SourcePostgreSQL,
+		Lineage:        "1",
+		TransactionRef: fmt.Sprintf("%d", 900+ordinal),
+		Begin:          evidence.Position{Raw: fmt.Sprintf("0/%d", ordinal*2-1), Ordinal: ordinal*2 - 1},
+		Commit:         evidence.Position{Raw: fmt.Sprintf("0/%d", ordinal*2), Ordinal: ordinal * 2},
+		CommitTime: evidence.NewTimestamp(
+			time.Date(2026, 8, 20, 12, 0, int(ordinal), 0, time.UTC)),
+		Changes: changes,
+	}
+}
+
+func ndjson(t *testing.T, envelopes ...evidence.Envelope) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := evidence.WriteNDJSON(&buf, envelopes); err != nil {
+		t.Fatalf("writing evidence: %v", err)
+	}
+	return buf.String()
+}
+
+// deletes is the commonest shape: one transaction removing n rows of one
+// relation. It takes no *testing.T because marshalling a well-formed envelope
+// cannot fail, and a panic here is a broken test rather than a failed assertion.
+func deletes(n int, rel string) string {
+	var buf bytes.Buffer
+	if err := evidence.WriteNDJSON(&buf, []evidence.Envelope{tx(1, rows(evidence.OpDelete, rel, n, 1)...)}); err != nil {
+		panic(err)
+	}
+	return buf.String()
+}
+
+func sizesFile(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sizes.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("writing sizes file: %v", err)
+	}
+	return path
+}
+
+// --- 1. the exit-status contract -------------------------------------------
+//
+// Four codes, four meanings, and they must stay distinct: an undecidable verdict
+// and a crash sharing a code would tell a cron that incomplete evidence is a bug
+// in the tool. Each case below names the verdict it is pinning, so a change to
+// the mapping fails with the reason rather than with a number.
+
+func TestExitStatusCarriesTheVerdict(t *testing.T) {
+	// A relation of 3 rows losing 2 is 66.7%, above the 60% default.
+	finding := deletes(2, "public.orders")
+	small := sizesFile(t, `{"public.orders":3}`)
+	large := sizesFile(t, `{"public.orders":100}`)
+
+	// Deleted then repopulated at ratio 1.0: the refill discriminator explains it.
+	reload := ndjson(t,
+		tx(1, rows(evidence.OpDelete, "public.orders", 10, 1)...),
+		tx(2, rows(evidence.OpInsert, "public.orders", 10, 500)...))
+
+	cases := []struct {
+		name    string
+		stdin   string
+		args    []string
+		exit    int
+		verdict string
+	}{
+		{"a finding is 2", finding, []string{"-sizes", small}, 2, "FINDING"},
+		{"an undecidable verdict is 3", finding, nil, 3, "UNDECIDABLE"},
+		{"below threshold is 0", finding, []string{"-sizes", large}, 0, "below threshold"},
+		{"suppressed is 0", reload, []string{"-sizes", large}, 0, "explained"},
+		{"nothing destroyed is 0", ndjson(t, tx(1, change(1, evidence.OpInsert, "public.notes", 1))), nil, 0, "nothing destroyed"},
+		{"a failure to run is 1", "not json\n", nil, 1, ""},
+	}
+
+	seen := map[int]bool{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, tc.stdin, tc.args...)
+			if r.exit != tc.exit {
+				t.Fatalf("exit %d, want %d\nstdout:\n%s\nstderr:\n%s", r.exit, tc.exit, r.stdout, r.stderr)
+			}
+			if tc.verdict != "" && !strings.Contains(r.stdout, tc.verdict) {
+				t.Errorf("the report does not say %q:\n%s", tc.verdict, r.stdout)
+			}
+		})
+		seen[tc.exit] = true
+	}
+
+	// The codes must be four DIFFERENT numbers. A mapping that collapsed two of
+	// them would still pass every case above if the cases were written to match.
+	for _, code := range []int{0, 1, 2, 3} {
+		if !seen[code] {
+			t.Errorf("exit %d is never produced by any case; the contract claims four distinct codes", code)
+		}
+	}
+}
+
+// A GAP FORCES EXIT 3 WHATEVER THE DESTRUCTION VERDICT.
+//
+// This was recently wrong, and the failure is silent in the worst way: gaps used
+// to be consulted only when the window carried no destruction at all, so one
+// ordinary delete beside a dropped partition returned exit 0 — telling a cron
+// there is nothing to look at about a table that lost every row.
+//
+// Both arms are checked, and each carries its own control: the SAME evidence and
+// the SAME before-sizes without `-sizes-after` must exit 0. Without the control
+// the test would pass on a binary that exited 3 unconditionally.
+func TestAGapForcesExitThreeWhateverTheDestructionVerdict(t *testing.T) {
+	before := sizesFile(t, `{"public.orders":100,"public.archive":1000}`)
+	after := sizesFile(t, `{"public.orders":100,"public.archive":0}`)
+
+	reload := ndjson(t,
+		tx(1, rows(evidence.OpDelete, "public.orders", 10, 1)...),
+		tx(2, rows(evidence.OpInsert, "public.orders", 10, 500)...))
+
+	cases := []struct {
+		name    string
+		stdin   string
+		verdict string
+	}{
+		{"below threshold plus a gap", deletes(2, "public.orders"), "below threshold"},
+		{"suppressed plus a gap", reload, "explained"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			control := run(t, tc.stdin, "-sizes", before)
+			if control.exit != 0 {
+				t.Fatalf("control exited %d, so the test below proves nothing:\n%s", control.exit, control.stdout)
+			}
+
+			r := run(t, tc.stdin, "-sizes", before, "-sizes-after", after)
+			if r.exit != 3 {
+				t.Errorf("exit %d with a 1000-row silent collapse in the window, want 3\n%s", r.exit, r.stdout)
+			}
+			// The verdict itself is unchanged: the gap is carried ALONGSIDE it,
+			// not instead of it. A binary that promoted every gap to
+			// observation_with_gap would also exit 3 and would be wrong.
+			if !strings.Contains(r.stdout, tc.verdict) {
+				t.Errorf("the destruction verdict changed; expected %q:\n%s", tc.verdict, r.stdout)
+			}
+			if !strings.Contains(r.stdout, "public.archive") {
+				t.Errorf("the gap is not reported at all:\n%s", r.stdout)
+			}
+		})
+	}
+}
+
+// A finding outranks a gap: 2, not 3. Pinned because the switch reads as though
+// the gap arm might win, and because "the worse of the two" is the only ordering
+// that lets a cron act on the highest code it sees.
+func TestAFindingWithAGapStillExitsTwo(t *testing.T) {
+	before := sizesFile(t, `{"public.orders":3,"public.archive":1000}`)
+	after := sizesFile(t, `{"public.orders":1,"public.archive":0}`)
+
+	r := run(t, deletes(2, "public.orders"), "-sizes", before, "-sizes-after", after)
+	if r.exit != 2 {
+		t.Errorf("exit %d, want 2: a finding outranks the gap beside it\n%s", r.exit, r.stdout)
+	}
+	if !strings.Contains(r.stdout, "SEPARATELY") {
+		t.Errorf("the finding does not carry the gap alongside it:\n%s", r.stdout)
+	}
+}
+
+// Every refusal writes to stderr and leaves stdout EMPTY. A consumer piping
+// stdout into a JSON parser must get nothing rather than half a document.
+func TestRefusalsLeaveStdoutEmpty(t *testing.T) {
+	cases := []struct {
+		name  string
+		stdin string
+		args  []string
+	}{
+		{"no evidence", "", nil},
+		{"malformed evidence", "not json\n", nil},
+		{"unreadable sizes", deletes(1, "public.orders"), []string{"-sizes", "/nonexistent/sizes.json"}},
+		{"sizes-after without sizes", deletes(1, "public.orders"), []string{"-sizes-after", "/nonexistent/after.json"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, args := range [][]string{tc.args, append([]string{"-json"}, tc.args...)} {
+				r := run(t, tc.stdin, args...)
+				if r.exit != 1 {
+					t.Errorf("%v: exit %d, want 1", args, r.exit)
+				}
+				if r.stdout != "" {
+					t.Errorf("%v: stdout is not empty on a refusal:\n%s", args, r.stdout)
+				}
+				if !strings.HasPrefix(r.stderr, "quell: ") {
+					t.Errorf("%v: stderr does not name the tool: %q", args, r.stderr)
+				}
+			}
+		})
+	}
+}
+
+// --- 2. readSizes ----------------------------------------------------------
+
+func TestReadSizesRefusesWhatCannotBeADenominator(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		says string
+	}{
+		{"malformed json", "not json", "table sizes in"},
+		{"a json array", "[]", "cannot unmarshal array"},
+		{"a wrong value type", `{"public.orders":"100"}`, "cannot unmarshal string"},
+		// The empty-object refusal has a stated reason and the reason is the
+		// point: proceeding would turn every proportion into "unknown" and make
+		// that look like a property of the data rather than of the invocation.
+		{"an empty object", "{}", "worse than none, because it looks like one"},
+		// `null` unmarshals into a nil map, which is len 0. It must land on the
+		// same refusal rather than being treated as "no -sizes given at all".
+		{"json null", "null", "worse than none, because it looks like one"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := sizesFile(t, tc.body)
+			r := run(t, deletes(2, "public.orders"), "-sizes", path)
+			if r.exit != 1 {
+				t.Fatalf("exit %d, want 1\nstdout:\n%s", r.exit, r.stdout)
+			}
+			if !strings.Contains(r.stderr, tc.says) {
+				t.Errorf("stderr does not say %q:\n%s", tc.says, r.stderr)
+			}
+			// Naming the file is what makes the error actionable when a wrapper
+			// script passes the wrong path.
+			if !strings.Contains(r.stderr, path) {
+				t.Errorf("the error does not name the file:\n%s", r.stderr)
+			}
+		})
+	}
+}
+
+// A missing file is refused rather than silently treated as "no sizes supplied".
+// Silently continuing is the same failure the empty-object refusal describes, and
+// it is likelier: a typo'd path from a wrapper script.
+func TestReadSizesRefusesAMissingFile(t *testing.T) {
+	for _, flag := range []string{"-sizes", "-sizes-after"} {
+		args := []string{flag, "/nonexistent/sizes.json"}
+		if flag == "-sizes-after" {
+			// -sizes-after is only reached once -sizes is present.
+			args = append([]string{"-sizes", sizesFile(t, `{"public.orders":100}`)}, args...)
+		}
+		r := run(t, deletes(2, "public.orders"), args...)
+		if r.exit != 1 {
+			t.Errorf("%s: exit %d, want 1\n%s", flag, r.exit, r.stdout)
+		}
+		if !strings.Contains(r.stderr, "reading table sizes") {
+			t.Errorf("%s: stderr does not say the file could not be read:\n%s", flag, r.stderr)
+		}
+	}
+}
+
+// A SIZES FILE OF ZEROES IS ACCEPTED. THIS PINS A DEFECT, NOT A CONTRACT.
+//
+// The empty-object refusal exists because "a file that supplies no denominator is
+// worse than none, because it looks like one". A file of zeroes is exactly that
+// file: it passes the len() > 0 test, supplies no usable denominator, and every
+// proportion downstream reads "unknown". The refusal is written against the
+// SHAPE of the map rather than against its MEANING.
+//
+// It degrades safely today only because internal/features guards with `size > 0`
+// — the CLI itself does not. Pinned so that teaching readSizes to refuse a
+// non-positive size is a deliberate act that updates this test, rather than a
+// change nothing notices. See the negative-size case below, where the same hole
+// does NOT degrade safely.
+func TestASizesFileOfZeroesIsAcceptedAndOnlyDegradesToUndecidable(t *testing.T) {
+	path := sizesFile(t, `{"public.orders":0}`)
+	r := run(t, deletes(2, "public.orders"), "-sizes", path)
+
+	if r.exit != 3 {
+		t.Fatalf("exit %d, want 3 (undecidable)\nstdout:\n%s\nstderr:\n%s", r.exit, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "UNDECIDABLE") {
+		t.Errorf("a zero denominator did not produce an undecidable verdict:\n%s", r.stdout)
+	}
+	if !strings.Contains(r.stdout, "unknown") {
+		t.Errorf("a zero size is not reported as an unknown table size:\n%s", r.stdout)
+	}
+}
+
+// A NEGATIVE SIZE FABRICATES A GAP LARGER THAN THE TABLE. THIS PINS A DEFECT.
+//
+// readSizes accepts a negative row count without complaint, and unlike the
+// features path — which guards with `size > 0` — the enrichment path copies the
+// value straight into a snapshot. The result, measured: a 100-row relation with
+// an after-size of -1000 is reported as having lost 1,100 rows, "1100.0% of the
+// relation", with exit 3. That is the product's most serious sentence ("data left
+// with no event to explain it") produced entirely by arithmetic on an impossible
+// input.
+//
+// A row count below zero is not a number a catalog can produce, so the fix is a
+// refusal in readSizes with a stated reason, exactly as for the empty object.
+// WHEN THAT LANDS, THIS TEST MUST BE REPLACED by one asserting exit 1 — it is
+// here so the repair is deliberate, and so the defect cannot be quietly widened
+// in the meantime.
+func TestANegativeSizeFabricatesAGapLargerThanTheRelation(t *testing.T) {
+	before := sizesFile(t, `{"public.orders":100}`)
+	after := sizesFile(t, `{"public.orders":-1000}`)
+	quiet := ndjson(t, tx(1, change(1, evidence.OpInsert, "public.notes", 1)))
+
+	r := run(t, quiet, "-sizes", before, "-sizes-after", after)
+	if r.exit != 3 {
+		t.Fatalf("exit %d; the defect this pins may have been fixed — if so, replace this test\nstdout:\n%s\nstderr:\n%s",
+			r.exit, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "1100 row(s)") {
+		t.Errorf("the fabricated gap is not the one measured; re-check before changing this test:\n%s", r.stdout)
+	}
+	if !strings.Contains(r.stdout, "1100.0% of the relation") {
+		t.Errorf("expected the impossible percentage that gives the defect away:\n%s", r.stdout)
+	}
+}
+
+// --- 3. removedPerRelation -------------------------------------------------
+
+// THE TRUNCATE SUBSTITUTION, WITH ITS CONTROL.
+//
+// A truncate carries no row count in the replication stream, so removedPerRelation
+// substitutes the relation's before-size: a truncate removes everything. Without
+// the substitution a fully explained truncate-and-drop-to-zero looks like a silent
+// collapse — the one conclusion this whole path exists to avoid drawing wrongly.
+//
+// The control is what makes this a test rather than an observation: the SAME size
+// change with a stream that carried no truncate MUST report the gap. Delete the
+// substitution loop from removedPerRelation and the first half fails; delete the
+// gap machinery and the second half fails.
+func TestATruncateSubstitutesTheBeforeSizeSoItIsNotASilentCollapse(t *testing.T) {
+	before := sizesFile(t, `{"public.orders":500}`)
+	after := sizesFile(t, `{"public.orders":0}`)
+
+	truncated := ndjson(t, tx(1, change(1, evidence.OpTruncate, "public.orders", 0)))
+	r := run(t, truncated, "-sizes", before, "-sizes-after", after)
+
+	if strings.Contains(r.stdout, "GAPS") {
+		t.Errorf("a truncate the stream carried was reported as a silent collapse:\n%s", r.stdout)
+	}
+	if r.exit != 2 {
+		t.Errorf("exit %d, want 2: the truncate itself is a finding at 100%% of the relation\n%s", r.exit, r.stdout)
+	}
+
+	// The control: the same 500 -> 0 with nothing in the stream to explain it.
+	quiet := ndjson(t, tx(1, change(1, evidence.OpInsert, "public.notes", 1)))
+	c := run(t, quiet, "-sizes", before, "-sizes-after", after)
+	if !strings.Contains(c.stdout, "GAPS") {
+		t.Fatalf("the control did not report a gap, so the test above proves nothing:\n%s", c.stdout)
+	}
+	if !strings.Contains(c.stdout, "500 row(s)") {
+		t.Errorf("the control's gap is not the whole relation:\n%s", c.stdout)
+	}
+	if c.exit != 3 {
+		t.Errorf("control exit %d, want 3", c.exit)
+	}
+}
+
+// A TRUNCATE WHOSE RELATION HAS NO BEFORE-SIZE.
+//
+// The substitution is guarded on the relation being present in the before-sizes
+// map, so a truncate of a relation nobody sampled contributes ZERO removed rows —
+// a map entry asserting that a truncate removed nothing.
+//
+// Today that is harmless and, read narrowly, correct: with no earlier size the
+// comparison is Unknown, Collapses filters Unknown out, and no gap is claimed. A
+// verdict of undecidable is the honest answer to "how much of that table went".
+//
+// It is pinned because the zero is a LATENT wrong value rather than an abstention.
+// It reaches enrich.Compare, which builds its relation set from the union of both
+// snapshots AND this map, so the entry actively pulls the relation into a
+// comparison while understating it. Anything that gives the relation a
+// before-size by another route — a merged catalog sample, a default, a widened
+// Unknown branch — turns "no claim" into "the entire table vanished silently".
+func TestATruncatedRelationWithNoBeforeSizeClaimsNoGap(t *testing.T) {
+	truncated := ndjson(t, tx(1, change(1, evidence.OpTruncate, "public.orders", 0)))
+
+	cases := []struct{ name, before, after string }{
+		{"absent from both samples", `{"public.other":10}`, `{"public.other":10}`},
+		{"absent from the earlier sample only", `{"public.other":10}`, `{"public.other":10,"public.orders":0}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, truncated, "-sizes", sizesFile(t, tc.before), "-sizes-after", sizesFile(t, tc.after))
+			if strings.Contains(r.stdout, "GAPS") {
+				t.Errorf("a gap was claimed for a relation with no earlier size:\n%s", r.stdout)
+			}
+			if r.exit != 3 || !strings.Contains(r.stdout, "UNDECIDABLE") {
+				t.Errorf("exit %d; expected an undecidable verdict rather than a claim\n%s", r.exit, r.stdout)
+			}
+			if !strings.Contains(r.stdout, "unknown") {
+				t.Errorf("the truncated relation is not reported with an unknown size:\n%s", r.stdout)
+			}
+		})
+	}
+}
+
+// THE OTHER HALF OF removedPerRelation: ordinary deletes must be handed to the
+// comparison too, or every visible deletion is re-reported as a silent collapse.
+//
+// This is the loud failure, not a subtle one — the product would tell an operator
+// that rows it watched leave "left with no event to explain them" — and it was
+// missing from the first draft of this file, which is why it is here: the
+// truncate path was tested and the delete path beside it was not.
+func TestObservedDeletesAccountForTheSizeTheyRemoved(t *testing.T) {
+	before := sizesFile(t, `{"public.orders":100}`)
+	after := sizesFile(t, `{"public.orders":40}`)
+
+	r := run(t, deletes(60, "public.orders"), "-sizes", before, "-sizes-after", after)
+	if strings.Contains(r.stdout, "GAPS") {
+		t.Errorf("60 deletes the stream carried were re-reported as unexplained:\n%s", r.stdout)
+	}
+	if r.exit != 2 {
+		t.Errorf("exit %d, want 2: 60%% of a relation is at the reporting threshold\n%s", r.exit, r.stdout)
+	}
+
+	// The control: the same 100 -> 40 with a stream that carried nothing.
+	quiet := ndjson(t, tx(1, change(1, evidence.OpInsert, "public.notes", 1)))
+	c := run(t, quiet, "-sizes", before, "-sizes-after", after)
+	if !strings.Contains(c.stdout, "60 row(s)") {
+		t.Fatalf("the control did not report the 60-row gap, so the test above proves nothing:\n%s", c.stdout)
+	}
+}
+
+// Deletes and a truncate on the same relation must not double-count: the
+// before-size is the ceiling on what could have been removed, so substituting it
+// stands in for both. Over-counting would explain away a real collapse.
+func TestDeletesBesideATruncateDoNotOverCount(t *testing.T) {
+	before := sizesFile(t, `{"public.orders":500}`)
+	after := sizesFile(t, `{"public.orders":0}`)
+
+	stream := ndjson(t,
+		tx(1, rows(evidence.OpDelete, "public.orders", 100, 1)...),
+		tx(2, change(1, evidence.OpTruncate, "public.orders", 0)))
+
+	r := run(t, stream, "-sizes", before, "-sizes-after", after)
+	if strings.Contains(r.stdout, "GAPS") {
+		t.Errorf("a window the stream fully explains was reported as a silent collapse:\n%s", r.stdout)
+	}
+}
+
+// --- 4. -sizes-after without -sizes ----------------------------------------
+
+// The refusal must state its reason, and it must come BEFORE the after-file is
+// read. Checked with a path that does not exist: if the read happened first the
+// operator would be sent to fix a file that was never the problem.
+func TestSizesAfterWithoutSizesIsRefusedBeforeTheFileIsRead(t *testing.T) {
+	r := run(t, deletes(2, "public.orders"), "-sizes-after", "/nonexistent/after.json")
+
+	if r.exit != 1 {
+		t.Fatalf("exit %d, want 1\nstdout:\n%s", r.exit, r.stdout)
+	}
+	if !strings.Contains(r.stderr, "a collapse is a comparison") {
+		t.Errorf("the refusal does not state its reason:\n%s", r.stderr)
+	}
+	if strings.Contains(r.stderr, "reading table sizes") {
+		t.Errorf("the after file was read before the flag combination was checked:\n%s", r.stderr)
+	}
+}
+
+// The converse: -sizes alone is a complete invocation. Otherwise the check above
+// could be satisfied by refusing both.
+func TestSizesAloneIsAccepted(t *testing.T) {
+	r := run(t, deletes(2, "public.orders"), "-sizes", sizesFile(t, `{"public.orders":100}`))
+	if r.exit != 0 {
+		t.Errorf("exit %d, want 0\nstdout:\n%s\nstderr:\n%s", r.exit, r.stdout, r.stderr)
+	}
+}
+
+// --- 5. the JSON output ----------------------------------------------------
+
+// -json must put ONE json document on stdout and nothing else, or the output
+// cannot be piped into a parser. It round-trips through the same type the CLI
+// encodes, so a field that serialises but does not deserialise is caught here
+// rather than by whatever consumes it.
+func TestJSONRoundTrips(t *testing.T) {
+	before := sizesFile(t, `{"public.orders":3,"public.archive":1000}`)
+	after := sizesFile(t, `{"public.orders":1,"public.archive":0}`)
+
+	r := run(t, deletes(2, "public.orders"), "-json", "-source", "db1", "-sizes", before, "-sizes-after", after)
+	if r.stderr != "" {
+		t.Errorf("stderr is not empty:\n%s", r.stderr)
+	}
+
+	var f rules.Finding
+	dec := json.NewDecoder(strings.NewReader(r.stdout))
+	if err := dec.Decode(&f); err != nil {
+		t.Fatalf("stdout is not a finding: %v\n%s", err, r.stdout)
+	}
+	if dec.More() {
+		t.Errorf("stdout carries more than one document; it cannot be piped")
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(f); err != nil {
+		t.Fatalf("re-encoding: %v", err)
+	}
+	if buf.String() != r.stdout {
+		t.Errorf("the finding does not round trip.\n--- emitted ---\n%s\n--- re-encoded ---\n%s", r.stdout, buf.String())
+	}
+
+	// The gap must survive the round trip, not just the report. It is the only
+	// carrier of destruction the stream never saw.
+	if len(f.Gaps) != 1 || f.Gaps[0].Relation != "public.archive" || f.Gaps[0].Unexplained != 1000 {
+		t.Errorf("gaps did not survive the round trip: %+v", f.Gaps)
+	}
+	if f.SourceID != "db1" {
+		t.Errorf("source_id is %q", f.SourceID)
+	}
+}
+
+// A MEASURED ZERO AND AN ABSENT DENOMINATOR BOTH RENDER `"proportion": 0`.
+//
+// They are entirely different claims — "we measured it and it rounds to nothing"
+// versus "there was nothing to measure with" — and JSON alone cannot tell them
+// apart, which is why proportion_known and proportion_coverage exist. A consumer
+// that read proportion without them would treat a stream with no catalog as a
+// database in perfect health.
+//
+// The two halves are asserted together, in the same test, because the failure
+// mode is that they stop DIFFERING.
+func TestAMeasuredZeroIsDistinguishableFromAnAbsentDenominator(t *testing.T) {
+	// 2 rows of 100,000 is 0.00002, which rounds to zero at the three decimal
+	// places the feature set keeps. Measured, and known.
+	measured := run(t, deletes(2, "public.orders"), "-json", "-sizes", sizesFile(t, `{"public.orders":100000}`))
+	// No -sizes at all: no denominator exists.
+	absent := run(t, deletes(2, "public.orders"), "-json")
+
+	var m, a rules.Finding
+	if err := json.Unmarshal([]byte(measured.stdout), &m); err != nil {
+		t.Fatalf("measured: %v", err)
+	}
+	if err := json.Unmarshal([]byte(absent.stdout), &a); err != nil {
+		t.Fatalf("absent: %v", err)
+	}
+
+	if m.Proportion != 0 || a.Proportion != 0 {
+		t.Fatalf("the premise no longer holds: proportions are %v and %v; this test is about the case where they AGREE",
+			m.Proportion, a.Proportion)
+	}
+	if !m.ProportionKnown {
+		t.Errorf("a measured zero is reported as unknown")
+	}
+	if a.ProportionKnown {
+		t.Errorf("an absent denominator is reported as known")
+	}
+	if m.ProportionCoverage != 1 || a.ProportionCoverage != 0 {
+		t.Errorf("coverage is %v and %v; a consumer cannot tell how much of the window resolved",
+			m.ProportionCoverage, a.ProportionCoverage)
+	}
+
+	// The same distinction per relation, which is what a report actually shows.
+	if len(m.Tables) != 1 || !m.Tables[0].SizeKnown || m.Tables[0].TableSize != 100000 {
+		t.Errorf("the measured relation lost its denominator: %+v", m.Tables)
+	}
+	if len(a.Tables) != 1 || a.Tables[0].SizeKnown || a.Tables[0].TableSize != 0 {
+		t.Errorf("an unresolved denominator is not distinguishable from an empty table: %+v", a.Tables)
+	}
+
+	// And the verdicts differ, which is the consequence that matters: one is
+	// safe to ignore, the other is not.
+	if m.Verdict != rules.VerdictBelowThreshold || a.Verdict != rules.VerdictUndecidable {
+		t.Errorf("verdicts are %q and %q", m.Verdict, a.Verdict)
+	}
+	if measured.exit != 0 || absent.exit != 3 {
+		t.Errorf("exit codes are %d and %d, want 0 and 3", measured.exit, absent.exit)
+	}
+}
+
+// THE OBSERVED SPAN IS WHAT THE RECOVERY SIDE CONSUMES, AND IT IS ATTACHED BY A
+// SEPARATE CALL THAT NOTHING ELSE WOULD MISS.
+//
+// The rule stage judges a feature set, which has already discarded the individual
+// transactions, so the CLI has to hand the envelopes back. Drop that one call and
+// every finding still renders, still exits correctly and still round-trips — it
+// simply stops carrying the xid, log position and commit time a recovery operator
+// works in. A missing test here is a missing product feature nobody notices.
+//
+// The envelopes are delivered OUT OF COMMIT ORDER on purpose. The span is a claim
+// about commit order, and reading slice position instead would report a different
+// first transaction on a shuffled replay.
+func TestTheObservedSpanIsCarriedAndReadInCommitOrder(t *testing.T) {
+	first := tx(1, rows(evidence.OpDelete, "public.orders", 2, 1)...)
+	middle := tx(2, change(1, evidence.OpInsert, "public.notes", 1))
+	last := tx(3, rows(evidence.OpDelete, "public.invoices", 2, 1)...)
+
+	shuffled := ndjson(t, last, middle, first)
+	r := run(t, shuffled, "-json")
+
+	var f rules.Finding
+	if err := json.Unmarshal([]byte(r.stdout), &f); err != nil {
+		t.Fatalf("%v\n%s", err, r.stdout)
+	}
+	if f.Observed == nil {
+		t.Fatal("the finding carries no observed span; recovery has nothing to consume")
+	}
+	if f.Observed.Transactions != 2 {
+		t.Errorf("destructive_transactions is %d, want 2 — the insert-only transaction must not count",
+			f.Observed.Transactions)
+	}
+	if f.Observed.FirstDestructive == nil || f.Observed.FirstDestructive.CommitPosition != first.Commit.Raw {
+		t.Errorf("first destructive is %+v, want commit %s — the span was read in delivery order",
+			f.Observed.FirstDestructive, first.Commit.Raw)
+	}
+	if f.Observed.LastDestructive == nil || f.Observed.LastDestructive.CommitPosition != last.Commit.Raw {
+		t.Errorf("last destructive is %+v, want commit %s", f.Observed.LastDestructive, last.Commit.Raw)
+	}
+	if got := f.Observed.FirstDestructive.CommitTime; got != first.CommitTime.String() {
+		t.Errorf("commit time is %q, want %q", got, first.CommitTime.String())
+	}
+	if got := f.Observed.FirstDestructive.TransactionRef; got != first.TransactionRef {
+		t.Errorf("transaction ref is %q, want %q", got, first.TransactionRef)
+	}
+	if len(f.Observed.EvidenceIDs) != 2 {
+		t.Errorf("evidence_ids has %d entries, want 2: %v", len(f.Observed.EvidenceIDs), f.Observed.EvidenceIDs)
+	}
+
+	// And the report says it in the words that guard the natural misreading.
+	report := run(t, shuffled)
+	if !strings.Contains(report.stdout, "destruction observed in 2 transaction(s)") {
+		t.Errorf("the report does not carry the observed span:\n%s", report.stdout)
+	}
+	if !strings.Contains(report.stdout, "not where it began") {
+		t.Errorf("the report does not disclaim the onset estimate it cannot make:\n%s", report.stdout)
+	}
+
+	// A window that destroyed nothing has no span, and the field is ABSENT rather
+	// than a zero-valued block claiming zero transactions at position "".
+	quiet := run(t, ndjson(t, middle), "-json")
+	var q rules.Finding
+	if err := json.Unmarshal([]byte(quiet.stdout), &q); err != nil {
+		t.Fatalf("%v\n%s", err, quiet.stdout)
+	}
+	if q.Observed != nil {
+		t.Errorf("a window with no destruction carries an observed span: %+v", q.Observed)
+	}
+	if strings.Contains(quiet.stdout, `"observed"`) {
+		t.Errorf("the observed key is present rather than omitted:\n%s", quiet.stdout)
+	}
+}
+
+// The report and the JSON are two renderings of ONE finding and must not
+// disagree. Cheap to check, and the alternative is a divergence nobody sees
+// because no one reads both.
+func TestTheReportAndTheJSONAgree(t *testing.T) {
+	stdin := deletes(2, "public.orders")
+	sizes := sizesFile(t, `{"public.orders":3}`)
+
+	report := run(t, stdin, "-sizes", sizes)
+	asJSON := run(t, stdin, "-json", "-sizes", sizes)
+	if report.exit != asJSON.exit {
+		t.Errorf("exit %d as a report and %d as json", report.exit, asJSON.exit)
+	}
+
+	var f rules.Finding
+	if err := json.Unmarshal([]byte(asJSON.stdout), &f); err != nil {
+		t.Fatalf("%v", err)
+	}
+	if !strings.Contains(report.stdout, f.Explanation) {
+		t.Errorf("the report does not carry the json explanation %q:\n%s", f.Explanation, report.stdout)
+	}
+	if !strings.Contains(report.stdout, f.FindingID) {
+		t.Errorf("the report does not carry the finding id %q", f.FindingID)
+	}
+}
+
+// --- 6. an empty input is refused ------------------------------------------
+
+// A verdict over nothing is not a verdict. The failure this guards is not the
+// exit code but the SENTENCE: "no finding" over an empty stream is a claim that
+// the database was quiet, and it is indistinguishable from a broken pipe, an
+// empty capture file, or a misconfigured slot.
+func TestAnEmptyInputIsRefusedRatherThanReportedAsNoFinding(t *testing.T) {
+	for _, name := range []string{"nothing at all", "blank lines only"} {
+		stdin := ""
+		if name == "blank lines only" {
+			stdin = "\n\n   \n"
+		}
+		t.Run(name, func(t *testing.T) {
+			for _, args := range [][]string{nil, {"-json"}} {
+				r := run(t, stdin, args...)
+				if r.exit != 1 {
+					t.Errorf("%v: exit %d, want 1", args, r.exit)
+				}
+				if !strings.Contains(r.stderr, "a verdict over nothing is not a verdict") {
+					t.Errorf("%v: the refusal does not state its reason:\n%s", args, r.stderr)
+				}
+				if strings.Contains(r.stdout, "no finding") || strings.Contains(r.stdout, "no_destruction") {
+					t.Errorf("%v: an empty input was reported as a verdict:\n%s", args, r.stdout)
+				}
+			}
+		})
+	}
+}
+
+// --- 7. replay determinism and identity ------------------------------------
+
+// The repo's fitness function, at the level a customer actually sees it: the same
+// evidence and the same ruleset produce byte-identical output. Everything in the
+// pipeline that reaches for a clock, a map iteration order or a random value
+// fails here.
+func TestTheSameEvidenceReplaysToTheSameBytes(t *testing.T) {
+	stdin := ndjson(t,
+		tx(1, rows(evidence.OpDelete, "public.orders", 3, 1)...),
+		tx(2, rows(evidence.OpDelete, "public.invoices", 2, 1)...),
+		tx(3, rows(evidence.OpInsert, "public.orders", 1, 900)...))
+	before := sizesFile(t, `{"public.orders":10,"public.invoices":4,"public.archive":50}`)
+	after := sizesFile(t, `{"public.orders":8,"public.invoices":2,"public.archive":0}`)
+
+	first := run(t, stdin, "-json", "-source", "db1", "-sizes", before, "-sizes-after", after)
+	for i := 0; i < 3; i++ {
+		again := run(t, stdin, "-json", "-source", "db1", "-sizes", before, "-sizes-after", after)
+		if again.stdout != first.stdout {
+			t.Fatalf("run %d differs from the first:\n--- first ---\n%s\n--- again ---\n%s", i+2, first.stdout, again.stdout)
+		}
+		if again.exit != first.exit {
+			t.Fatalf("run %d exited %d, first exited %d", i+2, again.exit, first.exit)
+		}
+	}
+}
+
+// The same destruction on two databases is two findings. Without the source in
+// the hash they would deduplicate against each other.
+func TestTheSourceIDChangesTheFindingID(t *testing.T) {
+	stdin := deletes(2, "public.orders")
+	sizes := sizesFile(t, `{"public.orders":3}`)
+
+	a := run(t, stdin, "-json", "-source", "db1", "-sizes", sizes)
+	b := run(t, stdin, "-json", "-source", "db2", "-sizes", sizes)
+
+	var fa, fb rules.Finding
+	if err := json.Unmarshal([]byte(a.stdout), &fa); err != nil {
+		t.Fatalf("%v", err)
+	}
+	if err := json.Unmarshal([]byte(b.stdout), &fb); err != nil {
+		t.Fatalf("%v", err)
+	}
+	if fa.FindingID == "" || fa.FindingID == fb.FindingID {
+		t.Errorf("two sources produced finding id %q and %q", fa.FindingID, fb.FindingID)
+	}
+}
+
+// --- what this suite deliberately does NOT pin ------------------------------
+//
+// Stated because a coverage figure invites the reader to assume the largest
+// possible scope. Each line below is a mutation that was applied to
+// cmd/quell/main.go and SURVIVED the whole suite, together with why.
+//
+//   - The two snapshot sequence numbers (1 and 2) may be collapsed to the same
+//     value with no observable effect. enrich.Snapshot.Sequence has zero readers
+//     in the tree — `grep -rn '\.Sequence' internal/` finds none — so nothing can
+//     tell the two apart. Unpinnable from here rather than untested: it is a
+//     field carried for a consumer that does not exist yet.
+//
+//   - The `if n, ok := before[rel]; ok` guard in removedPerRelation may be
+//     dropped for a bare map read. Its only effect is on a relation absent from
+//     the before-sizes, and every such relation resolves to enrich.Unknown, which
+//     Collapses filters out before any consumer sees it. Equivalent through this
+//     surface. See TestATruncatedRelationWithNoBeforeSizeClaimsNoGap for why the
+//     guard is still worth keeping.
+//
+//   - enrich.Collapses may be dropped, passing the whole Compare result through.
+//     rules.EvaluateWithEnrichment filters non-collapse deltas itself, on purpose
+//     and with a comment saying so. The redundancy is deliberate defence, and a
+//     test that pinned it here would pin the belt while the braces do the work.
+//
+// One statement is uncovered, and it is the only one: the `fail` inside the
+// -json encoder's error branch, reached only when writing to stdout fails. It is
+// not reachable from a test — a closed stdout delivers SIGPIPE and kills the
+// process before the branch runs — so it is labelled here rather than covered by
+// something that pretends to.
+//
+// Not covered at all, and not coverable from a CLI test: any behaviour that needs
+// a live PostgreSQL. The CLI reads recorded evidence by design, so there is no
+// connection to fake — which is the property that makes the rest of this file
+// possible.
+
+// --- 8. the tunable ---------------------------------------------------------
+
+// -proportion-threshold must reach the rule stage. A flag that is parsed and then
+// not passed through is invisible to every test that does not set it, and this is
+// the one value the design says a design partner will re-fit.
+func TestTheProportionThresholdFlagReachesTheRuleStage(t *testing.T) {
+	stdin := deletes(2, "public.orders")
+	sizes := sizesFile(t, `{"public.orders":100}`) // 2%
+
+	def := run(t, stdin, "-sizes", sizes)
+	if def.exit != 0 {
+		t.Fatalf("at the default threshold, 2%% should not be a finding; exit %d\n%s", def.exit, def.stdout)
+	}
+
+	low := run(t, stdin, "-sizes", sizes, "-proportion-threshold", "0.01")
+	if low.exit != 2 {
+		t.Errorf("with -proportion-threshold 0.01, 2%% must be a finding; exit %d\n%s", low.exit, low.stdout)
+	}
+
+	high := run(t, stdin, "-sizes", sizesFile(t, `{"public.orders":3}`), "-proportion-threshold", "0.99")
+	if high.exit != 0 {
+		t.Errorf("with -proportion-threshold 0.99, 66.7%% must not be a finding; exit %d\n%s", high.exit, high.stdout)
+	}
+}

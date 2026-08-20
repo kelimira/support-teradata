@@ -155,6 +155,29 @@ Also required before a design partner: property tests over the ledger invariants
 a fault-injection matrix, `-race` on shared state, and the operational tests —
 slot-retention safety, failover, large-transaction rollback, burst backpressure.
 
+### `go test` can serve a stale pass to a command that execs its own binary
+
+`cmd/quell`'s suite drives a compiled binary, because the exit status, the
+stdout/stderr split and the refusals are not observable from inside the process.
+The toolchain does not see that dependency. Measured on go1.26.2 from a cleared
+cache: edit `cmd/quell/main.go` so the suite genuinely fails, and
+`go test ./cmd/quell` still answers `ok  (cached)`, while `go test -count=1`
+fails on the same tree. A *syntax* error is caught, so the package is compiled —
+it is the cached result that is served for a binary that no longer matches.
+`make test` runs plain `go test ./...`, so the consequence is a gate reporting
+green on a command it never ran.
+
+The repair belongs in the test rather than the Makefile: one test reads the
+package's own non-test `.go` sources, and `go test` hashes the files a test
+process opens into the cache key. **It has to be a test, not part of `TestMain`**
+— the recorder is installed by `testing.M.Run`, so anything read before it,
+including `TestMain`'s own build step, is invisible. That was the first attempt
+and it changed nothing.
+
+Any future `cmd/…` suite that execs its own binary needs the same few lines, with
+its own positive control on the file count. A check that never runs is
+indistinguishable from a check that passes.
+
 ### Performance testing
 
 Not premature optimization — the *harness* should exist as soon as the live path
