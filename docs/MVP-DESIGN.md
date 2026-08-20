@@ -360,7 +360,7 @@ Ours to make, not questions for anyone else.
    until the corpus shows what they would add. **Now evidence-backed rather than a
    hunch** — published fleet measurements put strictly periodic databases at 0.2%
    to 3%, so a time-of-day baseline would learn a shape the median database does
-   not have. See §6.5.
+   not have. See [`design/features.md`](design/features.md) §6.9.
 4. **Where the discriminators run.** Proposal: inside the rule stage as first-class
    features, so their outcome is visible in `benign_patterns_checked` rather than
    silently suppressing a finding.

@@ -14,6 +14,13 @@ recurrent failure and the one worth a fitness function.
 Deliberately NOT checked: whether numbering is gapless. A gap is a normal result
 of deleting a section, and flagging it would train people to ignore this check.
 
+Also NOT checked, and worth knowing: whether a reference points at the section it
+MEANS. This validates resolution, not intent. A renumbering that leaves a
+reference pointing at a section which still exists but now says something else
+passes here -- that happened once, when 6.5 became 6.9 and a citation to the
+fleet-periodicity evidence silently began pointing at the rules stage. Only a
+reader catches that.
+
 Usage:
     check-sections.py              scan the working tree
     check-sections.py --self-test  prove the extractors behave on known input
