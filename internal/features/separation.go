@@ -89,6 +89,7 @@ func Separate(a, b Set, meta Pair) Separation {
 
 	num("proportion", a.Proportion, b.Proportion)
 	str("proportion_known", fmt.Sprintf("%t", a.ProportionKnown), fmt.Sprintf("%t", b.ProportionKnown))
+	num("proportion_coverage", a.ProportionCoverage, b.ProportionCoverage)
 	str("refill_after_truncate", fmt.Sprintf("%t", a.RefillAfterTruncate), fmt.Sprintf("%t", b.RefillAfterTruncate))
 	num("modal_size", float64(a.ModalSize), float64(b.ModalSize))
 	num("prefix_extent", a.PrefixExtent, b.PrefixExtent)
@@ -140,6 +141,7 @@ func (s Set) Table() string {
 	row("numeric_keys", s.NumericKeys)
 	row("proportion", s.Proportion)
 	row("proportion_known", s.ProportionKnown)
+	row("proportion_coverage", s.ProportionCoverage)
 	row("prefix_extent", s.PrefixExtent)
 	row("key_density", s.KeyDensity)
 	row("refill_ratio", s.RefillRatio)

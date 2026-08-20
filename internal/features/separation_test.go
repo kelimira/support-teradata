@@ -248,3 +248,81 @@ func TestComputeIsInvariantUnderPermutation(t *testing.T) {
 	}
 	t.Logf("checked %d scenarios under permutation", checked)
 }
+
+// ProportionKnown previously meant "any denominator resolved", so a run whose
+// largest destruction was in an unsized relation reported a small number as
+// confident. That is the inversion the field exists to prevent, one level up.
+func TestProportionOverAPartialDenominatorIsNotConfident(t *testing.T) {
+	ts, err := evidence.NewTimestampFromLayout("2026-08-19T02:00:00.000000Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "1"
+	del := func(schema, table string, n int) []evidence.Change {
+		out := make([]evidence.Change, n)
+		for i := range out {
+			out[i] = evidence.Change{
+				Seq: i, Operation: evidence.OpDelete, Schema: schema, Table: table,
+				Key: map[string]*string{"id": &id},
+			}
+		}
+		return out
+	}
+	env := func(ordinal uint64, changes []evidence.Change) evidence.Envelope {
+		return evidence.Envelope{
+			SchemaVersion: evidence.SchemaVersion, SourceID: "s", SourceType: evidence.SourcePostgreSQL,
+			Lineage: "1", Begin: evidence.Position{Raw: "0/1", Ordinal: ordinal - 1},
+			Commit: evidence.Position{Raw: "0/2", Ordinal: ordinal}, CommitTime: ts, Changes: changes,
+		}
+	}
+
+	// One row of a sized relation, and a great deal of an unsized one.
+	partial := features.Compute(
+		[]evidence.Envelope{env(0x100, del("s", "sized", 1)), env(0x200, del("s", "unsized", 5000))},
+		map[string]int{"s.sized": 1000},
+	)
+	if partial.ProportionKnown {
+		t.Errorf("a run whose largest destruction was in an unsized relation reported proportion %v as confident",
+			partial.Proportion)
+	}
+	if partial.ProportionCoverage != 0.5 {
+		t.Errorf("coverage is %v; one of two destroyed relations had a denominator", partial.ProportionCoverage)
+	}
+	t.Logf("partial: proportion=%v known=%v coverage=%v", partial.Proportion, partial.ProportionKnown, partial.ProportionCoverage)
+
+	full := features.Compute(
+		[]evidence.Envelope{env(0x100, del("s", "sized", 500))},
+		map[string]int{"s.sized": 1000},
+	)
+	if !full.ProportionKnown || full.ProportionCoverage != 1 {
+		t.Errorf("a fully-sized run reported known=%v coverage=%v", full.ProportionKnown, full.ProportionCoverage)
+	}
+}
+
+// The truncate and delete paths disagreed about a size of zero: truncating
+// reported "100% removed, known" while deleting reported "unavailable".
+func TestTruncateAndDeleteAgreeOnAnUnusableDenominator(t *testing.T) {
+	ts, _ := evidence.NewTimestampFromLayout("2026-08-19T02:00:00.000000Z")
+	id := "1"
+	mk := func(op evidence.Operation) features.Set {
+		c := evidence.Change{Seq: 0, Operation: op, Schema: "s", Table: "t"}
+		if op == evidence.OpDelete {
+			c.Key = map[string]*string{"id": &id}
+		}
+		return features.Compute([]evidence.Envelope{{
+			SchemaVersion: evidence.SchemaVersion, SourceID: "s", SourceType: evidence.SourcePostgreSQL,
+			Lineage: "1", Begin: evidence.Position{Raw: "0/1", Ordinal: 0xFF},
+			Commit: evidence.Position{Raw: "0/2", Ordinal: 0x100}, CommitTime: ts,
+			Changes: []evidence.Change{c},
+		}}, map[string]int{"s.t": 0})
+	}
+
+	deleted, truncated := mk(evidence.OpDelete), mk(evidence.OpTruncate)
+	if deleted.ProportionKnown != truncated.ProportionKnown {
+		t.Errorf("the two paths disagree on a zero size: delete known=%v, truncate known=%v",
+			deleted.ProportionKnown, truncated.ProportionKnown)
+	}
+	if truncated.ProportionKnown {
+		t.Errorf("a relation recorded as empty reported a known proportion of %v when truncated", truncated.Proportion)
+	}
+}

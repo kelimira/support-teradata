@@ -39,10 +39,18 @@ type Set struct {
 	// every history-dependent feature it is available on a source's first day.
 	Proportion float64 `json:"proportion"`
 
-	// ProportionKnown records whether any table size was supplied. Without one
-	// the feature is not zero, it is unavailable, and a consumer reading zero
-	// as "nothing much was removed" would have it exactly backwards.
+	// ProportionKnown is true only when EVERY destroyed relation had a known
+	// size. It previously meant "any", which is a different and much weaker
+	// claim: deleting one row of a sized relation and five thousand rows of an
+	// unsized one reported 0.001 as confident. That is the inversion this field
+	// exists to prevent, one level up.
 	ProportionKnown bool `json:"proportion_known"`
+
+	// ProportionCoverage is the share of destroyed relations whose size was
+	// known, so a consumer can tell "all denominators resolved" from "some".
+	// A proportion computed over half the relations is not wrong, but it is a
+	// statement about half the relations.
+	ProportionCoverage float64 `json:"proportion_coverage"`
 
 	Deletes   int `json:"deletes"`
 	Inserts   int `json:"inserts"`
@@ -226,7 +234,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	}
 	s.RefillRatio = refill(deletedPerRelation, insertedPerRelation)
 	s.RefillAfterTruncate = refillAfterTruncate(truncatedPerRelation, insertedPerRelation)
-	s.Proportion, s.ProportionKnown = proportion(deletedPerRelation, truncatedPerRelation, tables)
+	s.Proportion, s.ProportionKnown, s.ProportionCoverage = proportion(deletedPerRelation, truncatedPerRelation, tables)
 
 	// Every deleted relation must have been observed some other way, or the
 	// extent of at least one of them is a deletion artefact.
@@ -359,31 +367,50 @@ func refillAfterTruncate(truncated map[string]bool, inserted map[string]int) boo
 // mean would report it that way.
 //
 // A truncated relation counts as all of it, which is what a truncate does.
-func proportion(deleted map[string]int, truncated map[string]bool, tables map[string]int) (float64, bool) {
-	if len(tables) == 0 {
-		return 0, false
+func proportion(deleted map[string]int, truncated map[string]bool, tables map[string]int) (value float64, allKnown bool, coverage float64) {
+	// Every relation something was destroyed in needs a denominator, and the
+	// two paths must agree on what a usable one is. They previously did not: a
+	// size of zero made a truncate report "100% removed, known" and a delete
+	// report "unavailable".
+	destroyed := map[string]struct{}{}
+	for rel := range deleted {
+		destroyed[rel] = struct{}{}
 	}
-	worst, known := 0.0, false
 	for rel := range truncated {
-		if _, ok := tables[rel]; ok {
-			known = true
-			worst = 1
-		}
+		destroyed[rel] = struct{}{}
 	}
-	for rel, n := range deleted {
+	if len(destroyed) == 0 {
+		return 0, false, 0
+	}
+
+	usable := func(rel string) bool {
 		size, ok := tables[rel]
-		if !ok || size <= 0 {
+		return ok && size > 0
+	}
+
+	resolved := 0
+	worst := 0.0
+	for rel := range destroyed {
+		if !usable(rel) {
 			continue
 		}
-		known = true
-		if share := float64(n) / float64(size); share > worst {
+		resolved++
+		if truncated[rel] {
+			worst = 1 // a truncate removes all of it
+			continue
+		}
+		if share := float64(deleted[rel]) / float64(tables[rel]); share > worst {
 			worst = share
 		}
+	}
+
+	if resolved == 0 {
+		return 0, false, 0
 	}
 	if worst > 1 {
 		worst = 1
 	}
-	return round(worst), known
+	return round(worst), resolved == len(destroyed), round(float64(resolved) / float64(len(destroyed)))
 }
 
 func numericKey(key map[string]*string) (int64, bool) {
