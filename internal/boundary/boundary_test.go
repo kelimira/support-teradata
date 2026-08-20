@@ -219,3 +219,29 @@ func TestAnOnsetOutsideItsStreamIsRefused(t *testing.T) {
 		t.Logf("correctly refused: %v", err)
 	}
 }
+
+// The denominator the design quotes, asserted rather than stated in prose.
+//
+// It went stale once already: a benign scenario was added and the count was not
+// revisited, so a document said thirteen while the harness saw fourteen. A
+// number in prose drifts; a number in a test does not.
+func TestTheDocumentedDenominatorHolds(t *testing.T) {
+	scenarios := labelled(t)
+
+	withOnset, benign := 0, 0
+	for _, s := range scenarios {
+		if s.HasOnset {
+			withOnset++
+		} else {
+			benign++
+		}
+	}
+	if withOnset != 2 {
+		t.Errorf("%d scenarios declare an onset; docs/MVP-DESIGN.md §6.4.3 says two, and the error "+
+			"figures rest entirely on them", withOnset)
+	}
+	if total := withOnset + benign; total != len(scenarios) {
+		t.Errorf("census does not add up: %d + %d != %d", withOnset, benign, len(scenarios))
+	}
+	t.Logf("%d scenarios reach the harness: %d with an onset, %d benign", len(scenarios), withOnset, benign)
+}

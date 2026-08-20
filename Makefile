@@ -52,8 +52,11 @@ separation:
 
 # Runs the measurement as a test rather than a separate command: the numbers
 # and the gate that judges them should not be able to drift apart.
+# The whole package, not -run TestHarness: that pattern matched two of eight
+# tests and none of the controls, so the figures the design quotes were not
+# reproducible from the command the design names.
 boundary:
-	go test ./internal/boundary -run TestHarness -v
+	go test ./internal/boundary -v
 
 check-docs:
 	@python3 scripts/check-text.py --self-test

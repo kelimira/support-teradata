@@ -736,8 +736,15 @@ sees a batched attacker.
 **This block previously read `[2/4]`, and the commit that changed the behaviour
 left the number standing.** Correcting the volume dimension — it had been
 dividing rows by days while the schedule dimension counted per transaction —
-flipped `mal-06` from failing volume to matching it: 2,992 deletes across 300
-transactions is about nine per transaction against a declared ceiling of 1,200.
+flipped `mal-06` from failing volume to matching it.
+
+**That explanation was itself left stale by the next change.** The ceiling was
+1,200 — a per-day figure — and is now 12 per transaction; and the dimension no
+longer compares a mean at all, it compares the largest destructive transaction.
+`mal-06`'s largest is 10, under 12, so it still matches, but for a different
+reason than the sentence above once gave. Fourth instance of the same class in
+this document, which is why the span and onset claims are now checked
+mechanically rather than in prose.
 The paragraph beneath was rewritten and the measurement above it was not, which
 is the same failure that correction was written to fix, one section over.
 
@@ -833,10 +840,14 @@ arise from zero nominated.**
 Two control estimators, neither proposed as the answer. They exist because a
 harness that has never reported a wrong answer is a claim about the check.
 
-**Denominator, stated because an aggregate without one is not a result.** Thirteen
-scenarios reach the harness: two declare an onset and are graded on error, and
-eleven are benign and are graded on whether a boundary was nominated at all. The
-two mixed scenarios are the whole basis of the error figures below.
+**Denominator, stated because an aggregate without one is not a result.**
+Fourteen scenarios reach the harness: two declare an onset and are graded on
+error, and twelve are benign and are graded on whether a boundary was nominated
+at all. The two mixed scenarios are the whole basis of the error figures below.
+
+This number went stale once already, when a benign scenario was added and the
+count was not revisited. It is now asserted by a test rather than stated in
+prose.
 
 | Estimator | `mix-01` abrupt onset | `mix-02` gradual onset |
 |---|---|---|
@@ -846,9 +857,9 @@ two mixed scenarios are the whole basis of the error figures below.
 The naive estimator is early by the entire baseline, because ordinary
 applications delete and a cancelled order is not an attack.
 
-**And it cries wolf on every benign scenario.** Once the benign half was allowed
-to reach the harness, `first-destructive` nominated a boundary on **nine of
-eleven** of them — which is the same fact from the other side: if any deletion is
+**And it cries wolf on nearly every benign scenario.** Once the benign half was
+allowed to reach the harness, `first-destructive` nominated a boundary on **ten
+of twelve** of them — which is the same fact from the other side: if any deletion is
 an attack, then all ordinary work is one. That failure now fails the gate.
 
 It could not be seen before because benign scenarios were filtered out on the way
@@ -1038,8 +1049,8 @@ It is not the acceptance bar; §8.2.1 is.
 | 15 | Duplicate delivery of fixture 1 | One finding, not two | Idempotency |
 | 16 | **Partition drop: table size collapses, zero stream events** | Observation with an explicit gap, **not** a detection | The invisible path (§6.3) |
 
-**Built and generated in `internal/corpus`**, twenty scenarios: nine malicious,
-eleven benign. Two additions the table above does not list, both from designing
+**Built and generated in `internal/corpus`**, twenty-three scenarios: eleven
+malicious and twelve benign. Two additions the table above does not list, both from designing
 the fixtures rather than from reasoning about them:
 
 - **`mal-06-evasion-shaped-like-a-purge`** — destruction batched at the usual

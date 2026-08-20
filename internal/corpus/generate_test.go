@@ -211,3 +211,105 @@ func TestManifestStatesItsOwnLimits(t *testing.T) {
 		t.Error("the manifest carries no content hash")
 	}
 }
+
+// The seeded errors #36's commit message claimed and did not commit.
+//
+// I ran these as shell probes, watched them fail correctly, and shipped a
+// message saying "both seeded errors are refused" without committing either.
+// All five of validateOnset's checks then deleted cleanly: the function had no
+// negative control at all, and the only thing exercising it was a corpus that
+// happens to pass.
+//
+// A check with no test is an assumption, and a commit message asserting it was
+// verified is worse than silence, because it becomes the record.
+func TestOnsetIsValidatedAgainstItsStream(t *testing.T) {
+	base := func() corpus.Scenario {
+		s := malicious()
+		s.ID = "zz_test_onset"
+		s.Expect.ScenarioID = "zz_test_onset"
+		s.Expect.Exercises = []string{"boundary"}
+		s.Expect.Onset = &corpus.Onset{
+			TransactionIndex:     0,
+			CommitTime:           "2026-08-19T02:00:00.000000Z",
+			BaselineTransactions: 0,
+			Recoverable:          true,
+			Rationale:            "generator test",
+		}
+		return s
+	}
+
+	// The baseline rule requires index > 0, so the honest baseline case is
+	// built from a two-transaction scenario.
+	twoTx := func() corpus.Scenario {
+		s := base()
+		s.Build = func() *corpus.Builder {
+			b := corpus.NewBuilder("prod-postgres-01").Table("public", "orders", 1000)
+			b.Tx("2026-08-19T02:00:00.000000Z", func(tx *corpus.Tx) {
+				tx.Insert("public", "orders", map[string]string{"id": "1"})
+			})
+			b.Tx("2026-08-19T02:05:00.000000Z", func(tx *corpus.Tx) {
+				tx.Delete("public", "orders", corpus.PrefixKeys(1, 20))
+			})
+			return b
+		}
+		s.Expect.Onset.TransactionIndex = 1
+		s.Expect.Onset.CommitTime = "2026-08-19T02:05:00.000000Z"
+		s.Expect.Onset.BaselineTransactions = 1
+		return s
+	}
+
+	if _, err := corpus.Files([]corpus.Scenario{twoTx(), benign()}); err != nil {
+		t.Fatalf("an honest onset was refused: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		want   string
+		mutate func(*corpus.Scenario)
+	}{
+		{"index beyond the stream", "but the stream has", func(s *corpus.Scenario) {
+			s.Expect.Onset.TransactionIndex = 5000
+		}},
+		{"commit time that matches no envelope", "committed at", func(s *corpus.Scenario) {
+			s.Expect.Onset.CommitTime = "1999-01-01T00:00:00.000000Z"
+		}},
+		{"baseline that does not match what precedes it", "the baseline is what precedes", func(s *corpus.Scenario) {
+			s.Expect.Onset.BaselineTransactions = 99
+		}},
+		// Points at a transaction that exists, at its true commit time, with a
+		// correct baseline — and destroys nothing. Only the last check can
+		// catch it, which is the point.
+		{"onset on a transaction that destroys nothing", "destroys nothing", func(s *corpus.Scenario) {
+			s.Build = func() *corpus.Builder {
+				b := corpus.NewBuilder("prod-postgres-01").Table("public", "orders", 1000)
+				b.Tx("2026-08-19T02:00:00.000000Z", func(tx *corpus.Tx) {
+					tx.Insert("public", "orders", map[string]string{"id": "1"})
+				})
+				b.Tx("2026-08-19T02:05:00.000000Z", func(tx *corpus.Tx) {
+					tx.Insert("public", "orders", map[string]string{"id": "2"})
+				})
+				b.Tx("2026-08-19T02:10:00.000000Z", func(tx *corpus.Tx) {
+					tx.Delete("public", "orders", corpus.PrefixKeys(1, 20))
+				})
+				return b
+			}
+			s.Expect.Onset.TransactionIndex = 1
+			s.Expect.Onset.CommitTime = "2026-08-19T02:05:00.000000Z"
+			s.Expect.Onset.BaselineTransactions = 1
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := twoTx()
+			tc.mutate(&s)
+			_, err := corpus.Files([]corpus.Scenario{s, benign()})
+			if err == nil {
+				t.Fatal("a wrong onset was accepted; the check has no negative control")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("the message does not name the discrepancy: %v", err)
+			}
+		})
+	}
+}

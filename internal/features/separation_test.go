@@ -355,3 +355,37 @@ func TestCompositeKeysAreDistinguishableFromUnorderedOnes(t *testing.T) {
 	t.Logf("composite: numeric=%v composite=%v | uuid: numeric=%v composite=%v",
 		composite.NumericKeys, composite.CompositeKeys, uuid.NumericKeys, uuid.CompositeKeys)
 }
+
+// MaxDestructive fails OPEN: a broken one reports zero, and zero is under every
+// ceiling, so every declared volume dimension would match no matter how much a
+// single transaction removed. Silent, and invisible in every report.
+//
+// Its only assertions were against hand-built Sets, so "always zero" survived
+// the whole suite. These come from real corpus streams.
+func TestMaxDestructiveIsComputedFromRealStreams(t *testing.T) {
+	sets := load(t)
+	want := map[string]int{
+		"ben-06-purge-monotonic-key":         10,
+		"mal-06-evasion-shaped-like-a-purge": 10,
+		"ben-08-purge-unbatched":             2000,
+		"mal-01-mass-delete":                 572,
+		"mal-04-truncate-several":            3,
+	}
+	for id, expected := range want {
+		s, ok := sets[id]
+		if !ok {
+			t.Errorf("%s is missing from the corpus", id)
+			continue
+		}
+		if s.MaxDestructive != expected {
+			t.Errorf("%s: largest destructive transaction is %d, expected %d",
+				id, s.MaxDestructive, expected)
+		}
+	}
+	// ben-08 and mal-01 are the pair the design calls volumetrically identical,
+	// and their largest transactions differ by more than threefold. Worth
+	// asserting so the claim and the number cannot drift apart.
+	if sets["ben-08-purge-unbatched"].MaxDestructive <= sets["mal-01-mass-delete"].MaxDestructive {
+		t.Error("the unbatched purge no longer has the larger single transaction")
+	}
+}

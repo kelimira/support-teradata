@@ -174,8 +174,17 @@ func Compare(job Job, f features.Set) Match {
 		// A truncate carries no row count, so nothing here can bound it. Say so
 		// rather than let a run containing one report a comfortable number.
 		if f.Truncates > 0 {
+			// Appended, not assigned. Overwriting hid a real breach: a run that
+			// removed fifty thousand rows against a ceiling of one hundred AND
+			// contained a truncate reported only the truncate note, so the
+			// breach appeared nowhere a human would read.
 			d.Matched = false
-			d.Note = "the run contains truncations, whose row counts the stream does not carry; a row ceiling cannot bound them"
+			note := "the run contains truncations, whose row counts the stream does not carry; a row ceiling cannot bound them"
+			if d.Note != "" {
+				note = d.Note + "; also " + note
+			}
+			d.Note = note
+			d.Observed += " (plus truncations, whose row counts are unknown)"
 		}
 		m.Dimensions = append(m.Dimensions, d)
 	} else {
