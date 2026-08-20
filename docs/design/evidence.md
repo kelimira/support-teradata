@@ -39,6 +39,31 @@ retires that inference rather than fixing it.
 And a commit timestamp arrives as a fixed-width integer of microseconds since
 2000-01-01, rather than a string rendered in the server's timezone.
 
+**From messages to envelopes.** `Stream` holds the relation cache and assembles
+transactions. It exists because the protocol is stateful in a way the envelope
+contract is not: Insert, Update, Delete and Truncate carry a relation OID and
+nothing else, so a decoder that does not retain the Relation messages preceding
+them cannot name a table at all. Run over the committed capture: **5
+transactions, 10 changes, 0 rejected by the evidence contract**, with 3 deletes
+carrying a single-column key and 4 carrying a composite one.
+
+Four things it refuses rather than guesses, because each would produce a record
+that reads as evidence and is not:
+
+- **A change whose relation was never defined.** The stream was joined mid-flight
+  or messages were lost; either way the change cannot be named, and an unnamed
+  change is a gap.
+- **A nested BEGIN, or a COMMIT with nothing open.** Silently starting a new
+  transaction would discard everything already collected.
+- **An incomplete key.** A partial key identifies the wrong row, so the columns
+  that happened to arrive are worse than none.
+- **A key tuple read as an old row.** A key tuple has one slot per column with
+  the non-key ones sent as NULL; those are placeholders for what was not
+  transmitted, not values the row held. Recording them as the old row asserts it
+  was mostly empty — and taking the whole tuple as the key reported a
+  three-column key on a table keyed on one, which is the confusion this protocol
+  was adopted to remove.
+
 **What the protocol still cannot give**, unchanged by the move: `TRUNCATE`
 carries relation OIDs and **no row count**, so the size of a truncation remains a
 catalog question; and a `DELETE` under the default replica identity carries only
