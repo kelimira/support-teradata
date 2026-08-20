@@ -994,6 +994,15 @@ commits 2000 deletes in one transaction; nominating at all requires at most 540 
 `mix-01` and 42 on `mix-02`. **The zero-spurious region and the nominating region
 do not intersect, so no fixed threshold passes at any tuning.** See #61.
 
+**`mix-01`'s row was re-measured after #67 and did not move.** Its attack walked
+the key range from 1 and took 26 rows its own baseline had already cancelled — a
+collision between the attack and the ordinary traffic before it, not between two
+draws. Corrected, the attack takes 540 rows the table still holds, which leaves
+the transaction count, the onset index, the largest single transaction of 540 and
+every error in the table above exactly as published. This scenario is one of the
+two the error figures rest on, so "unchanged" is a measurement here rather than an
+assumption: `make boundary` produces identical output before and after.
+
 The `mix-02` figure was 163 until #59. Its ramp ran for a transaction count
 chosen independently of the table it destroyed, so its tail removed rows that
 were not there; sized against the table, the largest single transaction is 42.
@@ -1285,6 +1294,29 @@ They are not tuning failures. Each says something specific.
 | `mal-03-slow-destruction` | **0.570** | `ben-07-purge-uuid-key`, an ordinary nightly purge, is at **0.573** |
 | `mal-02-escalating-blast-radius` | 0.250 | below five benign purges |
 | `mal-10b-per-relation-sweep` | 0.008 | spread across relations, so no single one is large |
+
+**The 0.570 was re-derived rather than carried forward.** Until #67, 57 of
+`mal-03`'s 228 deletions removed a row that was already gone: the scattered draw
+was independent per transaction, so keys collided across the thirty-six of them.
+The stream was not one PostgreSQL could emit, and the figure the whole conclusion
+rests on was computed from it.
+
+**The conclusion holds and the number does not move**, which is worth stating
+precisely because the opposite was the reasonable expectation. Removing the
+redundant deletions would have taken `mal-03` to 0.428 and pushed it *further*
+from `ben-07`. That is not the repair the scenario asks for. `mal-03` declares
+thirty-six transactions removing 634, 719 and 647 rows in turn — 24,000 of 40,000
+rows, sixty percent of the table, in its own description — so the defect is that
+57 of those deletions were aimed at rows that were already gone, not that the
+scenario destroys less than it says. Corrected, it removes 228 distinct rows of a
+declared 400 and the proportion is **0.570 for the first time honestly**.
+
+The same holds for the other two: `ben-09` deletes 860 rows of 2,400 and
+`mix-01` 580 of 600, both unchanged in count and now unchanged in meaning. Every
+figure in this document computed from those three — proportions, `key_density`,
+`prefix_extent`, modal transaction size, the boundary errors in §6.4.3, and the
+gate totals above — was re-measured after the repair and is byte-identical. Only
+*which* rows are deleted moved.
 
 `mal-03` is the important row. **Three tenths of a percentage point** separate a
 slow destruction from a routine purge, and the purge is the larger of the two. No

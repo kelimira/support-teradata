@@ -64,6 +64,15 @@ Each one is either unrecoverable if retrofitted, or was a defect in the prototyp
    spends the rows it inserted. `mix-02-gradual-onset` deleted 1,334 rows from a
    400-row table for as long as it did because `proportion` clamps at 1: the
    impossibility showed up as a perfectly ordinary total loss (#59).
+10. **A row can only be deleted once.** Invariant 9 one level down, and it needs
+   its own check: three scenarios stayed well inside their declared size while
+   deleting the same key repeatedly — `ben-09` 131 of 860, `mal-03` 57 of 228,
+   `mix-01` 26 of 580 (#67). The rule is **not** "a key never repeats". A key must
+   be *live* when it is deleted: in the declared population and not yet taken, or
+   inserted since. `ben-14-test-data-reseed` deletes the same rows four cycles
+   deep and is legitimate; the reseed between the cycles is what makes it so. The
+   generator draws against the same predicate the check enforces, so the two
+   cannot disagree.
 
 ## Design principle: simplest thing that can evolve
 

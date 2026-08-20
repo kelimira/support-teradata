@@ -100,6 +100,20 @@ func (b *Builder) Tx(commitTime string, fn func(*Tx)) *Builder {
 
 func (b *Builder) Envelopes() []evidence.Envelope { return b.envelopes }
 
+// Spent reports the keys a relation no longer holds, given the transactions
+// built so far. Pass it to a key generator so a draw cannot take a row that is
+// already gone.
+//
+// Read from the builder's own evidence rather than tracked beside it, for the
+// same reason `remainingRows` is: a scenario assembled from several segments
+// must size the later ones against what the earlier ones left, and a number
+// restated in two places drifts the first time either one changes. Rows the
+// scenario re-inserted are live again and are absent here, so a reseed is
+// unaffected.
+func (b *Builder) Spent(schema, table string) map[string]bool {
+	return spentKeys(b.tables, b.envelopes, schema, table)
+}
+
 // Adopt replaces the builder's transactions with an already-composed stream,
 // keeping the declared table sizes. It is how a scenario assembled from several
 // segments reports itself as one run.

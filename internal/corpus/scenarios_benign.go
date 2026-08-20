@@ -226,7 +226,7 @@ func softDeleteSweep() Scenario {
 					if remaining < size {
 						size = remaining
 					}
-					keys := ScatteredKeys(seed, size, scaled(tableRows))
+					keys := ScatteredKeys(seed, size, scaled(tableRows), b.Spent("crm", "contacts"))
 					seed++
 					remaining -= size
 					at += 1

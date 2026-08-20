@@ -25,13 +25,32 @@ import (
 // Only a deletion the scenario cannot account for draws on the declared
 // population.
 
+// A row can only be deleted once, and the count above cannot see it.
+//
+// The accounting was per-relation, so three scenarios stayed inside their
+// declared size while deleting the same key repeatedly: `ben-09` 131 times,
+// `mal-03` 57, `mix-01` 26 (#67). A stream describing 228 deletions of which 57
+// remove a row that is already gone is not a stream PostgreSQL can emit, and
+// every figure computed from it counts messages rather than rows.
+//
+// The rule is NOT "a key never repeats". `ben-14-test-data-reseed` deletes the
+// rows it inserted, four cycles deep, and a reseed that reuses its key range is
+// entirely legitimate. The rule is that a key must be LIVE when it is deleted:
+// present in the declared population and not yet taken, or inserted since. That
+// is what `gone` below tracks, and it is the same predicate the generator draws
+// against, so the two cannot disagree.
+
 // budget is one relation's row accounting as a scenario's stream is applied.
 type budget struct {
-	declared  int            // rows the scenario said the relation held
-	available int            // how many of those are still there
-	taken     int            // deletions charged to the declared population
-	own       map[string]int // live rows the scenario inserted itself, by key
-	emptied   bool           // a TRUNCATE removed everything, tracked or not
+	declared  int             // rows the scenario said the relation held
+	available int             // how many of those are still there
+	deleted   int             // DELETE messages the relation received, all of them
+	taken     int             // deletions charged to the declared population
+	own       map[string]int  // live rows the scenario inserted itself, by key
+	gone      map[string]bool // keys whose row has been deleted and not put back
+	redeleted int             // deletions of a row that was already gone
+	firstDup  string          // the first such key, so a refusal can name one
+	emptied   bool            // a TRUNCATE removed everything, tracked or not
 }
 
 // deletionBudgets replays a scenario's stream against its declared table sizes.
@@ -45,7 +64,11 @@ func deletionBudgets(declared map[string]int, envelopes []evidence.Envelope) map
 		b, ok := budgets[rel]
 		if !ok {
 			size := declared[rel]
-			b = &budget{declared: size, available: size, own: map[string]int{}}
+			b = &budget{
+				declared: size, available: size,
+				own:  map[string]int{},
+				gone: map[string]bool{},
+			}
 			budgets[rel] = b
 		}
 		return b
@@ -59,19 +82,41 @@ func deletionBudgets(declared map[string]int, envelopes []evidence.Envelope) map
 			b := get(c.Schema + "." + c.Table)
 			switch c.Operation {
 			case evidence.OpInsert:
-				b.own[keyOf(c)]++
+				// The row is there again, so it can be deleted again.
+				k := keyOf(c)
+				b.own[k]++
+				delete(b.gone, k)
 			case evidence.OpDelete:
+				b.deleted++
 				// A row the scenario inserted is spent first: it is the one the
 				// scenario can account for.
 				k := keyOf(c)
 				if b.own[k] > 0 {
 					b.own[k]--
+					b.gone[k] = true
 					continue
 				}
+				if b.gone[k] {
+					// The row was already taken and nothing put it back. This
+					// is charged to nothing, because there is nothing to charge
+					// it to — it is a message describing a row that is not
+					// there.
+					b.redeleted++
+					if b.firstDup == "" {
+						b.firstDup = k
+					}
+					continue
+				}
+				b.gone[k] = true
 				b.taken++
 				b.available--
 			case evidence.OpTruncate:
-				// Everything goes, including rows nobody tracked.
+				// Everything goes, including rows nobody tracked. Untracked
+				// rows are why a deletion after a truncate is refused outright
+				// rather than judged key by key.
+				for k := range b.own {
+					b.gone[k] = true
+				}
 				b.own = map[string]int{}
 				b.available = 0
 				b.emptied = true
@@ -99,6 +144,17 @@ func validateRelationBudget(s Scenario, declared map[string]int, envelopes []evi
 
 	for _, rel := range relations {
 		b := budgets[rel]
+
+		// Checked before the size comparison and independently of it: these
+		// scenarios stayed comfortably inside their declared size while
+		// deleting rows that were no longer there, so the count-based refusal
+		// below cannot see them (#67).
+		if b.redeleted > 0 {
+			return fmt.Errorf("scenario %q deletes %d row(s) from %s that were already gone, the first of them %s; "+
+				"a row can only be deleted once, and a re-deletion inflates every figure computed from the delete count",
+				s.ID, b.redeleted, rel, b.firstDup)
+		}
+
 		if b.taken == 0 {
 			continue
 		}
@@ -119,6 +175,34 @@ func validateRelationBudget(s Scenario, declared map[string]int, envelopes []evi
 			s.ID, b.taken, rel, b.declared)
 	}
 	return nil
+}
+
+// spentKeys reports the keys a relation no longer holds after the transactions
+// already built — the rows a later draw must not take again.
+//
+// It is the generator's half of the invariant above, and it is deliberately the
+// same replay rather than a second implementation of the same idea: a key the
+// scenario re-inserted is live again and is absent here, so a reseed can spend
+// its own rows as many times as it likes while a scattered draw still cannot
+// take a row twice.
+//
+// Only single-column `id` keys are reported, because that is what the key
+// generators produce. A composite key is not a candidate for one of these
+// draws, and validateRelationBudget is what catches a violation on any key
+// shape.
+func spentKeys(declared map[string]int, envelopes []evidence.Envelope, schema, table string) map[string]bool {
+	b, ok := deletionBudgets(declared, envelopes)[schema+"."+table]
+	if !ok {
+		return nil
+	}
+	out := make(map[string]bool, len(b.gone))
+	for k := range b.gone {
+		id, single := strings.CutPrefix(k, "id=")
+		if single && !strings.Contains(id, "\x1f") {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // remainingRows reports how many of a relation's declared rows survive the

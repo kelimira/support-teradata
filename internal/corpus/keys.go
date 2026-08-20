@@ -1,6 +1,9 @@
 package corpus
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
 // Key distributions. Which of these a scenario uses is the whole point of that
 // scenario: key-range shape is a discriminator, and its assumption — that a
@@ -20,13 +23,27 @@ func PrefixKeys(from, count int) []string {
 	return out
 }
 
-// ScatteredKeys returns count distinct keys spread across [1, space].
+// ScatteredKeys returns count distinct keys spread across [1, space], skipping
+// any the relation no longer holds.
 //
 // This is what a soft-delete sweep looks like: rows were flagged at arbitrary
 // points in the table's life, so the deleted keys have no locality at all. It
 // is also what destruction looks like, which is exactly the problem — the same
 // shape arrives from a benign job and from an attack.
-func ScatteredKeys(seed uint64, count, space int) []string {
+//
+// `taken` is what makes the draw honest across batches, and it is the reason
+// this function is no longer pure. Each batch drew independently, so keys
+// collided between batches within one scenario and the stream deleted rows that
+// were already gone — 131 of `ben-09`'s 860 deletions, 57 of `mal-03`'s 228
+// (#67). Pass `Builder.Spent`, which reads the rows already destroyed out of the
+// evidence built so far; a row the scenario re-inserted is live again and is not
+// in it.
+func ScatteredKeys(seed uint64, count, space int, taken map[string]bool) []string {
+	if free := space - within(taken, space); count > free {
+		panic(fmt.Sprintf("scattered draw of %d key(s) from a space of %d with only %d row(s) left; "+
+			"a relation cannot give up rows it does not hold", count, space, free))
+	}
+
 	r := newRNG(seed)
 	seen := make(map[int]struct{}, count)
 	out := make([]string, 0, count)
@@ -36,9 +53,26 @@ func ScatteredKeys(seed uint64, count, space int) []string {
 			continue
 		}
 		seen[k] = struct{}{}
-		out = append(out, fmt.Sprintf("%d", k))
+		id := fmt.Sprintf("%d", k)
+		if taken[id] {
+			continue
+		}
+		out = append(out, id)
 	}
 	return out
+}
+
+// within counts how many of the taken keys fall inside [1, space]. Keys outside
+// it are rows of the same relation the draw could never have returned anyway —
+// a scenario's own later inserts, typically.
+func within(taken map[string]bool, space int) int {
+	n := 0
+	for k := range taken {
+		if v, err := strconv.Atoi(k); err == nil && v >= 1 && v <= space {
+			n++
+		}
+	}
+	return n
 }
 
 // UUIDKeys returns count version-4-shaped identifiers.
@@ -65,22 +99,45 @@ func UUIDKeys(seed uint64, count int) []string {
 	return out
 }
 
-// WholeRangeKeys returns count keys spanning the full key space evenly.
+// WholeRangeKeys returns count keys spanning the full key space evenly, drawn
+// from the rows the relation still holds.
 //
 // Destruction takes the table, not a slice of it, so the deleted keys reach
 // from the lowest to the highest. Evenly spaced rather than scattered so that a
 // fixture using it is visibly different from ScatteredKeys when read.
-func WholeRangeKeys(count, space int) []string {
+//
+// `taken` is the same argument as ScatteredKeys'. `mix-01`'s attack walked the
+// key space from 1 and took 26 rows its own baseline had already cancelled
+// (#67) — the collision there is not between two draws but between the attack
+// and the ordinary application traffic that ran before it, which is why the
+// exclusion is read from the evidence rather than from a draw's own history.
+//
+// The survivors are listed rather than walked-and-probed so that the spacing
+// stays even as rows are removed. `space` is a scaled table size, so the list
+// is small.
+func WholeRangeKeys(count, space int, taken map[string]bool) []string {
 	if count <= 0 {
 		return nil
 	}
-	step := space / count
+	live := make([]string, 0, space)
+	for k := 1; k <= space; k++ {
+		id := fmt.Sprintf("%d", k)
+		if !taken[id] {
+			live = append(live, id)
+		}
+	}
+	if count > len(live) {
+		panic(fmt.Sprintf("whole-range draw of %d key(s) from a space of %d with only %d row(s) left; "+
+			"a relation cannot give up rows it does not hold", count, space, len(live)))
+	}
+
+	step := len(live) / count
 	if step < 1 {
 		step = 1
 	}
 	out := make([]string, 0, count)
-	for k := 1; len(out) < count && k <= space; k += step {
-		out = append(out, fmt.Sprintf("%d", k))
+	for i := 0; i < len(live) && len(out) < count; i += step {
+		out = append(out, live[i])
 	}
 	return out
 }

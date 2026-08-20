@@ -166,6 +166,13 @@ sits at proportion **0.570** against a routine nightly purge at **0.573**, so no
 threshold divides them at any value. Separating those needs periodicity, which
 needs history the MVP does not keep. See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §6.8.
 
+That pair of numbers was re-derived after #67, which found that 57 of `mal-03`'s
+228 deletions removed a row that was already gone. The conclusion survives and
+the figure is unchanged — the repair points those deletions at rows that exist
+rather than removing them, because the scenario declares how many rows each
+transaction takes. It is quoted here as a measurement of a stream a database
+could actually produce, which until now it was not.
+
 No estimator is wired to a finding yet, so a `Finding` carries no recovery
 boundary. That matters more than the missed detections — the design's own position
 is that the boundary must exist **whether or not detection fires**, because the

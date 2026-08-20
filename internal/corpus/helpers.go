@@ -107,7 +107,8 @@ func erasureShape(sourceID string, subjects, days int, burst bool) *Builder {
 				if count < 1 {
 					count = 1
 				}
-				tx.Delete(r.schema, r.table, ScatteredKeys(seed+uint64(len(r.table)), count, scaled(r.rows)))
+				tx.Delete(r.schema, r.table,
+					ScatteredKeys(seed+uint64(len(r.table)), count, scaled(r.rows), b.Spent(r.schema, r.table)))
 			}
 		})
 	}

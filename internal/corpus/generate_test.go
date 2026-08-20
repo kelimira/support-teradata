@@ -26,7 +26,7 @@ func malicious() corpus.Scenario {
 		Build: func() *corpus.Builder {
 			b := corpus.NewBuilder("prod-postgres-01").Table("public", "orders", 1000)
 			b.Tx("2026-08-19T02:00:00.000000Z", func(tx *corpus.Tx) {
-				tx.Delete("public", "orders", corpus.WholeRangeKeys(50, 1000))
+				tx.Delete("public", "orders", corpus.WholeRangeKeys(50, 1000, nil))
 			})
 			return b
 		},
@@ -87,10 +87,10 @@ func TestGenerationIsReproducible(t *testing.T) {
 // most likely to drift, since the obvious implementation reaches for math/rand.
 func TestKeyDistributionsAreStable(t *testing.T) {
 	for name, gen := range map[string]func() []string{
-		"scattered": func() []string { return corpus.ScatteredKeys(7, 40, 10000) },
+		"scattered": func() []string { return corpus.ScatteredKeys(7, 40, 10000, nil) },
 		"uuid":      func() []string { return corpus.UUIDKeys(7, 40) },
 		"prefix":    func() []string { return corpus.PrefixKeys(1, 40) },
-		"whole":     func() []string { return corpus.WholeRangeKeys(40, 10000) },
+		"whole":     func() []string { return corpus.WholeRangeKeys(40, 10000, nil) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, b := gen(), gen()
@@ -116,7 +116,7 @@ func TestKeyDistributionsAreStable(t *testing.T) {
 func TestDistributionsHaveDifferentShapes(t *testing.T) {
 	const space = 100000
 	prefix := corpus.PrefixKeys(1, 100)
-	scattered := corpus.ScatteredKeys(11, 100, space)
+	scattered := corpus.ScatteredKeys(11, 100, space, nil)
 
 	if prefix[len(prefix)-1] != "100" {
 		t.Errorf("prefix keys should be contiguous from 1, ended at %s", prefix[len(prefix)-1])

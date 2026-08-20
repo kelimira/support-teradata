@@ -158,7 +158,7 @@ func slowDestruction() Scenario {
 			nextInsert := scaled(tableRows) + 1
 			for i := 0; i < 36; i++ {
 				count := scaled(cycle[i%len(cycle)])
-				keys := ScatteredKeys(r.next(), count, live)
+				keys := ScatteredKeys(r.next(), count, live, b.Spent("public", "invoices"))
 				at += 1020 + ((i * 173) % 401)
 				b.Tx(clockAt("2026-08-18T21:07:33.000000Z", at), func(tx *Tx) {
 					tx.Delete("public", "invoices", keys)
@@ -309,7 +309,8 @@ func perRelationSweep() Scenario {
 				rel := r
 				at += 45
 				b.Tx(clockAt("2026-08-19T11:30:00.000000Z", at), func(tx *Tx) {
-					tx.Delete(rel.schema, rel.table, ScatteredKeys(uint64(len(rel.table)), scaled(rel.perSubject*40), scaled(rel.rows)))
+					tx.Delete(rel.schema, rel.table, ScatteredKeys(
+						uint64(len(rel.table)), scaled(rel.perSubject*40), scaled(rel.rows), b.Spent(rel.schema, rel.table)))
 				})
 			}
 			return b
@@ -450,7 +451,8 @@ func abruptOnsetInQuietBaseline() Scenario {
 
 			attack := NewBuilder("mix-01-abrupt-onset-quiet-baseline")
 			attack.Tx(onsetAt, func(tx *Tx) {
-				tx.Delete("public", "orders", WholeRangeKeys(scaled(tableRows)*90/100, scaled(tableRows)))
+				tx.Delete("public", "orders", WholeRangeKeys(
+					scaled(tableRows)*90/100, scaled(tableRows), baseline.Spent("public", "orders")))
 			})
 
 			merged := NewBuilder("mix-01-abrupt-onset-quiet-baseline").Table("public", "orders", scaled(tableRows))
