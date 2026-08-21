@@ -154,7 +154,19 @@ func TestFaultMatrix(t *testing.T) {
 		{name: "no fault at all (control)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			// Cancellable, and cancelled on the way out. A faulted Run returns
+			// without draining the envelope channel, so the fixture's producer
+			// blocks on send forever: measured, one leaked goroutine per faulted
+			// run, twenty across a full matrix execution.
+			//
+			// That is faithful to a real crash, which kills the process and takes
+			// the goroutine with it. It is not faithful to a TEST, where it means
+			// this package can never run under a leak detector -- and a leak
+			// detector is how the next such bug gets found in code that is not
+			// simulating a crash.
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
 			store := ledger.NewMemory()
 			envs := txns(t, total)
 
@@ -290,13 +302,18 @@ func TestACrashNeverAcknowledgesPastTheLedger(t *testing.T) {
 	ctx := context.Background()
 
 	for _, at := range []int{1, 2, 3, 4, 5, 6} {
+		// A separate context for the RUN only: cancelling it releases the
+		// producer the faulted run left blocked on send, while the assertions
+		// below still need a live context to query the ledger.
+		runCtx, cancel := context.WithCancel(ctx)
 		store := ledger.NewMemory()
 		envs := txns(t, 6)
 
 		src := &checkpointingSource{Source: fixture.New("fault-src", envs)}
 		crashed := &crashingLedger{inner: store, crashAfterAccept: at}
 
-		_ = pipeline.New(src, crashed).Run(ctx)
+		_ = pipeline.New(src, crashed).Run(runCtx)
+		cancel()
 
 		if !src.hasThrough {
 			continue // nothing was acknowledged, which is trivially safe

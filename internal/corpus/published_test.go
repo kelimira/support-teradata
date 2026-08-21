@@ -47,6 +47,11 @@ func TestPublishedCountsMatchTheRepository(t *testing.T) {
 	}
 	readme := readFile(t, filepath.Join(root, "README.md"))
 	design := readFile(t, filepath.Join(root, "docs", "MVP-DESIGN.md"))
+	// The third file, added because review seeded wrong counts here and the gate
+	// stayed green: it read two documents while the decay it was written for is
+	// a figure published in several. testing.md is also where the M3 gate text
+	// lives, so it is read more often than either of the others.
+	testing_ := readFile(t, filepath.Join(root, "docs", "design", "testing.md"))
 
 	benign, malicious := 0, 0
 	for _, s := range corpus.All() {
@@ -78,6 +83,23 @@ func TestPublishedCountsMatchTheRepository(t *testing.T) {
 		{"corpus scenarios", design, "docs/MVP-DESIGN.md", `\((\d+) scenarios`, len(corpus.All())},
 		{"benign scenarios", design, "docs/MVP-DESIGN.md", `(\d+) benign`, benign},
 		{"malicious scenarios", design, "docs/MVP-DESIGN.md", `(\d+) malicious`, malicious},
+		// ANCHORED to their sentence, not to the bare noun. A pattern of
+		// `(\d+) scenarios` matches this document five times, and four of those
+		// are denominators of unrelated measurements -- "0.111..1 (21
+		// scenarios)" is a range over the scenarios that HAVE a modal share, not
+		// a corpus total.
+		//
+		// That is the other half of the first-match problem, and checking every
+		// occurrence makes it WORSE rather than better: matching all five and
+		// demanding they equal 24 fails on figures that are perfectly correct.
+		// Matching every occurrence is only safe when the pattern is specific
+		// enough that every occurrence IS the same figure.
+		{"corpus scenarios", testing_, "docs/design/testing.md",
+			`internal/corpus` + "`" + `\*\*, ([\w-]+) scenarios`, len(corpus.All())},
+		{"malicious scenarios", testing_, "docs/design/testing.md",
+			`scenarios: (\w+)\s+malicious`, malicious},
+		{"benign scenarios", testing_, "docs/design/testing.md",
+			`malicious and (\w+) benign`, benign},
 	} {
 		found := allNumbers(tc.doc, tc.pattern)
 		if len(found) == 0 {
