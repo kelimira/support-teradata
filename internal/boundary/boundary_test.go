@@ -67,6 +67,30 @@ func TestHarnessReportsTheNaiveEstimatorAsEarly(t *testing.T) {
 		t.Logf("%-38s onset=%3d nominated=%3d error=%+4d (%+.0fs)", r.Scenario, r.Onset, r.Nominated, r.Error, r.ErrorSeconds)
 	}
 	t.Logf("worst early miss: %d transactions (%.0fs)", sum.WorstEarly, sum.WorstEarlySeconds)
+
+	// And it does NOT pass the gate, for a reason the early-miss figure does not
+	// show: it nominates a boundary on almost every benign window.
+	//
+	// This assertion exists because the fact was missing from the record. The
+	// test above checks WorstEarly and Late and never asked Passes(), so
+	// "never late by construction" -- which is true -- got quoted as though the
+	// estimator were a usable conservative fallback. It is not one: an
+	// unconditional FirstDestructive proposes a recovery point on ordinary
+	// purge traffic, which is the false-positive failure one level down from
+	// the one this product exists to prevent.
+	ok, why := sum.Passes()
+	if ok {
+		t.Error("the naive estimator now PASSES the gate. That is a real change in what " +
+			"the control means -- it was kept as an example of an estimator that is safe " +
+			"on timing and unusable in practice, and a passing control cannot play that role")
+	}
+	if sum.Spurious == 0 {
+		t.Error("the naive estimator nominated on no benign scenario. Either the benign " +
+			"corpus has stopped containing deletions, or this control has changed meaning")
+	}
+	t.Logf("does not pass the gate, as intended: %s", why)
+	t.Logf("spurious on %d of %d graded scenarios; nominated on %d",
+		sum.Spurious, sum.Scenarios, sum.Nominated)
 }
 
 // The failure that matters, and the one the design predicted. A threshold
