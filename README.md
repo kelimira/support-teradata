@@ -8,7 +8,7 @@ transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
 > **Status:** M1 met, M2 partly met, M3 mostly built. 17 packages, 24 corpus
-> scenarios and four commands exist, and the connector now streams from a live
+> scenarios and five commands exist, and the connector now streams from a live
 > PostgreSQL. The coverage gap the scope rests on is measured rather than assumed
 > (§1.1.1 of the design).
 >
@@ -166,6 +166,25 @@ scripts/probe-stream-dilution.sh <container> <db> <user>
 # alone, and with ordinary application traffic committing beside it
 scripts/workload.sh <container> <db> <user> ./captured
 ```
+
+### The demo, with the dashboard
+
+```bash
+# 1. serve dbwatch's dashboard, backed by Quell instead of the platform
+go run ./cmd/quell-ui &
+
+# 2. run the demo; each beat's finding lands on the board
+make demo
+```
+
+`cmd/quell-ui` serves dbwatch's own `demo/web_ui.html` **unmodified** and answers
+the two endpoints it polls, so the dashboard cannot tell that Quell is replying
+rather than the platform. The one substitution is the page's hard-coded API
+origin, which is pointed back at whoever served it.
+
+It is a **demo surface, not the integration**. The real path is Quell emitting
+signals onto the dbwatch bus for the platform's own scoring engine — see
+[`docs/design/integration.md`](docs/design/integration.md).
 
 ## Milestones
 

@@ -1,0 +1,68 @@
+{
+  "finding_id": "bf8884a0f3272515",
+  "ruleset_version": "1",
+  "feature_version": "1",
+  "source_id": "ui-fixture",
+  "verdict": "finding",
+  "severity": "high",
+  "tables": [
+    {
+      "relation": "qw.events",
+      "rows_deleted": 19000,
+      "truncated": false,
+      "table_size": 20000,
+      "size_known": true,
+      "proportion": 0.95,
+      "refilled": false,
+      "keys_numeric": true,
+      "keys_composite": false,
+      "extent_observed": false,
+      "key_shape_known": false,
+      "prefix_extent": 0,
+      "key_density": 0
+    }
+  ],
+  "relations": [
+    "qw.events"
+  ],
+  "relations_touched": [
+    "qw.events"
+  ],
+  "rows_deleted": 19000,
+  "relations_truncated": 0,
+  "proportion": 0.95,
+  "proportion_known": true,
+  "proportion_coverage": 1,
+  "observed": {
+    "first_destructive": {
+      "transaction_ref": "28650",
+      "commit_position": "0/A4D18D08",
+      "commit_time": "2026-08-21T17:01:54.882642Z"
+    },
+    "last_destructive": {
+      "transaction_ref": "28650",
+      "commit_position": "0/A4D18D08",
+      "commit_time": "2026-08-21T17:01:54.882642Z"
+    },
+    "destructive_transactions": 1,
+    "evidence_ids": [
+      "captured-01:1:00000000a4d18d08"
+    ]
+  },
+  "benign_patterns_checked": [
+    {
+      "name": "delete-then-refill",
+      "applied": true,
+      "suppresses": false,
+      "detail": "removed rows were replaced at a ratio of 0.00, too low to account for the removal"
+    },
+    {
+      "name": "batch-quantisation",
+      "applied": false,
+      "reason": "recorded, not applied: quantisation describes a job, and this window is not known to be one job (#47)",
+      "suppresses": false,
+      "detail": "modal transaction size 19000, 100% of destructive transactions at that size, 1 distinct sizes"
+    }
+  ],
+  "explanation": "19000 rows deleted, up to 95.0% of a single relation, with no benign pattern accounting for it"
+}

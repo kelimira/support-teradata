@@ -1,0 +1,12 @@
+# Playwright is installed on demand by the nightly UI test and by anyone running
+# `make ui-test` locally. It is not a dependency of the product — the Go module
+# still has exactly one — so it is never committed.
+node_modules/
+package-lock.json
+
+# Built by scripts/ui_test.js and removed on exit; present only if a run died.
+.ui-test-bin
+
+# Screenshots and traces from a local Playwright run.
+.playwright-mcp/
+test-results/

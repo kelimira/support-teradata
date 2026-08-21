@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto
+.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test
 
 help:
 	@echo "Quell - available targets"
@@ -15,6 +15,7 @@ help:
 	@echo "  separation    feature table per scenario, and whether the risky pairs differ"
 	@echo "  boundary      how far each estimator misses the transaction where an attack began"
 	@echo "  demo          narrated demo: ordinary work is silent, one transaction is not"
+	@echo "  ui-test       drive the dashboard through a real browser (nightly, not in check)"
 	@echo "  rules         M2 exit gate: findings on the malicious corpus, none on the benign"
 	@echo ""
 	@echo "Arriving with M2:"
@@ -85,5 +86,15 @@ demo:
 # No pauses, for recording.
 demo-auto:
 	bash scripts/demo.sh --auto
+
+# Dashboard tests, through a real browser. Not part of `check`: it needs a
+# browser download, and the failure it exists to catch -- a dashboard that
+# renders perfectly while polling the wrong host -- is a nightly concern, not a
+# per-commit one. Needs dbwatch's demo/web_ui.html; set QUELL_UI_HTML if it is
+# not at the default path.
+ui-test:
+	npm install --no-save playwright
+	npx playwright install chromium
+	node scripts/ui_test.js
 
 check: check-docs test test-race
