@@ -284,6 +284,12 @@ been observed to fail is an assumption.
 
 - **Go**, minimal dependencies, standard library first, single-binary distribution.
   Same idiom as the sibling projects: no frameworks, YAML for config and rules.
+  **One dependency, deliberately**: `github.com/jackc/pgx/v5` for the replication
+  connection, because the alternative was implementing SCRAM-SHA-256 by hand.
+  `pgconn` and `pgproto3` only; the higher-level pgx API is not used, and neither
+  is `pglogrepl` — it ships a second, laxer pgoutput decoder alongside ours. See
+  [`docs/design/evidence.md`](docs/design/evidence.md), "The live transport".
+  Taking it sets the module's minimum Go to 1.25.
 - **Every rule ships with a positive and a negative fixture.** No exceptions.
 - **Versioned everything**: envelope schema, feature set, ruleset. The version is
   stamped on every finding.

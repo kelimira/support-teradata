@@ -18,6 +18,19 @@ import (
 type Transport interface {
 	// Next returns the next protocol message, blocking until one arrives.
 	// It returns io.EOF when the stream ends.
+	//
+	// THE RETURNED SLICE IS VALID ONLY UNTIL THE NEXT CALL TO Next. A live
+	// transport hands back a window into the driver's receive buffer, which is
+	// refilled in place; measured against a real server, 77 of 181 retained
+	// payloads had been overwritten by later messages. Anything a consumer keeps
+	// must be copied, and the decoder does copy -- every string and every column
+	// value is allocated fresh.
+	//
+	// This is stated here rather than only in the implementation because it is a
+	// property of the SEAM: a second transport that copies would be correct but
+	// wasteful, and a future consumer that retains would be silently wrong. The
+	// mutation that makes Next copy defensively survives the entire suite, which
+	// is exactly why the hazard has to be written down.
 	Next(ctx context.Context) ([]byte, error)
 
 	// Confirm tells the server that everything up to lsn is durably stored, so

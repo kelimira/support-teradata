@@ -69,19 +69,72 @@ jobs:
         with:
           go-version: stable
 
+      # wal_level=logical is a command-line setting, which a `services:` block
+      # cannot supply -- hence docker run rather than a service container.
+      - name: PostgreSQL with logical replication
+        if: steps.detect.outputs.module == 'true'
+        run: |
+          docker run -d --name quell-pg -p 5432:5432 \
+            -e POSTGRES_USER=quell -e POSTGRES_PASSWORD=quell -e POSTGRES_DB=quell \
+            postgres:15-alpine \
+            -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10
+          # Wait on the real condition, not on pg_isready. The entrypoint runs a
+          # temporary server during initdb, and pg_isready reports READY against
+          # it -- before the requested database exists. Waiting on that races,
+          # and lost: `database "quell" does not exist`.
+          #
+          # Asserting wal_level is the same statement, so this cannot pass early
+          # and cannot pass against a server started at wal_level=replica, which
+          # would accept the connection and then refuse every slot -- a failure
+          # that reads like a broken test rather than a broken server.
+          for _ in $(seq 1 60); do
+            if docker exec quell-pg psql -U quell -d quell -tAc 'SHOW wal_level' 2>/dev/null \
+                 | grep -qx logical; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${ready:-0}" != 1 ]; then
+            echo "::error::PostgreSQL never became reachable at wal_level=logical."
+            docker logs quell-pg 2>&1 | tail -40
+            exit 1
+          fi
+
       - name: Vet, test, race
         if: steps.detect.outputs.module == 'true'
+        env:
+          QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
         run: |
           go vet ./...
           go test ./...
           go test -race ./...
+
+      # Everything else in this repository is verified against recorded bytes,
+      # which cannot show that a replication connection still opens. One test
+      # can, and it SKIPS when no database is reachable -- so a green suite
+      # would otherwise report success for the one thing nobody ran.
+      #
+      # -count=1 because `go test` serves cached passes, which has already
+      # produced a green run of a suite that did not execute.
+      - name: The live replication test ran rather than skipped
+        if: steps.detect.outputs.module == 'true'
+        env:
+          QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
+        run: |
+          go test ./internal/replication/ -run TestLiveReplicationRoundTrip -v -count=1 \
+            | tee live.log
+          if ! grep -q -- '--- PASS: TestLiveReplicationRoundTrip' live.log; then
+            echo "::error::The live replication test did not run. A skipped test is not a pass."
+            exit 1
+          fi
 
       # Say what was actually verified. A green check that does not state its
       # scope invites the reader to assume the largest possible one.
       - name: Report what was verified
         run: |
           if [ "${{ steps.detect.outputs.module }}" = "true" ]; then
-            echo "::notice::Verified: go vet, go test, go test -race."
+            echo "::notice::Verified: go vet, go test, go test -race, and one live replication round-trip against PostgreSQL 15 at wal_level=logical."
           else
             echo "::notice::No Go module yet. This job verified only that no Go sources exist outside a module. It is not yet a test gate."
           fi

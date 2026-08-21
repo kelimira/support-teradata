@@ -1,0 +1,409 @@
+package replication
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
+)
+
+// Options configures a replication connection.
+type Options struct {
+	// ConnString is an ordinary libpq connection string or URL. The replication
+	// parameter is set by Connect and any value here for it is overridden.
+	ConnString string
+
+	// Slot is an existing logical replication slot using the pgoutput plugin.
+	// This package never creates or drops one: a slot is what holds WAL on the
+	// server, so creating one is an operational act with a disk-space
+	// consequence, and dropping one destroys the client's place in the stream.
+	Slot string
+
+	// Publication names the publication whose tables are streamed.
+	Publication string
+
+	// StartLSN is where to resume. Zero asks the server for the slot's own
+	// confirmed position, which is the correct resume point after a restart --
+	// it is the last thing this client durably stored and acknowledged.
+	StartLSN uint64
+}
+
+// ErrClosed is returned by Next and Confirm once Close has been called. It is a
+// distinct error rather than io.EOF because an ended stream and a closed client
+// are different events: the first means the server has no more to say, the second
+// means we stopped listening.
+var ErrClosed = errors.New("the replication connection is closed")
+
+// Conn is a live replication stream. It implements pgoutput.Transport.
+type Conn struct {
+	pg *pgconn.PgConn
+
+	// recv and send are the two things this type does to a socket, as function
+	// fields rather than direct calls on pg.
+	//
+	// They exist so the keepalive rule below can be tested without a database.
+	// That rule is the most consequential line in the package and its failure is
+	// invisible from above -- a test that only reads envelopes cannot see it --
+	// so it is worth a seam. This is the same trade pgoutput.Transport already
+	// makes one layer up.
+	recv func(context.Context) (pgproto3.BackendMessage, error)
+	send func([]byte) error
+
+	// query issues a simple query and flushes it. START_REPLICATION goes through
+	// here rather than straight to the frontend so the handshake is testable:
+	// a refused handshake reported as success streams nothing while looking
+	// healthy, and that mutation survived the suite until this seam existed.
+	query func(string) error
+
+	// shutdown closes the underlying socket. It is a field for the same reason
+	// the others are: without it, "Close never actually closes anything" is a
+	// mutation no test without a database can kill, and it survived one.
+	shutdown func(context.Context) error
+
+	// mu guards confirmed, closed, and every write to the server -- including the
+	// Terminate that Close sends, which an earlier version of this comment
+	// claimed and the code did not do. That omission was a real data race on the
+	// protocol write buffer, found by review: Close's Terminate and Confirm's
+	// standby status update wrote the same unsynchronised slice header.
+	//
+	// The position and the bytes belong under one lock for a second reason: a
+	// status update must not be built from a position another goroutine changes
+	// before the bytes reach the wire, or a later, larger acknowledgement arrives
+	// behind an earlier, smaller one and asks the server to rewind.
+	//
+	// Receiving runs concurrently with sending, which is what a full-duplex
+	// CopyBoth stream is for. Only senders contend.
+	mu sync.Mutex
+
+	// confirmed is the last position handed to Confirm. It is the ONLY position
+	// this connection will ever report to the server -- see answerKeepalive.
+	confirmed uint64
+
+	// closed makes Close idempotent. pgconn's own Close is not safe to call
+	// twice concurrently: both callers pass its status check and both reach a
+	// close of the same channel.
+	closed bool
+
+	// receiving counts the goroutines currently inside a receive. Close waits on
+	// it, so the socket is never closed underneath an in-flight Next -- which
+	// races pgconn's connection state, and is exactly what pgoutput.Source does:
+	// it parks a goroutine in Next while another calls Close.
+	receiving sync.WaitGroup
+
+	// endLife is cancelled by Close to make a parked receive return. Without it,
+	// waiting for the receive to finish would deadlock against a server that is
+	// simply quiet.
+	lifetime context.Context
+	endLife  context.CancelFunc
+
+	// now is time.Now, replaceable so a test can assert on the encoded timestamp.
+	now func() time.Time
+}
+
+// Connect opens a replication connection and starts the stream.
+func Connect(ctx context.Context, opts Options) (*Conn, error) {
+	if opts.Slot == "" || opts.Publication == "" {
+		return nil, fmt.Errorf("a slot and a publication are both required")
+	}
+
+	cfg, err := pgconn.ParseConfig(opts.ConnString)
+	if err != nil {
+		return nil, fmt.Errorf("connection string: %w", err)
+	}
+	if cfg.RuntimeParams == nil {
+		cfg.RuntimeParams = map[string]string{}
+	}
+	// Without this the server opens an ordinary session and START_REPLICATION is
+	// a syntax error, which reads like a typo rather than a missing parameter.
+	cfg.RuntimeParams["replication"] = "database"
+
+	pg, err := pgconn.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+
+	c := newConn(
+		pg.ReceiveMessage,
+		pg.Frontend().SendUnbufferedEncodedCopyData,
+		func(sql string) error {
+			pg.Frontend().SendQuery(&pgproto3.Query{String: sql})
+			return pg.Frontend().Flush()
+		},
+		pg.Close,
+	)
+	c.pg = pg
+	if err := c.start(ctx, opts); err != nil {
+		c.endLife()
+		pg.Close(ctx)
+		return nil, err
+	}
+	return c, nil
+}
+
+// newConn wires the parts every Conn needs regardless of where its bytes come
+// from. It exists because Next and Close both dereference lifetime, so a Conn
+// built by a struct literal that forgot it panics -- which is what a test helper
+// did the moment the field was introduced.
+func newConn(
+	recv func(context.Context) (pgproto3.BackendMessage, error),
+	send func([]byte) error,
+	query func(string) error,
+	shutdown func(context.Context) error,
+) *Conn {
+	lifetime, endLife := context.WithCancel(context.Background())
+	return &Conn{
+		recv:     recv,
+		send:     send,
+		query:    query,
+		shutdown: shutdown,
+		now:      time.Now,
+		lifetime: lifetime,
+		endLife:  endLife,
+	}
+}
+
+// start issues START_REPLICATION and waits for the server to enter CopyBoth.
+func (c *Conn) start(ctx context.Context, opts Options) error {
+	// The slot name and publication are identifiers the caller supplies, and this
+	// is string-built SQL on a replication connection, which has no placeholder
+	// support. Reject anything that is not a plain identifier rather than quote
+	// it: the set of legal slot names is already narrow (PostgreSQL allows only
+	// lower-case letters, digits and underscore), so refusing is not a
+	// restriction anyone will notice, and it removes the injection question
+	// entirely instead of answering it.
+	if err := plainIdentifier("slot", opts.Slot); err != nil {
+		return err
+	}
+	if err := plainIdentifier("publication", opts.Publication); err != nil {
+		return err
+	}
+
+	sql := fmt.Sprintf(
+		"START_REPLICATION SLOT %s LOGICAL %s (proto_version '1', publication_names '%s')",
+		opts.Slot, formatLSN(opts.StartLSN), opts.Publication)
+
+	c.mu.Lock()
+	err := c.query(sql)
+	c.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("send START_REPLICATION: %w", err)
+	}
+
+	for {
+		msg, err := c.recv(ctx)
+		if err != nil {
+			return fmt.Errorf("awaiting the start of the stream: %w", err)
+		}
+		switch m := msg.(type) {
+		case *pgproto3.CopyBothResponse:
+			return nil // the stream is open
+		case *pgproto3.ErrorResponse:
+			return fmt.Errorf("START_REPLICATION refused: %w", pgconn.ErrorResponseToPgError(m))
+		case *pgproto3.NoticeResponse:
+			// Notices are informational and arrive before the stream opens.
+		default:
+			return fmt.Errorf(
+				"unexpected %T before the stream opened; refusing to read a stream "+
+					"whose start was not observed", m)
+		}
+	}
+}
+
+// Next returns the next pgoutput message.
+//
+// Keepalives are consumed here rather than passed up, because they are transport
+// bookkeeping and carry no evidence. Answering one is the subtle part -- see
+// answerKeepalive.
+func (c *Conn) Next(ctx context.Context) ([]byte, error) {
+	// Enrol under the lock so Close cannot begin waiting between the check and
+	// the Add. Once enrolled, Close will wait for this call to return before it
+	// touches the socket.
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrClosed
+	}
+	c.receiving.Add(1)
+	c.mu.Unlock()
+	defer c.receiving.Done()
+
+	// Return when EITHER the caller cancels or the connection is closed. Without
+	// the second, Close would wait forever on a receive parked against a quiet
+	// server -- which is the normal state of a database nobody is writing to.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(c.lifetime, cancel)()
+
+	for {
+		msg, err := c.recv(ctx)
+		if err != nil {
+			if c.lifetime.Err() != nil {
+				return nil, ErrClosed
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("receive: %w", err)
+		}
+
+		switch m := msg.(type) {
+		case *pgproto3.CopyData:
+			f, err := parseFrame(m.Data)
+			if err != nil {
+				return nil, err
+			}
+			switch f.kind {
+			case kindXLogData:
+				return f.payload, nil
+			case kindKeepalive:
+				if f.replyRequested {
+					if err := c.answerKeepalive(); err != nil {
+						return nil, fmt.Errorf("answering a keepalive: %w", err)
+					}
+				}
+			}
+
+		case *pgproto3.ErrorResponse:
+			return nil, pgconn.ErrorResponseToPgError(m)
+
+		case *pgproto3.CopyDone:
+			return nil, io.EOF
+
+		case *pgproto3.NoticeResponse, *pgproto3.ParameterStatus:
+			// Informational, and legal at any point in the stream.
+
+		default:
+			return nil, fmt.Errorf(
+				"unexpected %T on the replication stream; a message this client does "+
+					"not understand is not stepped over", m)
+		}
+	}
+}
+
+// answerKeepalive replies with the last position Confirm was given, and NOT with
+// the server's walEnd from the keepalive itself.
+//
+// Replying with walEnd is the obvious implementation and it silently destroys
+// evidence: it tells the server everything up to there is safely stored, so the
+// server frees that WAL, while the ledger may hold none of it. That is the same
+// permanent gap as acknowledging on receipt -- except it happens on the server's
+// timer, so no test that only reads envelopes would ever see it, and in
+// production it would look like a database that was simply quiet.
+//
+// Zero is the correct answer before anything is confirmed. The server reads it
+// as "this client has stored nothing", which is true, and holds the WAL.
+func (c *Conn) answerKeepalive() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sendStatusLocked(c.confirmed, false)
+}
+
+// Confirm tells the server it may release WAL up to lsn.
+//
+// Callers must have durably stored everything up to lsn first. internal/pipeline
+// is what enforces that, and it takes the position from the ledger rather than
+// from the envelope in hand.
+// The context is honoured up to the point of the write and no further: the
+// underlying send has no deadline, so a full socket buffer blocks regardless.
+// Saying so is better than a signature that implies otherwise.
+func (c *Conn) Confirm(ctx context.Context, lsn uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return ErrClosed
+	}
+
+	// Never move backwards. A retry or a late acknowledgement arriving out of
+	// order would otherwise ask the server to rewind its idea of what is stored,
+	// and the server is entitled to act on the smaller number.
+	if lsn > c.confirmed {
+		c.confirmed = lsn
+	}
+	return c.sendStatusLocked(c.confirmed, false)
+}
+
+// sendStatusLocked writes a standby status update. The caller must hold mu; the
+// position and the bytes on the wire must not be separated by another sender.
+func (c *Conn) sendStatusLocked(lsn uint64, replyRequested bool) error {
+	body := standbyStatus(lsn, c.now().UnixMicro(), replyRequested)
+
+	buf, err := (&pgproto3.CopyData{Data: body}).Encode(nil)
+	if err != nil {
+		return fmt.Errorf("encoding a standby status update: %w", err)
+	}
+
+	if err := c.send(buf); err != nil {
+		return fmt.Errorf("sending a standby status update: %w", err)
+	}
+	return nil
+}
+
+// Close ends the stream. It does not drop the slot: the slot is what lets a
+// restarted client resume from where it stopped, and dropping it on shutdown
+// would mean every restart begins blind.
+//
+// The ordering here is the whole content of the function. An in-flight Next must
+// return BEFORE the socket is closed, or the two race pgconn's connection state;
+// and the Terminate this sends must not interleave with a Confirm writing a
+// standby status update to the same buffer. Both were confirmed data races.
+func (c *Conn) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	c.mu.Unlock()
+
+	// Cancel first, then wait: a receive parked on a quiet server would otherwise
+	// never return and this would hang on shutdown.
+	c.endLife()
+	c.receiving.Wait()
+
+	if c.shutdown == nil {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Held for the same reason every other send holds it: pg.Close writes a
+	// Terminate message through the same frontend Confirm uses.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.shutdown(ctx)
+}
+
+// formatLSN renders a position the way the replication protocol expects it,
+// as two 32-bit halves in hex separated by a slash.
+func formatLSN(lsn uint64) string {
+	return fmt.Sprintf("%X/%X", uint32(lsn>>32), uint32(lsn))
+}
+
+// plainIdentifier accepts only lower-case letters, digits and underscore --
+// exactly what PostgreSQL permits in a slot name.
+func plainIdentifier(what, s string) error {
+	if s == "" {
+		return fmt.Errorf("%s is empty", what)
+	}
+	const allowed = "abcdefghijklmnopqrstuvwxyz0123456789_"
+	for _, r := range s {
+		if !strings.ContainsRune(allowed, r) {
+			return fmt.Errorf(
+				"%s %q contains %q; only lower-case letters, digits and underscore are accepted",
+				what, s, r)
+		}
+	}
+	return nil
+}

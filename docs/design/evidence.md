@@ -115,6 +115,118 @@ The connection sits behind a `Transport` interface. That keeps the source
 testable without a database — the same reason M1 and M2 need none — and keeps the
 PostgreSQL driver decision out of everything above it.
 
+#### The live transport, and the driver decision
+
+`internal/replication` fills that seam and is the only package in the tree that
+opens a socket. It is built on **`pgx/v5/pgconn` alone** — not `pglogrepl`, not
+`lib/pq`.
+
+Two candidates were eliminated by measurement rather than preference.
+
+**`lib/pq` cannot drive a replication connection.** Its own source flags the gap
+at `conn.go:1227` — `// w.string("replication") // Sent by libpq, but we don't
+support that.` — and `CopyBothResponse` is never dispatched anywhere in the
+package. *Drive*, not *open*: unknown connection-string parameters are passed
+through to the startup packet, so `replication=database` does reach the server.
+What lib/pq cannot do is speak the protocol that follows. The first version of
+this paragraph said "cannot open", which is a stronger claim than the evidence
+supports, and review caught it.
+
+And hand-rolling the whole client means implementing **SCRAM-SHA-256** ourselves,
+in a security product, to avoid a dependency.
+
+`pglogrepl` is the purpose-built library and would have saved roughly a day.
+Measured, it costs two extra modules (`pglogrepl` and `pgio`), pulls
+`golang.org/x/text` from v0.29.0 to v0.35.0, and adds **1,891 lines** of compiled
+library — `message.go` 720, `messageV2.go` 326, `pglogrepl.go` 845.
+
+*(An earlier version of this paragraph said "about 1,500 lines", which was wrong
+by 26%. The figure came from differencing two probe programs whose import sets
+were not comparable, rather than from counting the files. An adversarial review
+recomputed it. A wrong number in a design document outlives the code it
+describes, so the method matters as much as the result: count the thing, do not
+subtract two measurements of something else.)*
+
+Of those 1,891 lines, 1,046 — a slim majority, not "most" — are a **second
+pgoutput decoder**. Fed a `Begin` message with five unknown trailing bytes it
+returns `err=<nil>`. Ours refuses, and the number behind that refusal is 920
+accepted out of 920 before the check existed (§6.0). Shipping two decoders in a
+security product, where the laxer one is the easier import to reach for, is a
+trap for whoever maintains this next.
+
+What is written instead is small and fixed by the protocol: the
+`START_REPLICATION` command, the two CopyData frame kinds, and the 34-byte
+standby status update.
+
+**One consequence, which applies to every option that was not hand-rolling.**
+`pgx/v5` declares `go 1.25.0`, so taking it raises this module's minimum Go from
+1.23 to 1.25. `pglogrepl` depends on `pgx`, so it carries the same requirement;
+the only route that avoided it was writing SCRAM-SHA-256 ourselves. This is a
+build-time constraint on contributors, not a runtime one on the deployed binary.
+
+**The trap in it, which is the reason this subsection exists.** The stream
+carries two frames. `w` is XLogData and holds a pgoutput message. `k` is a
+primary keepalive, and when its reply-requested flag is set the client must
+answer or the server drops the connection.
+
+The obvious answer is the server's `walEnd`, which the keepalive helpfully
+supplies. **That is the acknowledge-on-receipt defect (§6.2) re-entering through
+a side door.** Replying with `walEnd` tells the server everything up to there is
+durably stored, so it frees that WAL, while the ledger may hold none of it. It is
+worse than the original in one respect: it fires on the server's timer, so no
+test that only reads envelopes can see it, and in production it looks like a
+database that was simply quiet.
+
+A keepalive reply carries **the last position `Confirm` was given**, and zero
+before there is one. Zero is not a degenerate case: the server reads it as "this
+client has stored nothing", which is true, and holds the WAL.
+
+**Mutation testing, and what a second pass found.** The first ten mutations all
+died, and that was a misleading result: they were drawn from the half of the
+package the author had been thinking about. An adversarial review ran 55 and
+killed 30, with every survivor clustered in three regions that had **no test at
+all** — the `START_REPLICATION` handshake, `Close`, and concurrency. A refused
+handshake reported as success, a `Close` that never closed the socket, and all
+three mutex removals passed the suite.
+
+Those regions now have tests, and the mutants die. Two results are worth keeping:
+the lock mutants are killed by the **race detector**, not by an assertion, so
+`go test -race` is load-bearing rather than decorative; and deleting the
+`ctx.Err()` branch in `Next` is an **equivalent mutant** — the fallthrough wraps
+the same error with `%w`, so `errors.Is` still holds and `Source` inspects the
+context rather than the error. It is kept for the message a human reads, and is
+deliberately not pinned by a test.
+
+The one that matters most — answering a keepalive with `walEnd` — died in both
+passes, against twelve separate attempts to make it happen.
+
+**What is verified, and what is not.** Frame decoding, the keepalive rule, the
+no-backwards rule, the 2000-epoch timestamp, the handshake, `Close` ordering and
+concurrent `Next`/`Confirm` are all tested without a database.
+
+Opening a real connection cannot be, so one live test drives a PostgreSQL at
+`wal_level=logical`, decodes the stream with the product's own decoder, and reads
+the slot's `confirmed_flush_lsn` back off the server, asserting it equals **the
+exact position passed to `Confirm`**.
+
+That equality is the whole assertion, and getting it wrong is instructive. The
+first version asserted only that the value was not `0/0` — and PostgreSQL sets a
+non-zero `confirmed_flush_lsn` **at slot creation**, before any client connects.
+Review demonstrated the hole by replacing `Confirm`'s body with `return nil`,
+sending the server nothing whatsoever; the test still passed, reporting a
+position the client had never produced. A green check certifying the one thing
+nobody verified, in the package that decides when PostgreSQL may destroy WAL.
+
+The test **skips** when no database is reachable, which would make a green suite
+report success for work nobody ran, so CI fails unless its `PASS` line is
+present.
+
+Not verified, and stated here because there is no section that would otherwise
+carry it: TLS, authentication methods other than the one the test server uses,
+reconnection, and behaviour across a server restart or failover. Those belong to
+the M3 fault matrix ([`../MVP-DESIGN.md`](../MVP-DESIGN.md) §10), which this
+package does not yet satisfy.
+
 One property worth recording rather than rediscovering: an envelope's `Begin`
 position equals its `Commit` position on this protocol. pgoutput's Begin message
 carries the transaction's *final* LSN, which is its commit LSN, and the protocol
