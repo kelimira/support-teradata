@@ -1,6 +1,7 @@
 package corpus_test
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -212,4 +213,64 @@ func repoRoot(t *testing.T) string {
 		}
 		dir = parent
 	}
+}
+
+// TestNoCompiledBinariesAreTracked. `go build ./cmd/quell-publish` leaves its
+// executable in the working directory, and `git add -A` put two of them --
+// 18MB -- into a commit that CI passed without comment.
+//
+// A .gitignore alone would not have caught it: it only helps someone who has
+// not already staged the file, and the mistake is made by staging everything.
+//
+// Verifying this check took three tries, which is the more useful lesson. The
+// first two passed while proving nothing: .gitignore silently REFUSED the
+// `git add`, so no binary was ever staged; then `go test` served a CACHED
+// result, so the test did not run at all. Only `git add -f` plus `-count=1`
+// actually exercised it. Both false greens looked exactly like a working gate.
+func TestNoCompiledBinariesAreTracked(t *testing.T) {
+	root := repoRoot(t)
+
+	out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
+	if err != nil {
+		t.Skipf("git ls-files: %v", err)
+	}
+	paths := strings.Split(strings.TrimRight(string(out), "\x00"), "\x00")
+	if len(paths) == 0 || (len(paths) == 1 && paths[0] == "") {
+		t.Fatal("git tracks no files, so this check verifies nothing")
+	}
+
+	// The Mach-O and ELF magic numbers. Reading four bytes beats shelling out
+	// to file(1), which is not guaranteed to exist on a CI runner.
+	magic := map[string]string{
+		"\xcf\xfa\xed\xfe": "Mach-O 64-bit",
+		"\xce\xfa\xed\xfe": "Mach-O 32-bit",
+		"\xca\xfe\xba\xbe": "Mach-O universal",
+		"\x7fELF":          "ELF",
+	}
+
+	checked := 0
+	for _, rel := range paths {
+		if rel == "" {
+			continue
+		}
+		f, err := os.Open(filepath.Join(root, rel))
+		if err != nil {
+			continue // deleted from the working tree but still tracked
+		}
+		var head [4]byte
+		n, _ := io.ReadFull(f, head[:])
+		f.Close()
+		checked++
+		if n < 4 {
+			continue
+		}
+		if kind, isBinary := magic[string(head[:])]; isBinary {
+			t.Errorf("%s is a tracked %s executable; compiled commands do not belong "+
+				"in the repository", rel, kind)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("read no tracked files, so this check verifies nothing")
+	}
+	t.Logf("%d tracked files carry no executable header", checked)
 }

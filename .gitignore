@@ -10,3 +10,15 @@ package-lock.json
 # Screenshots and traces from a local Playwright run.
 .playwright-mcp/
 test-results/
+
+# Compiled commands. `go build ./cmd/quell-publish` drops its binary in whatever
+# directory it is run from, and `git add -A` swept two 9MB executables into a
+# commit -- so this is a fence around a mistake that has already happened once.
+# internal/corpus/published_test.go fails if one is tracked again, because a
+# .gitignore only helps the person who has not already staged the file.
+/quell
+/quell-publish
+/quell-capture
+/quell-replay
+/quell-separation
+/quell-ui
