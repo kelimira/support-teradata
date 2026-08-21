@@ -32,6 +32,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -116,6 +117,11 @@ func Parse(r io.Reader, sourceID, lineage string) ([]evidence.Envelope, error) {
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("read capture: %w", err)
 	}
+
+	// A second pass, because an INSERT can precede the first DELETE that reveals
+	// what the relation's key is. The whole stream is buffered anyway.
+	learnKeys(out)
+
 	return out, nil
 }
 
@@ -167,7 +173,8 @@ func parseChange(data string) (evidence.Change, error) {
 	case "INSERT":
 		c.Operation = evidence.OpInsert
 		c.New = parseFields(rest)
-		c.Key = keyOf(c.New)
+		// Key deliberately left unset here. An INSERT line carries every column,
+		// so the key cannot be identified from the line alone -- see learnKeys.
 	case "DELETE":
 		c.Operation = evidence.OpDelete
 		// Under the default replica identity this carries the primary key and
@@ -181,7 +188,7 @@ func parseChange(data string) (evidence.Change, error) {
 		} else {
 			c.New = parseFields(rest)
 		}
-		c.Key = keyOf(c.New)
+		// Same as INSERT: filled in by learnKeys, or left absent.
 	case "TRUNCATE":
 		c.Operation = evidence.OpTruncate
 	default:
@@ -190,12 +197,77 @@ func parseChange(data string) (evidence.Change, error) {
 	return c, nil
 }
 
-// keyOf picks the identifying column. test_decoding does not say which column
-// is the key, so this takes "id" when present — true of the workload this
-// instrument was built to read, and stated rather than silently assumed.
-func keyOf(values map[string]*string) map[string]*string {
-	if v, ok := values["id"]; ok {
-		return map[string]*string{"id": v}
+// learnKeys fills in the key of every INSERT and UPDATE, using the key columns
+// that the relation's own DELETE lines revealed.
+//
+// This replaces a guess. The previous version took the column named "id" when
+// present, which was true of the workload the instrument was built to read and
+// false of most others -- `sessions(session_id)`, any composite key, and worse,
+// any table with a NON-key column called "id", which was reported as a confident
+// wrong key.
+//
+// The inference is exact rather than a better guess. Under replica identity
+// DEFAULT -- the default -- a DELETE carries the primary key AND NOTHING ELSE,
+// so the set of columns on a DELETE line IS the key. An UPDATE that changed its
+// key carries the same set under `old-key:`. Both are read here.
+//
+// Where a relation was never deleted from and never had its key updated, the key
+// columns are genuinely not observable from a test_decoding stream, and the key
+// is left ABSENT rather than filled with a plausible column. That is the
+// three-state contract doing its job: absent means "not captured", which is what
+// this is, and the comparison stage already refuses to score a feature whose
+// inputs were not observed.
+func learnKeys(envelopes []evidence.Envelope) {
+	// relation -> the column names that its deletes revealed as the key.
+	keyCols := map[string][]string{}
+	for _, e := range envelopes {
+		for _, c := range e.Changes {
+			var from map[string]*string
+			switch {
+			case c.Operation == evidence.OpDelete && len(c.Key) > 0:
+				from = c.Key
+			case c.Operation == evidence.OpUpdate && len(c.Old) > 0:
+				from = c.Old
+			default:
+				continue
+			}
+			rel := c.Schema + "." + c.Table
+			if _, known := keyCols[rel]; known {
+				continue
+			}
+			cols := make([]string, 0, len(from))
+			for name := range from {
+				cols = append(cols, name)
+			}
+			sort.Strings(cols)
+			keyCols[rel] = cols
+		}
 	}
-	return nil
+
+	for i := range envelopes {
+		for j := range envelopes[i].Changes {
+			c := &envelopes[i].Changes[j]
+			if len(c.Key) > 0 || len(c.New) == 0 {
+				continue
+			}
+			cols, known := keyCols[c.Schema+"."+c.Table]
+			if !known {
+				continue
+			}
+			key := make(map[string]*string, len(cols))
+			for _, name := range cols {
+				v, present := c.New[name]
+				if !present {
+					// The relation's shape changed mid-stream. Reporting a
+					// partial key would compare two different things.
+					key = nil
+					break
+				}
+				key[name] = v
+			}
+			if key != nil {
+				c.Key = key
+			}
+		}
+	}
 }

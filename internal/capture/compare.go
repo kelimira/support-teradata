@@ -105,12 +105,19 @@ var comparables = []comparable{
 	// computed against the key range OBSERVED — which includes keys seen on
 	// inserts. When insert-side keys were not recovered the range is narrower
 	// than reality and the value is quietly a different number, not a missing
-	// one. Measured: identical traffic whose key column is named `event_id`
-	// rather than `id` yields prefix_extent 0 with extent_observed FALSE, against
-	// 0.6 with it true — the value is withheld, not wrong, because keyOf() infers
-	// the key from the column name and #72's per-relation guard refuses to score
-	// what it could not read. That is why a relation only ever seen
-	// through deletions has no measurable shape, and both gate on the same rule.
+	// one.
+	//
+	// This USED to be the instrument's own defect: the capture path took the
+	// column named `id` as the key, so identical traffic keyed on `event_id`
+	// yielded prefix_extent 0 with extent_observed FALSE against 0.6 with it
+	// true. The key is now inferred from the relation's own DELETE lines, which
+	// under replica identity DEFAULT carry the key and nothing else, so the
+	// column's NAME no longer matters — measured, `id`, `event_id` and
+	// `session_uuid` all give 0.6 with the extent observed.
+	//
+	// The gate is still needed for the case that remains: a relation only ever
+	// seen through deletions has no observable key range at all, so its shape is
+	// unmeasurable rather than zero, and both features gate on the same rule.
 	{name: "prefix_extent", value: func(s features.Set) float64 { return s.PrefixExtent }, admit: keyShapeAdmissible, lo: 0, hi: 1, bounded: true},
 	// key_density is deletes-for-relation over the key span, and a
 	// delete-and-reload cycle deletes the same key repeatedly: measured 5 on

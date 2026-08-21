@@ -151,16 +151,28 @@ zero both when deletions are packed at the head of a key range and when no key w
 recoverable at all. Scoring the second case would publish a confident claim about
 real traffic that is actually a claim about our parser.
 
-Measured on identical traffic differing only in the key column's name — deletions
-covering keys 1–3 of an observed range 1–5:
+The example this section carried has been fixed at the source, and the fix is
+worth recording because the rule survives it.
+
+The capture instrument used to take the column named `id` as the key, so
+identical traffic differing only in the key column's name scored differently —
+deletions covering keys 1–3 of an observed range 1–5:
 
 | | key named `id` | key named `event_id` |
 |---|---|---|
 | `prefix_extent` | 0.6 | 0 |
 | `extent_observed` | true | **false** |
 
-The capture path infers the key from the column name, so the second stream
-recovers no key at all and the value is **withheld rather than published**.
+The key is now **inferred from the relation's own DELETE lines**. Under replica
+identity DEFAULT a delete carries the primary key and nothing else, so the column
+set on a delete line *is* the key. Re-measured after the fix, `id`, `event_id`
+and `session_uuid` all give `prefix_extent` 0.6 with the extent observed; the
+column's name no longer matters.
+
+**The rule is unchanged and still needed**, because the case that remains is
+real: a relation that was never deleted from has no observable key at all. Its
+extent is unmeasurable rather than zero, and scoring it would publish a claim
+about our parser as though it were a claim about the traffic.
 
 *(An earlier version of this paragraph said the second case "yields `prefix_extent`
 1 instead of 0.6". That was true when written and stopped being true six hours

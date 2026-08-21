@@ -96,10 +96,16 @@ func TestAValueBeyondTheCorpusRangeIsAFinding(t *testing.T) {
 // prefix_extent is zero both when deletions are packed at the head of a key
 // range and when no key was recoverable. Scoring the second case would report a
 // confident finding about real traffic that is really a statement about our
-// parser. Measured: identical traffic whose key column is named `event_id`
-// rather than `id` yields prefix_extent 0 with extent_observed FALSE, against 0.6
-// with it true. The value is WITHHELD rather than wrong — which is this test's
-// whole point, and was not true when this sentence was first written.
+// parser.
+//
+// The example this comment used to carry is gone: a key named `event_id` was
+// unreadable by the capture instrument, so identical traffic scored 0 with the
+// extent unobserved against 0.6 with it observed. The key is now inferred from
+// the relation's own deletes and the column's name is irrelevant.
+//
+// The rule this test protects is unchanged and still needed, because the
+// remaining case is real: a relation never deleted from has no observable key,
+// and a feature computed from a key that was never seen must not be scored.
 func TestAFeatureTheCaptureCouldNotComputeIsNeverScored(t *testing.T) {
 	blind := admissibleCapture()
 	// The only relation that lost rows was never seen another way.

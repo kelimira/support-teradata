@@ -136,3 +136,89 @@ func TestACaptureWithoutTimestampsIsRefused(t *testing.T) {
 		t.Errorf("the error should say how to fix it: %v", err)
 	}
 }
+
+// The key is INFERRED from the relation's own deletes, not guessed from a column
+// name. Under replica identity DEFAULT a DELETE carries the primary key and
+// nothing else, so the column set on a DELETE line IS the key.
+func TestKeyIsLearnedFromDeletesRatherThanGuessed(t *testing.T) {
+	// A key that is not called "id", which the previous version could not read.
+	const stream = "0/100\t900\tBEGIN 900\n" +
+		"0/110\t900\ttable public.sessions: INSERT: session_id[uuid]:'a1' note[text]:'x'\n" +
+		"0/120\t900\ttable public.sessions: DELETE: session_id[uuid]:'a1'\n" +
+		"0/130\t900\ttable public.sessions: INSERT: session_id[uuid]:'b2' note[text]:'y'\n" +
+		"0/140\t900\tCOMMIT 900 (at 2026-08-21 10:00:00.000000+00)\n"
+
+	got := parse(t, stream)
+	if len(got) != 1 {
+		t.Fatalf("parsed %d transactions", len(got))
+	}
+
+	for _, c := range got[0].Changes {
+		if len(c.Key) != 1 {
+			t.Errorf("%s seq %d: key is %v, want exactly session_id", c.Operation, c.Seq, c.Key)
+			continue
+		}
+		v, ok := c.Key["session_id"]
+		if !ok {
+			t.Errorf("%s seq %d: key is %v, want session_id", c.Operation, c.Seq, c.Key)
+			continue
+		}
+		if v == nil {
+			t.Errorf("%s seq %d: session_id is null", c.Operation, c.Seq)
+		}
+	}
+
+	// The INSERT BEFORE the delete must also be keyed: the second pass exists so
+	// an insert that precedes the first delete is not left unkeyed.
+	if first := got[0].Changes[0]; first.Operation != evidence.OpInsert || len(first.Key) != 1 {
+		t.Errorf("the insert preceding the first delete has key %v; a single pass would "+
+			"leave it unkeyed", first.Key)
+	}
+}
+
+// A composite key is read whole. The previous version returned nothing for these,
+// which silently disabled every key-shape feature on the relation.
+func TestACompositeKeyIsLearnedWhole(t *testing.T) {
+	const stream = "0/200\t901\tBEGIN 901\n" +
+		"0/210\t901\ttable qw.cart_items: DELETE: cart_id[integer]:7 sku[text]:'abc'\n" +
+		"0/220\t901\ttable qw.cart_items: INSERT: cart_id[integer]:7 sku[text]:'abc' qty[integer]:2\n" +
+		"0/230\t901\tCOMMIT 901 (at 2026-08-21 10:00:01.000000+00)\n"
+
+	for _, c := range parse(t, stream)[0].Changes {
+		if len(c.Key) != 2 || c.Key["cart_id"] == nil || c.Key["sku"] == nil {
+			t.Errorf("%s: key is %v, want both cart_id and sku", c.Operation, c.Key)
+		}
+	}
+}
+
+// A NON-key column called "id" was reported as a confident wrong key by the
+// version this replaces. It must now be ignored in favour of what the deletes say.
+func TestANonKeyColumnCalledIdIsNotMistakenForTheKey(t *testing.T) {
+	const stream = "0/300\t902\tBEGIN 902\n" +
+		"0/310\t902\ttable public.events: DELETE: event_id[bigint]:44\n" +
+		"0/320\t902\ttable public.events: INSERT: event_id[bigint]:45 id[text]:'a external ref' payload[text]:'p'\n" +
+		"0/330\t902\tCOMMIT 902 (at 2026-08-21 10:00:02.000000+00)\n"
+
+	for _, c := range parse(t, stream)[0].Changes {
+		if _, wrong := c.Key["id"]; wrong {
+			t.Errorf("%s: took the column named id as the key (%v); the deletes say the key "+
+				"is event_id, and a non-key column called id is exactly the case that "+
+				"produced a confident wrong answer", c.Operation, c.Key)
+		}
+	}
+}
+
+// A relation that was never deleted from has no observable key. Absent, not
+// guessed: absent means "not captured", which is the truth, and the comparison
+// stage already refuses to score a feature whose inputs were not observed.
+func TestAnUnobservedKeyIsLeftAbsent(t *testing.T) {
+	const stream = "0/400\t903\tBEGIN 903\n" +
+		"0/410\t903\ttable public.audit_log: INSERT: id[bigint]:1 note[text]:'n'\n" +
+		"0/420\t903\tCOMMIT 903 (at 2026-08-21 10:00:03.000000+00)\n"
+
+	c := parse(t, stream)[0].Changes[0]
+	if len(c.Key) != 0 {
+		t.Errorf("key is %v; no delete revealed this relation's key, so it is not "+
+			"observable and must be absent rather than plausible", c.Key)
+	}
+}
