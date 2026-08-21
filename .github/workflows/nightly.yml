@@ -126,6 +126,51 @@ jobs:
             exit 1
           fi
 
+  demo:
+    name: The demo itself
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      # scripts/demo.sh is what Greg runs in front of the Elastio team, and
+      # nothing checked it until this job existed. Its beats assert themselves,
+      # but it was only ever run by hand -- so "the demo works" was a claim
+      # about whenever somebody last tried it.
+      - name: PostgreSQL with logical replication
+        run: |
+          docker run -d --name demo-pg -p 5432:5432 \
+            -e POSTGRES_USER=quell -e POSTGRES_PASSWORD=quell -e POSTGRES_DB=quell \
+            postgres:15-alpine \
+            -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10
+          for _ in $(seq 1 60); do
+            if docker exec demo-pg psql -U quell -d quell -tAc 'SHOW wal_level' 2>/dev/null \
+                 | grep -qx logical; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "${ready:-0}" != 1 ]; then
+            docker logs demo-pg 2>&1 | tail -40
+            exit 1
+          fi
+
+      - name: Redis for the bus half
+        run: |
+          docker run -d --name demo-redis -p 6379:6379 redis:7-alpine
+          for _ in $(seq 1 60); do
+            if docker exec demo-redis redis-cli PING 2>/dev/null | grep -q PONG; then
+              echo "redis is up"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Redis did not become ready"; exit 1
+
+      - name: The demo runs, both paths, and refuses when it should
+        env:
+          QUELL_REDIS_URL: redis://127.0.0.1:6379/0
+        run: bash scripts/demo-validate.sh demo-pg quell quell
+
   mutants:
     name: Mutation corpora
     runs-on: ubuntu-latest

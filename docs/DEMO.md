@@ -19,16 +19,33 @@ the destruction is the answer to it.
 ## Before anyone is watching
 
 ```bash
-# the demo database, with logical replication on
-docker ps | grep postgres-source
-
-# everything the demo needs, checked in one go
-bash scripts/demo.sh --auto --ui http://localhost:8000 >/dev/null && echo ok
+bash scripts/demo-validate.sh
 ```
 
-That last line is the real preflight: it runs the whole thing end to end. If it
-prints `ok`, the live version will work. Run it once before the meeting and once
-more if anything on the machine changed.
+That is the preflight. It runs the whole demo end to end **both ways** — direct
+and across the bus — checks the dashboard holds what the terminal said, and
+confirms the two paths produce the same verdict. It ends with either
+
+    13 passed, 0 failed
+    The demo is ready.
+
+or a list of what is broken and a non-zero exit.
+
+It also runs **negative controls**: a dashboard that is not answering and a bus
+that is not answering must both be refused. A harness that cannot detect a broken
+demo would report a working one forever, so it proves it can fail before telling
+you it passed.
+
+Run it once before the meeting, and again if anything on the machine changed. The
+nightly runs it too, so a demo that stops working is noticed without anybody
+thinking to check.
+
+If you have no Redis, it says the bus half is **untested** rather than passing
+quietly:
+
+```bash
+docker run -d -p 6379:6379 redis:7-alpine   # the bus half needs one
+```
 
 ## Running it
 

@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Does the demo work? Not "did it work when somebody last ran it".
+#
+# scripts/demo.sh is the deliverable Greg runs in front of the Elastio team, and
+# until this existed NOTHING CHECKED IT. Its own beats assert themselves and it
+# exits non-zero when they fail, but it was only ever run by hand -- so "the demo
+# works" was a claim about the last time somebody happened to try.
+#
+# This drives the whole thing end to end, both paths, with the dashboard up, and
+# asserts what a viewer would see. It runs in the nightly and it runs locally
+# before a meeting, which is the point: the question "will this work in front of
+# an audience" should be answerable by a command rather than by memory.
+#
+# THE NEGATIVE CONTROLS ARE NOT OPTIONAL. A harness that cannot detect a broken
+# demo will report a working one forever, and this session has produced five
+# checks that passed while verifying nothing. So the failure paths are exercised
+# too: a dashboard that is not running and a bus that is not answering must both
+# be REFUSED, and if they are not, this fails.
+#
+#   usage: demo-validate.sh [container] [db] [user]
+#
+# Needs docker, a PostgreSQL at wal_level=logical, and (for the bus half) a
+# Redis. Every prerequisite is checked before anything runs.
+set -uo pipefail
+
+C="${1:-postgres-source}"
+DB="${2:-testdb}"
+U="${3:-replicator}"
+REDIS="${QUELL_REDIS_URL:-redis://localhost:6379/0}"
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+WORK="$(mktemp -d)"
+cd "$ROOT"
+
+pass=0; fail=0; untested=0
+ok()   { pass=$((pass+1)); printf '  \033[1;32mPASS\033[0m  %s\n' "$1"; }
+bad()  { fail=$((fail+1)); printf '  \033[1;31mFAIL\033[0m  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; }
+
+# Untested is neither a pass nor a break, and collapsing it into either loses
+# the thing worth knowing. It still exits non-zero -- a half that was not
+# exercised must never read as a half that worked -- but the verdict says which
+# it was, because "the demo is broken" and "I could not check part of it" send a
+# reader to very different places.
+skip() { untested=$((untested+1)); printf '  \033[1;33mUNTESTED\033[0m  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; }
+note() { printf '\033[2m  %s\033[0m\n' "$1"; }
+
+UI_PID=""
+
+# The braces matter. `kill` followed by `wait` makes the SHELL print
+# "Terminated: 15" as a job notice, which 2>/dev/null on the commands
+# themselves does not suppress -- it is the shell talking, not them. A run that
+# ends in a scary-looking line reads as a failure whatever the verdict says.
+stop_ui() {
+  [ -n "$UI_PID" ] || return 0
+  { kill "$UI_PID"; wait "$UI_PID"; } 2>/dev/null
+  UI_PID=""
+}
+
+cleanup() {
+  stop_ui
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# --- prerequisites, loudly ---------------------------------------------------
+
+command -v docker >/dev/null || { echo "docker not found"; exit 1; }
+docker inspect "$C" >/dev/null 2>&1 || { echo "container '$C' is not running"; exit 1; }
+wal=$(docker exec "$C" psql -U "$U" -d "$DB" -t -A -c "SHOW wal_level" 2>/dev/null | tr -d '[:space:]')
+[ "$wal" = "logical" ] || { echo "wal_level is '$wal', needs 'logical'"; exit 1; }
+
+go build -o "$WORK/quell-ui" ./cmd/quell-ui || exit 1
+go build -o "$WORK/quell-publish" ./cmd/quell-publish || exit 1
+
+redis_up=0
+if "$WORK/quell-publish" -bus "$REDIS" -source-db validate -ping -quiet >/dev/null 2>&1; then
+  redis_up=1
+fi
+
+# A free port, so this never fights a dashboard somebody left running.
+PORT=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1]); s.close()")
+UI="http://127.0.0.1:$PORT"
+
+start_ui() {
+  stop_ui
+  "$WORK/quell-ui" -addr "127.0.0.1:$PORT" > "$WORK/ui.log" 2>&1 &
+  UI_PID=$!
+  for _ in $(seq 1 40); do
+    curl -fsS -o /dev/null "$UI/incidents" 2>/dev/null && return 0
+    sleep 0.25
+  done
+  return 1
+}
+
+echo
+echo "Validating the demo against $C ($DB) — dashboard on $UI"
+[ "$redis_up" -eq 1 ] && note "redis at $REDIS" || note "no redis; the bus half will be reported as untested, not skipped silently"
+echo
+
+# --- 1. the direct path, which is the default and has the runbook ------------
+
+echo "1 · the direct path"
+start_ui || { echo "  the dashboard did not come up"; exit 1; }
+
+bash scripts/demo.sh --auto --ui "$UI" "$C" "$DB" "$U" > "$WORK/direct.log" 2>&1
+direct_code=$?
+
+[ "$direct_code" -eq 0 ] && ok "the demo completed" \
+  || bad "the demo exited $direct_code" "$(tail -3 "$WORK/direct.log")"
+
+grep -q "Nothing raised" "$WORK/direct.log" \
+  && ok "ordinary work is silent — the beat the whole demo rests on" \
+  || bad "beat 2 did not report silence" "$(grep -iE 'unexpected|finding' "$WORK/direct.log" | head -2)"
+
+grep -q "FINDING  \[severity high\]" "$WORK/direct.log" \
+  && ok "the destructive transaction raises a high-severity finding" \
+  || bad "beat 3 raised no high finding" "$(tail -5 "$WORK/direct.log")"
+
+grep -qE "up to [0-9]+\.[0-9]%" "$WORK/direct.log" \
+  && ok "the finding quantifies the share destroyed" \
+  || bad "the finding named no proportion"
+
+# What a viewer sees, which is not the same question as what the terminal said.
+curl -fsS "$UI/incidents" > "$WORK/incidents.json" 2>/dev/null
+python3 - "$WORK/incidents.json" > "$WORK/board.txt" 2>&1 <<'ENDPY'
+import json, sys
+rows = json.load(open(sys.argv[1]))
+rows = [r for r in rows if r]
+sev = sorted(r.get("severity", "?") for r in rows)
+print(len(rows), ",".join(sev))
+ENDPY
+read -r board_n board_sev < "$WORK/board.txt"
+[ "${board_n:-0}" = "2" ] \
+  && ok "the dashboard holds both beats ($board_sev)" \
+  || bad "the dashboard holds ${board_n:-0} incidents, want 2" "$(cat "$WORK/board.txt")"
+
+case "${board_sev:-}" in
+  *HIGH*) ok "the destructive beat is HIGH on the board" ;;
+  *)      bad "no HIGH incident on the board" "severities: ${board_sev:-none}" ;;
+esac
+
+# --- 2. the bus path, which is the engine-abstraction story -------------------
+
+echo
+echo "2 · across the event bus"
+if [ "$redis_up" -eq 0 ]; then
+  skip "no redis at $REDIS, so the bus half of the demo was not validated" \
+       "start one with: docker run -d -p 6379:6379 redis:7-alpine"
+else
+  # A fresh stream, or a previous run's leftovers make this meaningless.
+  docker exec "$C" true 2>/dev/null
+  start_ui || { echo "  the dashboard did not restart"; exit 1; }
+
+  bash scripts/demo.sh --auto --ui "$UI" --via "$REDIS" "$C" "$DB" "$U" > "$WORK/via.log" 2>&1
+  via_code=$?
+
+  [ "$via_code" -eq 0 ] && ok "the demo completed with the evidence crossing the bus" \
+    || bad "the bus demo exited $via_code" "$(tail -4 "$WORK/via.log")"
+
+  grep -q "consuming from the bus rather than the file" "$WORK/via.log" \
+    && ok "the evidence genuinely went through the bus" \
+    || bad "nothing said the bus was used; the run may have silently fallen back to the file"
+
+  grep -q "Nothing raised" "$WORK/via.log" \
+    && ok "ordinary work is still silent across the bus" \
+    || bad "beat 2 spoke when read from the bus"
+
+  grep -q "FINDING  \[severity high\]" "$WORK/via.log" \
+    && ok "the destructive transaction still raises a high finding" \
+    || bad "beat 3 raised no high finding across the bus" "$(tail -5 "$WORK/via.log")"
+
+  # The claim the demo makes out loud: the bus changes nothing about the verdict.
+  d=$(grep -m1 "rows deleted" "$WORK/direct.log" | sed 's/^ *//')
+  v=$(grep -m1 "rows deleted" "$WORK/via.log" | sed 's/^ *//')
+  if [ -n "$d" ] && [ "$d" = "$v" ]; then
+    ok "the verdict is identical either way"
+  else
+    bad "the verdict differs between the two paths" "direct: $d
+        bus:    $v"
+  fi
+fi
+
+# --- 3. the failure paths, so this harness can prove it detects a break ------
+
+echo
+echo "3 · negative controls — a harness that cannot fail is not a check"
+
+bash scripts/demo.sh --auto --ui "http://127.0.0.1:1" "$C" "$DB" "$U" > "$WORK/nodash.log" 2>&1
+if [ $? -ne 0 ] && grep -q "is not answering" "$WORK/nodash.log"; then
+  ok "a dashboard that is not running is refused before the audience sees it"
+else
+  bad "the demo ran on with a dead dashboard" "$(tail -2 "$WORK/nodash.log")"
+fi
+
+bash scripts/demo.sh --auto --via "redis://127.0.0.1:1/0" "$C" "$DB" "$U" > "$WORK/nobus.log" 2>&1
+if [ $? -ne 0 ] && grep -q "is not answering" "$WORK/nobus.log"; then
+  ok "a bus that is not answering is refused at preflight"
+else
+  bad "the demo ran on with a dead bus" "$(tail -2 "$WORK/nobus.log")"
+fi
+
+# --- verdict -----------------------------------------------------------------
+
+echo
+if [ $((pass + fail + untested)) -eq 0 ]; then
+  echo "NOTHING WAS CHECKED — this result is meaningless."
+  exit 1
+fi
+printf '%d passed, %d failed, %d untested\n' "$pass" "$fail" "$untested"
+
+if [ "$fail" -gt 0 ]; then
+  echo "The demo is BROKEN. Do not run it in front of anyone until the failures above are fixed."
+  exit 1
+fi
+if [ "$untested" -gt 0 ]; then
+  echo "Everything checked passed, but $untested part(s) could not be checked — see UNTESTED above."
+  echo "Do not describe those parts as working."
+  exit 1
+fi
+echo "The demo is ready."

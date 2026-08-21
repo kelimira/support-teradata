@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test benign-check
+.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test benign-check demo-validate
 
 help:
 	@echo "Quell - available targets"
@@ -87,6 +87,12 @@ demo:
 # No pauses, for recording.
 demo-auto:
 	bash scripts/demo.sh --auto
+
+# Is the demo going to work in front of people? Both paths, the dashboard, and
+# the failure modes -- including negative controls, so a harness that cannot
+# detect a broken demo cannot report a working one. The nightly runs this too.
+demo-validate:
+	bash scripts/demo-validate.sh
 
 # Dashboard tests, through a real browser. Not part of `check`: it needs a
 # browser download, and the failure it exists to catch -- a dashboard that

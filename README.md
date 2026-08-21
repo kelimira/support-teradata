@@ -185,8 +185,15 @@ event bus on its way to the verdict — the topology a deployment has, and the
 reason the same demo works for a MySQL customer. The verdict is identical either
 way, byte for byte, because a finding is derived from its evidence.
 
+```bash
+bash scripts/demo-validate.sh   # will the demo work? both paths, checked
+```
+
 [`docs/DEMO.md`](docs/DEMO.md) is the runbook — preflight, talk track, and what
-to do when something breaks.
+to do when something breaks. `demo-validate.sh` answers "is this going to work in
+front of people" as a command rather than from memory, and the nightly runs it,
+so a demo that stops working is noticed before the meeting rather than during
+it.
 
 `cmd/quell-ui` serves dbwatch's own `demo/web_ui.html` **unmodified** and answers
 the two endpoints it polls, so the dashboard cannot tell that Quell is replying
