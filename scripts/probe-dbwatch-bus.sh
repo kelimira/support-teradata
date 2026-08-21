@@ -18,6 +18,15 @@
 # a probe that skips silently would be the failure it exists to catch.
 set -uo pipefail
 
+# Every section records its own verdict, and the script exits non-zero if any
+# failed. `set -e` is deliberately NOT used: a section that cannot run should
+# not stop the ones after it -- the PostgreSQL half is useful when Redis is
+# down. But a section that fails must not be reported as a clean run, which is
+# what happened when this was first written: a python traceback scrolled past
+# and the script exited 0.
+failures=0
+section_failed() { failures=$((failures + 1)); }
+
 SRC="${DBWATCH_SRC:-$HOME/personal/greg/dbwatch}"
 C="${PG_CONTAINER:-postgres-source}"
 DB="${PG_DB:-testdb}"
@@ -88,14 +97,63 @@ print(f"    UPDATE carries no before-image (REPLICA IDENTITY DEFAULT, issue #106
 print(f"      {upd[:96]}")
 PY
 
+"$PY" -m venv "$WORK/venv" >/dev/null 2>&1 || fail "could not create a venv"
+"$WORK/venv/bin/pip" install -q pydantic 'redis>=5' structlog >/dev/null 2>&1 \
+  || fail "could not install pydantic/redis/structlog"
+
+# --- 12.5.2  can the platform actually parse what Quell publishes? -----------
+#
+# THE CHECK THIS SCRIPT MOST NEEDED. The design doc claimed Quell's extended
+# events were safe on a bus the platform reads, on the strength of a model that
+# ignores unknown fields. The premise was true and the conclusion was false: the
+# platform's Actor.username is a plain string with a default rather than an
+# optional, and Quell's actor is unobserved -- so a null went out and 0 of 35953
+# real events parsed. Verifying a premise is not verifying a conclusion, so this
+# runs REAL ENCODED EVENTS through the platform's own model.
+
+echo
+echo "12.5.2  the platform parsing Quell's own events"
+
+if ! QUELL_BUS_EVENT_DUMP="$WORK/events.ndjson" \
+     go test ./internal/bus/ -run TestDumpBusEventsForProbe -count=1 >/dev/null 2>&1; then
+  fail "could not produce events from internal/bus"
+fi
+
+DBWATCH_SRC="$SRC" "$WORK/venv/bin/python" - "$WORK/events.ndjson" <<'PYPARSE'
+import sys, os, json, collections
+sys.path.insert(0, os.path.join(os.environ["DBWATCH_SRC"], "src"))
+from dbwatch.models import DBWatchEvent
+
+ok = bad = 0
+why = collections.Counter()
+dropped = None
+for line in open(sys.argv[1]):
+    try:
+        e = DBWatchEvent.model_validate_json(line)
+        ok += 1
+        if dropped is None:
+            dropped = sorted(set(json.loads(line)) - set(e.model_dump()))
+    except Exception as exc:
+        bad += 1
+        for err in getattr(exc, "errors", lambda: [])()[:1]:
+            why[".".join(str(x) for x in err["loc"]) + " " + err["type"]] += 1
+
+if ok + bad == 0:
+    sys.exit("    no events to check -- this result would mean nothing")
+print(f"    accepted {ok}, rejected {bad}, of {ok + bad} real encoded events")
+for reason, n in why.most_common(3):
+    print(f"      {reason} x{n}")
+if dropped:
+    print(f"    additions the platform ignores: {', '.join(dropped)}")
+if bad:
+    sys.exit("    the platform cannot read what Quell publishes")
+PYPARSE
+[ $? -eq 0 ] || section_failed
+
 # --- 12.6.2  a dead consumer's entries are not redelivered -------------------
 
 echo
 echo "12.6.2  killing a consumer mid-batch, using the platform's own RedisStreamsBus"
-
-"$PY" -m venv "$WORK/venv" >/dev/null 2>&1 || fail "could not create a venv"
-"$WORK/venv/bin/pip" install -q pydantic 'redis>=5' structlog >/dev/null 2>&1 \
-  || fail "could not install pydantic/redis/structlog"
 
 DBWATCH_SRC="$SRC" REDIS_URL="$REDIS_URL" "$WORK/venv/bin/python" - <<'PY'
 import asyncio, json, os, sys
@@ -163,3 +221,11 @@ async def main():
 
 asyncio.run(main())
 PY
+[ $? -eq 0 ] || section_failed
+
+echo
+if [ "$failures" -gt 0 ]; then
+  echo "$failures section(s) failed. The numbers above are not a clean run."
+  exit 1
+fi
+echo "all sections completed"

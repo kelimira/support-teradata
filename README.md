@@ -7,7 +7,7 @@ activity as it happens — what was destroyed, how much of it, and **the exact
 transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
-> **Status:** M1 met, M2 partly met, M3 mostly built. 17 packages, 24 corpus
+> **Status:** M1 met, M2 partly met, M3 mostly built. 18 packages, 24 corpus
 > scenarios and five commands exist, and the connector now streams from a live
 > PostgreSQL. The coverage gap the scope rests on is measured rather than assumed
 > (§1.1.1 of the design).
@@ -132,6 +132,7 @@ See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and [`docs/design/features.md
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Diagram, stage contracts, seams, concurrency, deployment. |
 | [`docs/design/integration.md`](docs/design/integration.md) | How Quell runs inside the dbwatch platform: the event bus, signals not verdicts, and what was verified about the bus rather than assumed. |
 | [`docs/DEMO.md`](docs/DEMO.md) | Running the demo: the commands, what to say at each beat, and what to do when something breaks. |
+| [`internal/bus`](internal/bus) | The wire format shared with the dbwatch platform: one committed transaction encoded as row events, and reassembled only when it arrives whole. |
 | [`CLAUDE.md`](CLAUDE.md) | Working agreement: invariants, definition of done, conventions. |
 
 ## Getting started

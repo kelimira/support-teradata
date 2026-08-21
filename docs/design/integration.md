@@ -183,19 +183,63 @@ lacks. Its `timestamp` is receipt time, not commit time, and the two differ.
 Required on the event: **`commit_position` and `commit_time` added**, and
 **`transaction_id` populated.** Two fields, not three.
 
-**And an explicit opening.** A transaction id alone lets the reassembler group
-rows; it does not let it know whether it has all of them. The bus loses events in
-two ways that leave no trace — a stranded pending entry (§12.6.2) and a silent
-`MAXLEN` trim (§12.6.2) — and both remove events from the *front* of a stream, so
-what survives is the tail of a transaction: rows, then a commit, with the opening
-gone.
+**And a way to know the transaction arrived whole.** A transaction id alone lets
+the reassembler group rows; it does not let it know whether it has all of them.
 
-So the rule is: **a transaction that was not seen to open is refused, not
-emitted.** One check, both failure modes, and it converts invisible data loss into
-a transaction Quell declines out loud — which is the same posture as
-`internal/capture` rejecting a change that fails the evidence contract, and for the
-same reason. A partial transaction is not a small transaction; it is a measurement
-of what survived.
+This section first specified an explicit opening event — refuse a transaction that
+was not seen to open. Implementing it showed that rule is **not enough**. It
+catches a transaction whose *front* was removed, which is what `MAXLEN` does. A
+stranded pending batch (§12.6.2) removes a contiguous run from wherever the
+consumer happened to die, so a transaction can lose its middle or its tail and
+still open perfectly.
+
+So each event carries **`tx_seq`**, its index within the transaction from zero,
+and the final one is marked **`tx_last`**. A transaction is emitted only when its
+indices run `0..n` with no gap and the event at `n` is marked final. One integer
+and one boolean, checked in one place, catching loss at the front, in the middle
+and at the end alike — and it needs no extra events on the wire, where an opening
+marker would have added one per transaction.
+
+Anything short of that is refused rather than emitted (`bus.ErrIncomplete`), and
+the unclosed transactions stay countable through `Pending()` rather than being
+held quietly. Same posture as `internal/capture` rejecting a change that fails the
+evidence contract, and for the same reason: **a partial transaction is not a small
+transaction. It is a measurement of what survived**, and every share and rate
+computed from it would look entirely reasonable.
+
+**And an identity to group by, which is not the transaction id.** This is where
+the first implementation was wrong, and the way it was wrong is worth keeping.
+
+`evidence.Envelope` says plainly that `TransactionRef` "is evidence, not
+identity: PostgreSQL xids are 32-bit and wrap". The reassembler keyed on it
+anyway. Measured with one consumer reading one bus — rather than a fresh
+reassembler per transaction, which is what the tests did and why they saw
+nothing:
+
+| keyed on | transactions | rows |
+|---|---|---|
+| the transaction id alone | 300 of 1561 | 2810 of 35953 |
+| source + lineage + id | 1540 of 1561 | 35070 of 35953 |
+| source + lineage + **commit ordinal** | 1561 of 1561 | 35953 of 35953 |
+
+In the first two, **no error was raised and `Pending()` read zero.** The middle
+row is the trap: adding the source and the lineage looks like the fix, and still
+destroys 21 transactions in silence, because a stream reuses an xid — the exact
+thing the evidence model warns about.
+
+The right key was already written down: the logical id is
+`source:lineage:commit_ordinal`. Identity was defined; the reassembler simply
+did not use the definition.
+
+Implemented in `internal/bus`, and measured against the whole recorded corpus:
+
+    1561 transactions, 35953 row changes survived encode -> JSON -> reassemble
+
+byte-identical after re-encoding, with the reassembled envelopes revalidated and
+no field held back. `begin` is carried although nothing in features, rules,
+boundary or enrich reads it, because `evidence.Validate` does — it rejects a
+commit preceding its own begin, and dropping the field would not fail that check,
+it would make it pass vacuously for everything off the bus.
 
 ## 12.5 What the connector gives up, and what it gives
 
@@ -235,6 +279,25 @@ connector does not improve on it.
 This matters because the missing benefit was the *justification* for accepting a
 text decoder. With it removed, §12.5.1 is the whole picture, and it is worse than
 a trade.
+
+**It also decides how attribution crosses the bus**, in both directions, and both
+were wrong before they were measured:
+
+*Outward.* The platform's `Actor.username` is a plain `str` with a default, not
+an optional. Quell's actor is unobserved, so it sent `null` — and the platform
+rejected **35,953 of 35,953** real events. The premise this was built on ("unknown
+fields are accepted and ignored") is true and was verified; the conclusion drawn
+from it ("an extended event is safe on the platform's bus") is not implied by it
+and was false. Quell now writes the platform's own `"unknown"` sentinel there and
+`scripts/probe-dbwatch-bus.sh` §12.5.2 runs real events through the real model,
+because that is the check that was missing.
+
+*Inward.* Reading that same field back would be worse. The connector fills it
+with the replication connection's own configured username — the one thing
+`evidence.Actor` says the field must never hold — and `Validate` cannot tell a
+fabricated attribution from a real one. **Fabrication is worse than loss**, so
+attribution travels in `quell_actor`, where nil still means not observed, and a
+producer that sets nothing is read as having observed nothing.
 
 ### 12.5.1 Measured: what the text parser actually keeps
 
@@ -281,6 +344,41 @@ can carry Quell's evidence; the text parser destroys it before it gets there.**
 Gary's architecture direction — Quell consumes the bus, so it is indifferent to the
 engine — is sound as specified. What it needs is a producer that does not throw the
 evidence away, which is what "the connector is ours now" buys.
+
+### 12.5.2 Measured: can the platform read what Quell publishes?
+
+Quell's events carry fields the platform's model does not declare. Whether that
+is safe was checked the wrong way first, and the wrong way looked convincing.
+
+**What was checked:** does `DBWatchEvent` tolerate unknown fields? It does —
+`model_config` is empty, so pydantic's default `extra='ignore'` applies, and the
+additions are dropped on parse.
+
+**What was concluded:** an extended event is safe on a bus the platform's engine
+also reads.
+
+**What was true:** the platform rejected every single event.
+
+    accepted=0  rejected=35953
+      actor.username  string_type  x35953
+
+`Actor.username` is declared `str = "unknown"`, not `str | None`. Quell's actor is
+unobserved on every envelope in the corpus, so `"username": null` went out, and a
+null is not a string. The premise was verified against the model and the
+conclusion was never tested against an event.
+
+Fixed by separating the two directions (§12.5), and now checked by running real
+encoded events through the platform's own model rather than reasoning about it:
+
+    12.5.2  the platform parsing Quell's own events
+        accepted 35953, rejected 0, of 35953 real encoded events
+        additions the platform ignores: commit_ordinal, commit_position,
+          commit_time, quell_begin_ordinal, quell_begin_position, quell_key,
+          quell_lineage, quell_schema_version, tx_last, tx_seq
+
+Run it with `scripts/probe-dbwatch-bus.sh`. The lesson generalises past this
+field: **a verified premise is not a verified conclusion**, and the cheapest way
+to tell them apart is to run the real thing through the real thing.
 
 ## 12.6 Verified properties of the bus
 
