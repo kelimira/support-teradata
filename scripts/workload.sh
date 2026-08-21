@@ -157,10 +157,39 @@ capture_job() {
   bash "${here}/capture-stream.sh" "$container" "$db" "$user" "$slot" > "${outdir}/${mode}/${job}.tsv"
   slot_drop "$slot"
 
-  local txns
-  txns=$(go run "${here}/../cmd/quell-capture" < "${outdir}/${mode}/${job}.tsv" 2>/dev/null | awk '/^captured/{print $2}')
-  printf '  %-8s %-38s %6s transactions\n' "$mode" "$job" "${txns:-0}"
+  # Read BOTH numbers quell-capture reports, and stderr.
+  #
+  # This used to awk out the transaction count and discard the rest, including
+  # `M rejected by the contract`. That is how a TOTAL break went unnoticed: a
+  # change to key inference made every UPDATE on an updates-only relation fail
+  # validation, 120 transactions per capture were dropped, and this line printed
+  # a healthy-looking count regardless. A capture that silently loses evidence is
+  # worse than one that fails, because the measurement taken from it still looks
+  # like a measurement.
+  local out txns rejected
+  out=$("${QUELL_CAPTURE:-go run ${here}/../cmd/quell-capture}" \
+        < "${outdir}/${mode}/${job}.tsv" 2>&1)
+  # Anchored to the SUMMARY line. `/^captured/` also matches every rejection
+  # line -- they read "captured transaction N does not satisfy the contract" --
+  # so with rejections present it printed "transaction" and the count together.
+  # The parse broke precisely when the number mattered.
+  txns=$(printf '%s' "$out" | awk '/^captured [0-9]+ committed/{print $2}')
+  rejected=$(printf '%s' "$out" | sed -n 's/.*, \([0-9][0-9]*\) rejected by the contract.*/\1/p')
+
+  printf '  %-8s %-38s %6s transactions' "$mode" "$job" "${txns:-0}"
+  if [ "${rejected:-0}" -gt 0 ] 2>/dev/null; then
+    printf '  \033[1;31m%s REJECTED\033[0m\n' "$rejected"
+    printf '\n  %s/%s lost %s transaction(s) to the evidence contract.\n' "$mode" "$job" "$rejected"
+    printf '  A capture with rejections is not a capture of that traffic, and every\n'
+    printf '  figure measured from it would be wrong in a way that looks fine.\n\n'
+    printf '%s\n' "$out" | grep -m3 "does not satisfy" || true
+    rejections_seen=$((rejections_seen + rejected))
+  else
+    printf '\n'
+  fi
 }
+
+rejections_seen=0
 
 mkdir -p "${outdir}/isolated" "${outdir}/stream"
 
@@ -178,6 +207,13 @@ for job in $JOBS; do
 done
 
 echo
+if [ "$rejections_seen" -gt 0 ]; then
+  echo "REFUSING TO REPORT SUCCESS: ${rejections_seen} transaction(s) were rejected across"
+  echo "these captures. They are incomplete, and anything measured from them is a"
+  echo "measurement of what survived rather than of what the database did."
+  exit 1
+fi
+
 echo "captures written to ${outdir}/{isolated,stream}/"
 echo "compare one against the authored corpus:"
 echo "  go run ./cmd/quell-capture -against testdata/corpus < ${outdir}/isolated/ben-06-purge-monotonic-key.tsv"

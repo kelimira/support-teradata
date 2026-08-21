@@ -174,6 +174,30 @@ real: a relation that was never deleted from has no observable key at all. Its
 extent is unmeasurable rather than zero, and scoring it would publish a claim
 about our parser as though it were a claim about the traffic.
 
+#### One place the name guess survives, deliberately
+
+A relation that is only ever **updated** — a migration backfill is the obvious
+case — has no DELETE to learn its key from, and the evidence contract *requires*
+a key for UPDATE: *"without replica identity the changed row cannot be named"*.
+Inferring nothing there means rejecting the transaction outright.
+
+So for UPDATE, and only for UPDATE, the instrument falls back to the column named
+`id` when nothing else is observable. That is the guess this section is otherwise
+about removing, and it is kept because the alternative is worse: **an update
+discarded is evidence lost, where a guessed key is evidence with one field that
+might be wrong.**
+
+It was found the hard way. Replacing the guess broke the capture route
+completely — measured, 120 transactions per capture silently dropped — and
+`scripts/workload.sh` reported a healthy-looking count throughout, because it
+read the transaction total and discarded the rejection count beside it. That
+script now fails on any rejection, and its parse is anchored to the summary line:
+the old pattern also matched the rejection lines, so it broke precisely when the
+number mattered.
+
+An INSERT with no observable key is still left absent. Inserts are not required
+to carry one, so nothing is lost by admitting we do not know.
+
 *(An earlier version of this paragraph said the second case "yields `prefix_extent`
 1 instead of 0.6". That was true when written and stopped being true six hours
 later: #72 added a per-relation guard — `if d.RowsDeleted > 0 && d.KeysNumeric &&

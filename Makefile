@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test
+.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test benign-check
 
 help:
 	@echo "Quell - available targets"
@@ -16,6 +16,7 @@ help:
 	@echo "  boundary      how far each estimator misses the transaction where an attack began"
 	@echo "  demo          narrated demo: ordinary work is silent, one transaction is not"
 	@echo "  ui-test       drive the dashboard through a real browser (nightly, not in check)"
+	@echo "  benign-check  false positives on a live database, with a positive control"
 	@echo "  rules         M2 exit gate: findings on the malicious corpus, none on the benign"
 	@echo ""
 	@echo "Arriving with M2:"
@@ -92,6 +93,12 @@ demo-auto:
 # renders perfectly while polling the wrong host -- is a nightly concern, not a
 # per-commit one. Needs dbwatch's demo/web_ui.html; set QUELL_UI_HTML if it is
 # not at the default path.
+# The evidence for the central claim: does Quell stay quiet on a real database
+# doing ordinary work? Drives ten benign jobs, grades every capture, and runs a
+# positive control so a zero cannot come from a check that could not fire.
+benign-check:
+	bash scripts/benign-check.sh
+
 ui-test:
 	npm install --no-save playwright
 	npx playwright install chromium
