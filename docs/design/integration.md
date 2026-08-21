@@ -399,6 +399,25 @@ says ordering "is part of the contract, not an accident of implementation" — t
 is how that contract is met, and it is a deployment constraint rather than a
 property of the bus.
 
+**And its mirror, on the other end: one producer per stream.** A reassembler emits
+a transaction when its *last* event arrives, so what comes out is completion
+order. That equals commit order exactly while one producer publishes one
+transaction at a time, and stops the moment two share a stream — a short
+transaction that started later can finish first.
+
+`internal/source/dbwatch` does not assume the condition holds. It tracks the last
+commit position **per stream** and counts any transaction that completes behind
+it, because a window computed over a shuffled stream is wrong in a way nothing
+downstream can detect. `Disordered()` being non-zero means the condition is being
+broken, not that Quell malfunctioned.
+
+Per stream, not globally, and that distinction was not free: a commit position is
+only meaningful within one source and lineage, and comparing across them read an
+ordinary move to the next stream as a transaction going backwards. On the corpus —
+24 scenarios, each starting low — the global version reported **21 disordered
+transactions on a stream that was in perfect order**. The same mistake as keying
+reassembly on the transaction id, in a second place.
+
 ### 12.6.2 Delivery — at-most-once across a restart, with a bounded stream
 
 The acknowledgement *ordering* is right. In `bus/redis_streams.py`:
@@ -459,6 +478,20 @@ and it deserves the same treatment here.
 The in-process `MemoryBus` is an `asyncio.Queue` with `maxsize=10_000`. It blocks
 when full rather than dropping, so it applies backpressure — and it dies with the
 process.
+
+### 12.6.2.1 Refusals are counted, never terminal
+
+`source.Source` says a send on its error channel is terminal. A transaction that
+did not arrive whole must therefore NOT go there: stranding and trimming are the
+bus's measured, expected behaviour, and ending monitoring because one transaction
+arrived in pieces would convert upstream loss into a detector that stops — which
+is worse than the loss it is reacting to.
+
+So `internal/source/dbwatch` refuses the transaction, counts it, logs it, and
+keeps reading. `Refused()`, `Disordered()`, `Pending()` and `Abandoned()` are on
+the type so a supervisor can alarm on them. The counters exist because a partial
+transaction dropped without a count is indistinguishable from one that never
+existed.
 
 ### 12.6.3 The slot acknowledgement — inherited, and early
 
