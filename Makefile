@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check
+.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto
 
 help:
 	@echo "Quell - available targets"
@@ -14,6 +14,7 @@ help:
 	@echo "  corpus-gen    regenerate testdata/corpus, then show the diff"
 	@echo "  separation    feature table per scenario, and whether the risky pairs differ"
 	@echo "  boundary      how far each estimator misses the transaction where an attack began"
+	@echo "  demo          narrated demo: ordinary work is silent, one transaction is not"
 	@echo "  rules         M2 exit gate: findings on the malicious corpus, none on the benign"
 	@echo ""
 	@echo "Arriving with M2:"
@@ -73,5 +74,16 @@ check-docs:
 	@python3 scripts/check-text.py
 	@python3 scripts/check-links.py
 	@python3 scripts/check-sections.py
+
+# The demo. Three beats: a database with work in it, ordinary work that raises
+# nothing, and one destructive transaction that raises a specific finding.
+# Beat 2 runs before beat 3 deliberately -- "how often does this fire on my
+# nightly purge" is the question the room actually has.
+demo:
+	bash scripts/demo.sh
+
+# No pauses, for recording.
+demo-auto:
+	bash scripts/demo.sh --auto
 
 check: check-docs test test-race

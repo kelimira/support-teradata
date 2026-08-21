@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+# A narrated demo: ordinary database work produces nothing, one destructive
+# transaction produces a specific, evidenced finding.
+#
+# Three beats, in this order deliberately:
+#
+#   1. seed        a database with realistic volume, and show it
+#   2. ordinary    purge, reload, backfill, all with live OLTP beside them
+#   3. destruction one transaction, most of a table
+#
+# Beat 2 matters more than beat 3. Detecting a large deletion is easy; the
+# question anyone in the room will actually have is how often this fires on a
+# nightly purge. Beat 2 is the answer and it runs first.
+#
+#   usage: demo.sh [--auto] [container] [db] [user]
+#
+# --auto runs without pauses, for recording. macOS has no `timeout`; nothing
+# here needs one.
+set -uo pipefail
+
+AUTO=0
+if [ "${1:-}" = "--auto" ]; then AUTO=1; shift; fi
+
+C="${1:-postgres-source}"
+DB="${2:-testdb}"
+U="${3:-replicator}"
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+WORK="$(mktemp -d)"
+SLOT="quell_demo_$$"
+
+cd "$ROOT"
+
+# --- presentation ------------------------------------------------------------
+
+b()    { printf '\n\033[1m%s\033[0m\n' "$*"; }
+dim()  { printf '\033[2m%s\033[0m\n' "$*"; }
+rule() { printf '\033[2m%s\033[0m\n' "────────────────────────────────────────────────────────────────────────"; }
+beat() { rule; printf '\n\033[1;36m  %s\033[0m\n\n' "$*"; }
+
+pause() {
+  [ "$AUTO" = "1" ] && { sleep 1; return; }
+  printf '\n\033[2m  [enter to continue]\033[0m'
+  read -r _ </dev/tty || true
+  printf '\n'
+}
+
+psql()  { docker exec -i -e PGOPTIONS='-c client_min_messages=warning' "$C" psql -U "$U" -d "$DB" -v ON_ERROR_STOP=1 -q "$@"; }
+psqlt() { psql -t -A "$@"; }
+
+cleanup() {
+  psqlt -c "SELECT pg_drop_replication_slot('$SLOT') FROM pg_replication_slots WHERE slot_name='$SLOT'" >/dev/null 2>&1
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# EXACT counts, not n_live_tup estimates.
+#
+# A production deployment would use an estimate -- counting is a full scan and
+# nothing should trigger one on a customer's primary on a schedule. But the
+# estimate is wrong in both directions within seconds (#103): on this very
+# database it reported 40,000 rows for a table an exact count put at 18,890.
+# A demo that quotes one number in beat 1 and a different one in beat 3 loses
+# the room over a defect it is not there to demonstrate. Counting is cheap here
+# and the difference is stated in the summary rather than hidden.
+sizes() {
+  psqlt -c "
+    SELECT '{' || string_agg(format('%s:%s', to_json('qw.'||table_name), cnt), ',') || '}'
+    FROM (
+      SELECT table_name,
+             (xpath('/row/c/text()',
+               query_to_xml(format('SELECT count(*) AS c FROM qw.%I', table_name),
+                            false, true, '')))[1]::text::bigint AS cnt
+      FROM information_schema.tables WHERE table_schema = 'qw'
+    ) t WHERE cnt > 0"
+}
+
+show_sizes() {
+  psql -c "
+    SELECT table_name AS \"table\", cnt AS rows
+    FROM (
+      SELECT table_name,
+             (xpath('/row/c/text()',
+               query_to_xml(format('SELECT count(*) AS c FROM qw.%I', table_name),
+                            false, true, '')))[1]::text::bigint AS cnt
+      FROM information_schema.tables WHERE table_schema = 'qw'
+    ) t WHERE cnt > 0 ORDER BY cnt DESC LIMIT 6"
+}
+
+# Drain the slot into a verdict. Prints whatever Quell says and returns its
+# exit code: 0 silent, 2 finding, 3 undecidable.
+verdict() {
+  local label="$1" before="$2"
+  bash "$HERE/capture-stream.sh" "$C" "$DB" "$U" "$SLOT" > "$WORK/$label.tsv"
+  local txns
+  txns=$("$WORK/quell-capture" -out "$WORK/$label.ndjson" < "$WORK/$label.tsv" 2>/dev/null |
+         awk '/^captured/{print $2}')
+  dim "  $txns transaction(s) observed"
+  echo
+  "$WORK/quell" -source "demo" -sizes "$before" < "$WORK/$label.ndjson" \
+    | tee "$WORK/$label.out"
+  return "${PIPESTATUS[0]}"
+}
+
+# --- preflight ---------------------------------------------------------------
+#
+# Everything that can fail is checked here, before an audience is watching.
+
+b "Preflight"
+
+command -v docker >/dev/null || { echo "  docker not found"; exit 1; }
+docker inspect "$C" >/dev/null 2>&1 || { echo "  container '$C' is not running"; exit 1; }
+
+wal=$(psqlt -c "SHOW wal_level" 2>/dev/null)
+[ "$wal" = "logical" ] || { echo "  wal_level is '$wal', needs 'logical'"; exit 1; }
+dim "  $C · $DB · wal_level=$wal"
+
+# Prebuilt, deliberately: `go run` returns its own exit code rather than the
+# program's, which turns a finding into an indistinguishable error.
+go build -o "$WORK/quell" ./cmd/quell || exit 1
+go build -o "$WORK/quell-capture" ./cmd/quell-capture || exit 1
+dim "  binaries built"
+
+# --- beat 1: seed ------------------------------------------------------------
+
+beat "1 · A database with work in it"
+
+psql < "$HERE/workload.sql" >/dev/null 2>&1
+show_sizes
+dim "
+  An ordinary application schema: orders, invoices, sessions, a cart. Quell is
+  about to watch every committed transaction on it, through the same logical
+  replication a read replica uses. Nothing is installed on the database."
+
+psqlt -c "SELECT pg_create_logical_replication_slot('$SLOT','test_decoding')" >/dev/null
+dim "  replication slot '$SLOT' created — Quell is now watching"
+
+pause
+
+# --- beat 2: ordinary work ---------------------------------------------------
+
+beat "2 · Ordinary work — a purge, a reload, a backfill, with live traffic"
+
+BEFORE_BENIGN="$WORK/benign.before.json"
+sizes > "$BEFORE_BENIGN"
+
+dim "  running, with ordinary OLTP committing throughout..."
+
+# Background application traffic: inserts, updates, and the small scattered
+# deletes every application performs continuously.
+psql -c "DO \$\$ BEGIN
+  FOR i IN 1..90 LOOP
+    INSERT INTO qw.events (payload) VALUES ('live-' || i); COMMIT;
+    UPDATE qw.invoices SET total = total + 1 WHERE id = 1 + (i % 4000); COMMIT;
+    DELETE FROM qw.sessions WHERE id IN (SELECT id FROM qw.sessions ORDER BY expires LIMIT 2);
+    COMMIT;
+  END LOOP; END \$\$;" >/dev/null 2>&1 &
+bg=$!
+
+# A batched retention purge — the shape most likely to look like an attack.
+psql -c "DO \$\$ BEGIN
+  FOR i IN 1..12 LOOP
+    DELETE FROM qw.events WHERE id IN (SELECT id FROM qw.events ORDER BY id LIMIT 100);
+    COMMIT; PERFORM pg_sleep(0.02);
+  END LOOP; END \$\$;" >/dev/null 2>&1
+
+# An ETL truncate-and-reload, in one transaction.
+psql -c "BEGIN;
+  TRUNCATE qw.dim_product;
+  INSERT INTO qw.dim_product (id, name) SELECT g, 'prod-' || g FROM generate_series(1, 2000) g;
+  COMMIT;" >/dev/null 2>&1
+
+# A migration backfill.
+psql -c "DO \$\$ BEGIN
+  FOR i IN 1..4 LOOP
+    UPDATE qw.invoice_lines SET detail = detail || '-v2'
+      WHERE id BETWEEN (i-1)*500 + 1 AND i*500;
+    COMMIT;
+  END LOOP; END \$\$;" >/dev/null 2>&1
+
+wait $bg 2>/dev/null
+
+verdict benign "$BEFORE_BENIGN"
+benign_code=$?
+
+echo
+if [ "$benign_code" -eq 0 ]; then
+  printf '\033[1;32m  Nothing raised.\033[0m\n'
+  dim "
+  Thousands of rows were deleted in that window — a retention purge, a table
+  truncated and reloaded, a backfill, and continuous application traffic. Every
+  one of them is a large deletion. None of them is an incident, and Quell said
+  so."
+else
+  printf '\033[1;31m  Unexpected: the benign phase produced exit %s.\033[0m\n' "$benign_code"
+  dim "  That is worth stopping for — it is the failure this beat exists to rule out."
+fi
+
+pause
+
+# --- beat 3: the destruction -------------------------------------------------
+
+beat "3 · One transaction"
+
+BEFORE_ATTACK="$WORK/attack.before.json"
+sizes > "$BEFORE_ATTACK"
+
+rows=$(psqlt -c "SELECT count(*) FROM qw.events")
+# A deliberate share rather than a fixed row count, so the story reads the same
+# whatever the benign phase left behind. A fixed LIMIT once removed 100% because
+# the purge had already taken the rest.
+victim=$(( rows * 95 / 100 ))
+dim "  qw.events currently holds $rows rows"
+echo
+
+docker exec -i "$C" psql -U "$U" -d "$DB" -q -v ON_ERROR_STOP=1 -v n="$victim" >/dev/null 2>&1 <<'SQL'
+BEGIN;
+DELETE FROM qw.events WHERE id IN (SELECT id FROM qw.events ORDER BY id LIMIT :n);
+COMMIT;
+SQL
+
+after=$(psqlt -c "SELECT count(*) FROM qw.events")
+printf '  \033[1;31mqw.events now holds %s rows\033[0m\n\n' "$after"
+
+verdict attack "$BEFORE_ATTACK"
+attack_code=$?
+
+echo
+if [ "$attack_code" -eq 2 ]; then
+  dim "
+  Not an anomaly score. What was destroyed, how much of the table, in which
+  transaction, at which position, and which benign explanations were considered
+  and rejected. That last line is the recovery point."
+else
+  printf '\033[1;31m  Unexpected: the destruction produced exit %s, not a finding.\033[0m\n' "$attack_code"
+fi
+
+# --- summary -----------------------------------------------------------------
+
+rule
+b "Summary"
+printf '  ordinary work (purge · reload · backfill · live traffic)   %s\n' \
+  "$([ "$benign_code" -eq 0 ] && printf 'silent' || printf "exit $benign_code")"
+share=$(grep -oE 'up to [0-9.]+% of a single relation' "$WORK/attack.out" 2>/dev/null | head -1)
+printf '  one destructive transaction                               %s\n' \
+  "$([ "$attack_code" -eq 2 ] && printf 'FINDING, %s' "${share:-see above}" || printf "exit $attack_code")"
+echo
+dim "  Table sizes were counted exactly before each window and supplied to Quell.
+  Nothing in the tree samples them automatically yet, and the estimate a
+  production deployment would use is unreliable — see issue #103."
+rule
+
+[ "$benign_code" -eq 0 ] && [ "$attack_code" -eq 2 ] && exit 0
+exit 1
