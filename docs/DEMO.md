@@ -46,6 +46,26 @@ bash scripts/demo.sh --ui http://localhost:8000
 It pauses between beats. Press enter to move on. Add `--auto` to run without
 pauses, which is what you want when recording.
 
+### Showing the event bus
+
+`--via <redis-url>` sends the evidence across the platform's event bus on its way
+to the verdict, which is the topology a real deployment has: an agent publishes,
+Quell consumes, and **Quell never learns which database produced it**.
+
+```bash
+docker run -d -p 6379:6379 redis:7-alpine
+bash scripts/demo.sh --ui http://localhost:8000 --via redis://localhost:6379/0
+```
+
+The verdict is identical either way — same finding, same id, byte for byte —
+because the id is derived from the evidence and the evidence is the same. What
+changes is what you can say about it: with `--via`, the same picture works for a
+MySQL customer, and nothing above the bus knows the difference.
+
+**The direct path stays the default on purpose.** It has this runbook, and a
+broker misbehaving in front of an audience should cost you a flag rather than the
+demo.
+
 ## What to say
 
 **Beat 1.** *"An ordinary application schema. Quell watches every committed
@@ -79,6 +99,8 @@ Then click the incident on the dashboard, and open **Signals**:
 |---|---|---|
 | dashboard says **Disconnected**, board empty | browser holding a page from an earlier run | hard reload (`cmd-shift-R`). The server redirects to a fresh URL each start, so this only bites a browser that loaded an older one |
 | `dashboard at … is not answering` | `quell-ui` is not running | start terminal 1, or drop `--ui` and run terminal-only |
+| `the bus at … is not answering` | no Redis | `docker run -d -p 6379:6379 redis:7-alpine`, or drop `--via` |
+| beat 3 says *consumed N events and completed no transaction* | the stream was read from partway through by an earlier run | the events of a half-read transaction are already acknowledged and will not come back; publish the beat again to a fresh stream, or drop `--via` |
 | `wal_level is 'replica'` | wrong database | check `docker ps`; the demo needs `postgres-source` |
 | beat 2 raises a finding | **stop and say so** | this is the one outcome worth interrupting for. It is the failure the beat exists to rule out, and pretending otherwise in front of this audience would be worse than the failure |
 
@@ -108,6 +130,11 @@ Worth knowing before someone asks.
 - **Nothing here survives a restart.** The ledger is in memory (#102).
 - **There is no onset estimate.** The finding says where destruction was *seen*,
   never where it began — that is a deliberate refusal, not a gap in the demo.
-- **This is a demo surface, not the integration.** The dashboard is dbwatch's own
-  page and Quell is answering it directly; the real path is Quell emitting signals
-  onto the platform's bus. See [`design/integration.md`](design/integration.md).
+- **The dashboard is a demo surface.** It is dbwatch's own page with Quell
+  answering it directly. The *bus* half of the integration is real — `--via` puts
+  the evidence through Redis exactly as a deployment would — but the platform
+  emitting signals back into its own incident view is not built. See
+  [`design/integration.md`](design/integration.md).
+- **Nothing publishes from a live database yet.** `quell-publish` reads recorded
+  evidence, so the demo captures first and publishes second. Joining
+  `internal/pgoutput` to it is small and not done.

@@ -90,6 +90,13 @@ func NewRedis(opts RedisOptions) (*Redis, error) {
 	if err != nil {
 		return nil, fmt.Errorf("redis: %w", err)
 	}
+
+	// The client's own logger writes connection failures straight to stderr,
+	// once per retry, in a format that belongs to a library rather than to
+	// this program. The errors are returned as well, so silencing the log
+	// loses nothing except a wall of text in front of the real message -- and
+	// a CLI whose failure is buried in retry noise is a CLI people misread.
+	redis.SetLogger(discardLogger{})
 	if opts.Group == "" {
 		opts.Group = "quell"
 	}
@@ -283,3 +290,7 @@ const (
 	// takes it. Long enough that a working consumer is never robbed mid-read.
 	reclaimAfter = 30 * time.Second
 )
+
+type discardLogger struct{}
+
+func (discardLogger) Printf(context.Context, string, ...any) {}

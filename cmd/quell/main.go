@@ -13,10 +13,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"time"
+
+	"github.com/kelimira/quell/internal/bus"
+	"github.com/kelimira/quell/internal/source/dbwatch"
 
 	"github.com/kelimira/quell/internal/enrich"
 	"github.com/kelimira/quell/internal/evidence"
@@ -29,11 +34,19 @@ func main() {
 	sizesPath := flag.String("sizes", "", "JSON object of {\"schema.table\": rows} sampled BEFORE the window")
 	afterPath := flag.String("sizes-after", "", "JSON object of table sizes sampled AFTER the window; enables reporting destruction the stream could not witness")
 	asJSON := flag.Bool("json", false, "emit the finding as JSON instead of a report")
+	busURL := flag.String("bus", "", "redis URL to consume evidence from, instead of reading NDJSON on stdin")
+	busIdle := flag.Duration("bus-idle", 2*time.Second, "stop consuming once the bus has been quiet this long")
 	threshold := flag.Float64("proportion-threshold", rules.DefaultConfig().ProportionThreshold,
 		"proportion of a relation at or above which destruction is reported")
 	flag.Parse()
 
-	envelopes, err := evidence.ReadNDJSON(os.Stdin)
+	var envelopes []evidence.Envelope
+	var err error
+	if *busURL != "" {
+		envelopes, err = consumeBus(*busURL, *source, *busIdle)
+	} else {
+		envelopes, err = evidence.ReadNDJSON(os.Stdin)
+	}
 	if err != nil {
 		fail("reading evidence: %v", err)
 	}
@@ -145,4 +158,53 @@ func removedPerRelation(envelopes []evidence.Envelope, before map[string]int) ma
 func fail(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "quell: "+format+"\n", args...)
 	os.Exit(1)
+}
+
+// consumeBus reads committed transactions from the event bus until it goes
+// quiet, and says plainly when what it read was not whole.
+func consumeBus(url, sourceID string, idle time.Duration) ([]evidence.Envelope, error) {
+	if sourceID == "" {
+		return nil, fmt.Errorf("-bus needs -source: it names the stream to read")
+	}
+
+	transport, err := bus.NewRedis(bus.RedisOptions{URL: url, SourceDBID: sourceID})
+	if err != nil {
+		return nil, err
+	}
+	defer transport.Close()
+
+	ctx := context.Background()
+	if err := transport.Ping(ctx); err != nil {
+		return nil, err
+	}
+
+	got, err := dbwatch.CollectUntilIdle(ctx, transport, sourceID, idle)
+	if err != nil {
+		return nil, err
+	}
+
+	// Reported here rather than swallowed. A verdict computed over
+	// transactions that did not all arrive is a measurement of what remained,
+	// and the reader has to be told before acting on the number.
+	if got.Refused > 0 {
+		fmt.Fprintf(os.Stderr,
+			"quell: %d transaction(s) did not arrive whole and were refused; "+
+				"this verdict is computed over what remained\n", got.Refused)
+	}
+	if got.Disordered > 0 {
+		fmt.Fprintf(os.Stderr,
+			"quell: %d transaction(s) arrived out of commit order; "+
+				"more than one producer is publishing to this stream\n", got.Disordered)
+	}
+	if got.Incomplete {
+		// "No transactions" over a stream that delivered thousands of rows is
+		// true and useless: it reads as an empty stream rather than as one read
+		// from partway through.
+		fmt.Fprintf(os.Stderr,
+			"quell: consumed %d event(s) and completed no transaction; they arrived "+
+				"without a beginning, which means the stream was read from partway "+
+				"through or trimmed ahead of the reader\n", got.Events)
+	}
+
+	return got.Envelopes, nil
 }

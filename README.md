@@ -8,7 +8,7 @@ transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
 > **Status:** M1 met, M2 partly met, M3 mostly built. 19 packages, 24 corpus
-> scenarios and five commands exist, and the connector now streams from a live
+> scenarios and 6 commands exist, and the connector now streams from a live
 > PostgreSQL. The coverage gap the scope rests on is measured rather than assumed
 > (§1.1.1 of the design).
 >
@@ -179,6 +179,11 @@ go run ./cmd/quell-ui        # then open http://localhost:8000
 # 2. run the demo, posting each beat to the board as it goes
 bash scripts/demo.sh --ui http://localhost:8000
 ```
+
+Add `--via redis://localhost:6379/0` and the evidence crosses the platform's
+event bus on its way to the verdict — the topology a deployment has, and the
+reason the same demo works for a MySQL customer. The verdict is identical either
+way, byte for byte, because a finding is derived from its evidence.
 
 [`docs/DEMO.md`](docs/DEMO.md) is the runbook — preflight, talk track, and what
 to do when something breaks.

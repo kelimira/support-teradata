@@ -12,7 +12,7 @@
 # question anyone in the room will actually have is how often this fires on a
 # nightly purge. Beat 2 is the answer and it runs first.
 #
-#   usage: demo.sh [--auto] [--ui <base-url>] [container] [db] [user]
+#   usage: demo.sh [--auto] [--ui <base-url>] [--via <redis-url>] [container] [db] [user]
 #
 # --ui posts each beat's finding to a running cmd/quell-ui, so the dashboard
 # fills in as the demo runs. Without it the demo is terminal-only.
@@ -23,10 +23,12 @@ set -uo pipefail
 
 AUTO=0
 UI=""
+VIA=""
 while :; do
   case "${1:-}" in
     --auto) AUTO=1; shift ;;
     --ui)   UI="${2:?--ui needs a base url, e.g. http://localhost:8000}"; shift 2 ;;
+    --via)  VIA="${2:?--via needs a redis url, e.g. redis://localhost:6379/0}"; shift 2 ;;
     *)      break ;;
   esac
 done
@@ -108,8 +110,32 @@ verdict() {
          awk '/^captured/{print $2}')
   dim "  $txns transaction(s) observed"
   echo
-  "$WORK/quell" -source "demo" -sizes "$before" < "$WORK/$label.ndjson" \
-    | tee "$WORK/$label.out"
+  # With --via, the evidence crosses the platform's event bus on its way to the
+  # verdict, which is the topology a deployment actually has: an agent
+  # publishes, Quell consumes, and Quell never learns which engine produced it.
+  #
+  # The direct path stays the default ON PURPOSE. It has a runbook, and a
+  # broker that misbehaves in front of an audience should cost a flag rather
+  # than the demo.
+  local read_from=()
+  if [ -n "$VIA" ]; then
+    if ! "$WORK/quell-publish" -bus "$VIA" -source-db "demo" < "$WORK/$label.ndjson"; then
+      echo "  could not publish to the bus at $VIA"
+      return 1
+    fi
+    read_from=(-bus "$VIA" -bus-idle 2s)
+    dim "  consuming from the bus rather than the file"
+  else
+    read_from=()
+  fi
+
+  if [ ${#read_from[@]} -gt 0 ]; then
+    "$WORK/quell" -source "demo" "${read_from[@]}" -sizes "$before" \
+      | tee "$WORK/$label.out"
+  else
+    "$WORK/quell" -source "demo" -sizes "$before" < "$WORK/$label.ndjson" \
+      | tee "$WORK/$label.out"
+  fi
   local code="${PIPESTATUS[0]}"
 
   # Put the same finding on the dashboard, if one is running.
@@ -120,6 +146,10 @@ verdict() {
   # runs describe the same thing. Parsing the human report to rebuild the JSON
   # would be inventing a second encoder for no reason.
   if [ -n "$UI" ]; then
+    # From the FILE even when --via is set: the events have already been
+    # consumed off the stream, and a second read would find nothing. The two
+    # runs agree because the finding is derived from the evidence, and the
+    # evidence is the same either way -- proven byte for byte.
     "$WORK/quell" -source "demo" -json -sizes "$before" \
       < "$WORK/$label.ndjson" > "$WORK/$label.json" 2>/dev/null
     if curl -fsS -XPOST --data-binary @"$WORK/$label.json" "$UI/ingest" >/dev/null 2>&1; then
@@ -152,7 +182,23 @@ dim "  $C · $DB · wal_level=$wal"
 # program's, which turns a finding into an indistinguishable error.
 go build -o "$WORK/quell" ./cmd/quell || exit 1
 go build -o "$WORK/quell-capture" ./cmd/quell-capture || exit 1
+if [ -n "$VIA" ]; then
+  go build -o "$WORK/quell-publish" ./cmd/quell-publish || exit 1
+fi
 dim "  binaries built"
+
+# Preflight the bus the same way the dashboard is preflighted: before an
+# audience, not at beat 2.
+if [ -n "$VIA" ]; then
+  if "$WORK/quell-publish" -bus "$VIA" -source-db "demo" -ping -quiet 2>/dev/null; then
+    dim "  bus reachable at $VIA"
+  else
+    echo "  the bus at $VIA is not answering."
+    echo "  start one with:  docker run -d -p 6379:6379 redis:7-alpine"
+    echo "  or drop --via to run without one."
+    exit 1
+  fi
+fi
 
 if [ -n "$UI" ]; then
   if curl -fsS -o /dev/null "$UI/incidents" 2>/dev/null; then
