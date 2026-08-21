@@ -227,6 +227,41 @@ reconnection, and behaviour across a server restart or failover. Those belong to
 the M3 fault matrix ([`../MVP-DESIGN.md`](../MVP-DESIGN.md) §10), which this
 package does not yet satisfy.
 
+#### Telling a quiet database from a dead stream
+
+The M3 contents list "health", and the hard part of it is one ambiguity: from
+every layer above the transport, **a database nobody is writing to and a stream
+that has died look identical.** Both produce no envelopes. The design says a
+source must report degraded rather than healthy while receiving nothing — but a
+genuinely idle database legitimately sends no transactions for hours, and paging
+someone for that is how a monitor gets muted.
+
+PostgreSQL settles it, and the transport already sees the answer. A replication
+connection carries **primary keepalives** whether or not there is data. So a
+server that is up and a client that is connected keep one clock moving while the
+other stands still:
+
+| | last heard | last data |
+|---|---|---|
+| transactions arriving | moving | moving |
+| **quiet database** | **moving** | still |
+| **dead stream** | **still** | still |
+
+`Conn.Liveness` reports both marks. The distinction is the whole feature; the
+rest is arithmetic a caller can do.
+
+**What is deliberately not decided here.** What counts as degraded is a policy
+question with a real cost in both directions — too tight and an idle overnight
+database wakes somebody, too loose and a stream that died at 02:00 is noticed at
+09:00 — and it depends on the customer's write pattern, which this package cannot
+see. Callers get the two facts. This is the same split as the retention valve
+above: measure here, decide there.
+
+Both marks are **zero** before anything arrives, rather than the connect time. A
+stream that never delivered a single frame must not look freshly healthy, which
+is exactly what initialising them to "now" would produce — a seeded mutation that
+does that is caught.
+
 #### Slot retention, and the field that would have made the check vacuous
 
 A logical replication slot holds write-ahead log until the client acknowledges

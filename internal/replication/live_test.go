@@ -153,6 +153,20 @@ func TestLiveReplicationRoundTrip(t *testing.T) {
 		t.Fatal("the last commit reported position 0")
 	}
 
+	// Liveness, against a real server. The unit tests pin the quiet-versus-dead
+	// distinction with a scripted stream; this only confirms the marks move at
+	// all when a genuine PostgreSQL is on the other end. Waiting for a real
+	// keepalive would mean waiting out wal_sender_timeout/2, which is far too
+	// long for a suite that runs on every push.
+	heard, data := conn.Liveness()
+	if data.IsZero() {
+		t.Error("lastData is zero after streaming three transactions from a live server")
+	}
+	if heard.Before(data) {
+		t.Errorf("lastHeard %v is before lastData %v; hearing data is hearing from the "+
+			"server, so heard can never lag it", heard, data)
+	}
+
 	// Acknowledging is the irreversible half. It must succeed, and it must not
 	// be the thing that reveals a wrong message layout.
 	if err := conn.Confirm(ctx, lastCommit); err != nil {

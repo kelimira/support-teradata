@@ -104,6 +104,26 @@ type Conn struct {
 
 	// now is time.Now, replaceable so a test can assert on the encoded timestamp.
 	now func() time.Time
+
+	// lastHeard is when ANYTHING last arrived from the server; lastData is when
+	// a transaction last did.
+	//
+	// The gap between them is the only thing that distinguishes a QUIET DATABASE
+	// from a BROKEN STREAM, and from every layer above they are identical: both
+	// produce no envelopes. That ambiguity is why the design says a source must
+	// report degraded rather than healthy while receiving nothing -- but a
+	// genuinely idle database legitimately sends no transactions for hours, and
+	// alerting on that is how a monitor gets muted.
+	//
+	// PostgreSQL settles it. A replication connection carries primary keepalives
+	// whether or not there is data, so a server that is up and a client that is
+	// connected keep lastHeard moving while lastData stands still. Nothing
+	// arriving AT ALL is a different fact, and it is the one worth waking someone
+	// for.
+	//
+	// Guarded by mu with everything else. Reading a time.Time is not atomic.
+	lastHeard time.Time
+	lastData  time.Time
 }
 
 // Connect opens a replication connection and starts the stream.
@@ -258,6 +278,8 @@ func (c *Conn) Next(ctx context.Context) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+			c.heard(f.kind == kindXLogData)
+
 			switch f.kind {
 			case kindXLogData:
 				return f.payload, nil
@@ -284,6 +306,35 @@ func (c *Conn) Next(ctx context.Context) ([]byte, error) {
 					"not understand is not stepped over", m)
 		}
 	}
+}
+
+// heard records that the server said something, and whether it was data.
+func (c *Conn) heard(wasData bool) {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastHeard = now
+	if wasData {
+		c.lastData = now
+	}
+}
+
+// Liveness reports when the server was last heard from at all, and when a
+// transaction last arrived.
+//
+// It is deliberately a MEASUREMENT and not a verdict. What counts as degraded is
+// a policy question with a real cost either way -- too tight and an idle
+// overnight database pages somebody, too loose and a stream that died at 02:00
+// is noticed at 09:00 -- and it depends on the customer's write pattern, which
+// this package cannot see. Callers get the two facts and decide.
+//
+// Both are zero before anything arrives, which is honest: a connection that has
+// just opened has heard nothing, and reporting the connect time here would let a
+// stream that never delivered a single frame look freshly healthy.
+func (c *Conn) Liveness() (lastHeard, lastData time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastHeard, c.lastData
 }
 
 // answerKeepalive replies with the last position Confirm was given, and NOT with

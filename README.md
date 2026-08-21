@@ -162,11 +162,11 @@ that let this row sit at *not started* while four of its packages were on `main`
 | Enrichment | built — `internal/enrich` |
 | Live transport | built — `internal/replication`, `pgconn` only |
 | Slot-retention observation | built — `internal/retention`; what the valve *does* is an open decision |
-| Health | not built |
+| Health | **partly** — `Conn.Liveness` separates a quiet database from a dead stream, which is the ambiguity health rests on. What counts as degraded is an open decision |
 | Fault matrix | **passes** — `internal/pipeline`, seven placements across three points in the accept/acknowledge cycle; exactly-once after replaying, and no loss after resuming from the checkpoint |
 
 The **gate** is a different question and is not met. The fault matrix now passes,
-but the valve observes without acting and health does not exist. Contents built is not a gate passed —
+but the valve observes without acting, and health has its measurement without a policy. Contents built is not a gate passed —
 conflating the two is what made this row wrong in the first place.
 
 ### Where M2 actually stands
