@@ -359,8 +359,18 @@ func (f Finding) SuppressedBy() []string {
 //
 // The honest statement: the threshold separates nothing on its own at the top of
 // the range. Measured by ablation, disabling the refill discriminator takes false
-// positives from 0 to 3 — exactly ben-11, ben-12 and ben-14 — with true positives
-// unchanged. Three of the twelve true negatives are carried entirely by refill.
+// positives from 0 to 3 — exactly ben-11, ben-12 and ben-14 — AND true positives
+// from 5 to 6, because mix-02 is currently suppressed by a refill that refilled
+// nothing. Three of the twelve true negatives are carried entirely by refill, at
+// the cost of one true positive.
+//
+// That second number is the whole trade, and this comment said "unchanged" for
+// nine hours after it stopped being true. The ablation WAS free when written
+// (#58); #59/#66 then sized mix-02's ramp against its table, and the suppression
+// began costing a detection. docs/design/rules.md was corrected in that same
+// commit; this comment, ten files away, was not — and it is the stated
+// justification for the threshold below, so it inverted the argument it exists
+// to support.
 //
 // 0.573 remains the figure that matters for the LOWER edge: any threshold above
 // it yields zero false positives among the scenarios refill does not explain, and

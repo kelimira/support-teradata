@@ -8,13 +8,13 @@ transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
 > **Status:** M1 met, M2 partly met, M3 mostly built. 15 packages, 24 corpus
-> scenarios and three commands exist, and the connector now streams from a live
+> scenarios and four commands exist, and the connector now streams from a live
 > PostgreSQL. The coverage gap the scope rests on is measured rather than assumed
 > (§1.1.1 of the design).
 >
 > The central claim — that bulk deletion can be separated from routine database
 > work at an acceptable false-positive rate — has a **first answer, and it is
-> encouraging rather than settled**: zero false positives across eleven benign
+> encouraging rather than settled**: zero false positives across thirteen benign
 > scenarios, catching five of nine malicious ones. Both halves of that carry
 > caveats worth reading before quoting it (§6.8). The corpus is authored and the
 > threshold is fitted to it, so the false-positive rate is a statement about this
@@ -175,9 +175,9 @@ single tick would hide which one is missing.
 
 | Clause | Status |
 |---|---|
-| **None on the benign set** | **met** — 0 false positives across 12 benign scenarios (`make rules`) |
+| **None on the benign set** | **met** — 0 false positives across all 13 benign scenarios, 12 of which the gate grades (`ben-10` is not gradeable). `make rules` |
 | Findings on every malicious fixture | **5 of 9.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold; `mix-02` is **suppressed by a refill that refilled nothing** — 0 of its 383 deleted keys came back, and the discriminator counts rows rather than identities. `make rules` fails on it, deliberately (#65, §6.8) |
-| Boundary error within one transaction | **not met, and for a structural reason.** Several estimators hit error exactly 0 — the documented "+14 late" is a fact about one threshold value, not the family. But zero-spurious needs a threshold ≥ 2000 while nominating at all needs ≤ 540, so **no fixed threshold can pass at any tuning** (#61). The clause also rests on 2 scenarios, effectively 1 |
+| Boundary error within one transaction | **not met, and for a structural reason.** Several estimators hit error exactly 0 — the documented "+14 late" is a fact about one threshold value, not the family. But zero-spurious needs a threshold ≥ 2000 while nominating at all needs ≤ 539, so **no fixed threshold can pass at any tuning** (#61). The clause also rests on 2 scenarios, effectively 1 |
 
 The benign clause is the one that had to hold, and it does. The three missed
 malicious scenarios are a stated limitation rather than a tuning gap: `mal-03`

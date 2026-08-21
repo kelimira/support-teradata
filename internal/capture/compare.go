@@ -106,8 +106,10 @@ var comparables = []comparable{
 	// inserts. When insert-side keys were not recovered the range is narrower
 	// than reality and the value is quietly a different number, not a missing
 	// one. Measured: identical traffic whose key column is named `event_id`
-	// rather than `id` yields prefix_extent 1 instead of 0.6, because keyOf()
-	// infers the key from the column name. That is why a relation only ever seen
+	// rather than `id` yields prefix_extent 0 with extent_observed FALSE, against
+	// 0.6 with it true — the value is withheld, not wrong, because keyOf() infers
+	// the key from the column name and #72's per-relation guard refuses to score
+	// what it could not read. That is why a relation only ever seen
 	// through deletions has no measurable shape, and both gate on the same rule.
 	{name: "prefix_extent", value: func(s features.Set) float64 { return s.PrefixExtent }, admit: keyShapeAdmissible, lo: 0, hi: 1, bounded: true},
 	// key_density is deletes-for-relation over the key span, and a

@@ -97,8 +97,9 @@ func TestAValueBeyondTheCorpusRangeIsAFinding(t *testing.T) {
 // range and when no key was recoverable. Scoring the second case would report a
 // confident finding about real traffic that is really a statement about our
 // parser. Measured: identical traffic whose key column is named `event_id`
-// rather than `id` yields prefix_extent 1 instead of 0.6, because keyOf()
-// infers the key from the column name.
+// rather than `id` yields prefix_extent 0 with extent_observed FALSE, against 0.6
+// with it true. The value is WITHHELD rather than wrong — which is this test's
+// whole point, and was not true when this sentence was first written.
 func TestAFeatureTheCaptureCouldNotComputeIsNeverScored(t *testing.T) {
 	blind := admissibleCapture()
 	// The only relation that lost rows was never seen another way.

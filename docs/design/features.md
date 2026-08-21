@@ -204,7 +204,7 @@ scenarios that compute a key shape today:
 
 | | scenarios | density | prefix extent |
 |---|---|---|---|
-| benign | ben-06, ben-14, ben-19 | 1.000, 1.000, 1.000 | 0.236, 0.283, 0.800 |
+| benign | ben-06, ben-14, ben-19 | 1.000, 1.000, 1.000 | 0.283, 0.800, 0.236 |
 | malicious | mix-02, mal-03, mix-01 | 0.115, 0.570, 0.707 | 0.007, 0.920, 0.002 |
 
 There is no value with benign on both sides: on this corpus **density separates
@@ -654,17 +654,25 @@ applications delete and a cancelled order is not an attack.
 **Read the second row as a fact about the number 20, not about the family.**
 Sweeping the threshold across its whole useful range shows `threshold-1`,
 `threshold-2` and `threshold-3` are *exact on both scenarios with zero late*.
-Three further families — baseline-max-exceeded, CUSUM, and
-first-purely-destructive — also reach error exactly 0; 15 of 20 parameterisations
-measured do. Quoting one parameter's miss as the family's ceiling understated what
+*(An earlier version of this paragraph continued: "Three further families —
+baseline-max-exceeded, CUSUM, and first-purely-destructive — also reach error
+exactly 0; 15 of 20 parameterisations measured do." **None of those three families
+exists in this repository.** `internal/boundary/estimators.go` contains exactly
+two — `FirstDestructive` and `FirstThresholdCrossing` — and a tree-wide grep for
+`CUSUM` finds only that sentence. The measurement was real when taken, and the
+instrument that produced it was then thrown away, leaving a figure nobody can
+reproduce and three names that resolve to nothing. It is removed rather than
+restated: publishing a number whose instrument is gone is worse than publishing
+none, and `README.md` cited this one as the reason M2's third clause "looked
+harder than it is".)* Quoting one parameter's miss as the family's ceiling understated what
 this estimator shape can do, and it is the reason M2's third clause looked harder
 than it is.
 
 **It is nonetheless unpassable, for a structural reason rather than a tuning one.**
 The gate also requires zero spurious nominations on benign scenarios. Zero
 spurious needs a threshold of at least 2000, because `ben-08-purge-unbatched`
-commits 2000 deletes in one transaction; nominating at all requires at most 540 on
-`mix-01` and 42 on `mix-02`. **The zero-spurious region and the nominating region
+commits 2000 deletes in one transaction; nominating at all requires at most 539 on
+`mix-01` and 41 on `mix-02`. **The zero-spurious region and the nominating region
 do not intersect, so no fixed threshold passes at any tuning.** See #61.
 
 **`mix-01`'s row was re-measured after #67 and did not move.** Its attack walked

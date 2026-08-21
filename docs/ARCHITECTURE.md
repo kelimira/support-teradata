@@ -64,6 +64,12 @@ MySQL a connector project rather than a second product.
 
 ## Code layout
 
+Every row below except the last names a package that exists. The table previously
+listed `internal/source/postgres` — the decoder lives at `internal/pgoutput` and
+never had that path — and omitted six packages that had been merged, which is the
+same staleness the README's package count had. A layout table that names
+directories a reader cannot `cd` into is worse than no table.
+
 | Path | Role | Engine-specific? |
 |---|---|---|
 | `internal/evidence` | The envelope, identity, validation, wire format | **No** — nothing here may be |
@@ -77,8 +83,13 @@ MySQL a connector project rather than a second product.
 | `internal/replay` | Runs recorded evidence through the pipeline; deterministic `Result` | No |
 | `internal/source` | The `Source` interface: the boundary between Quell and an engine | No |
 | `internal/source/fixture` | Replays recorded envelopes. Implementation #1 | No |
-| `internal/source/postgres` | `pgoutput` decoder (M3) | Yes |
-| `internal/source/mysql` | Binlog decoder (later) | Yes |
+| `internal/pgoutput` | `pgoutput` wire decoder and envelope assembly. Refuses any message it cannot fully consume | Yes |
+| `internal/replication` | The live replication connection, over `pgx/v5/pgconn`. The only package that opens a socket | Yes |
+| `internal/pipeline` | Joins a source to the ledger; a position is acknowledged only once the ledger durably holds it | No |
+| `internal/retention` | What a replication slot is holding, and whether that is safe. Observes; never acts | Yes |
+| `internal/enrich` | Comparing a window against what came before it | No |
+| `internal/rules` | The decision stage: findings, suppression, gaps, verdict identity | No |
+| `internal/source/mysql` | Binlog decoder — **does not exist**, listed as the shape a second engine would take | Yes |
 | `cmd/quell-replay` | Replays a fixture file or directory, prints canonical JSON | No |
 | `testdata/envelopes` | Golden structural fixtures, generated | No |
 | `testdata/corpus` | Behavioural corpus and its manifest, generated | No |
