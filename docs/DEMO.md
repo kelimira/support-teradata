@@ -31,6 +31,12 @@ confirms the two paths produce the same verdict. It ends with either
 
 or a list of what is broken and a non-zero exit.
 
+It checks the **talk track** too, not just the machinery: that Signals really does
+show `delete-then-refill` rejected with a reason, and that the incident carries the
+recovery point. Those are sentences this document tells you to say out loud, and
+until they were checked the runbook could have promised something the live demo
+does not produce.
+
 It also runs **negative controls**: a dashboard that is not answering and a bus
 that is not answering must both be refused. A harness that cannot detect a broken
 demo would report a working one forever, so it proves it can fail before telling

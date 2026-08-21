@@ -140,6 +140,49 @@ case "${board_sev:-}" in
   *)      bad "no HIGH incident on the board" "severities: ${board_sev:-none}" ;;
 esac
 
+# --- the talk track, checked against what the demo actually produced ---------
+#
+# docs/DEMO.md tells Greg to click the incident, open Signals, and say
+# "delete-then-refill was checked and rejected". scripts/ui_test.js already
+# asserts that sentence renders -- but from COMMITTED FIXTURES. Nothing checked
+# that the demo's own output contains it, so the runbook could promise a
+# sentence the live demo does not support and every test would still pass.
+
+hi=$(python3 -c "
+import json,sys
+rows=[r for r in json.load(open('$WORK/incidents.json')) if r]
+hi=[r for r in rows if r.get('severity')=='HIGH']
+print(hi[0]['id'] if hi else '')
+" 2>/dev/null)
+
+if [ -z "$hi" ]; then
+  bad "no HIGH incident to inspect, so the talk track could not be checked"
+else
+  curl -fsS "$UI/signals/incident/$hi" > "$WORK/signals.json" 2>/dev/null
+  sig=$(cat "$WORK/signals.json" 2>/dev/null)
+
+  printf '%s' "$sig" | grep -q "delete-then-refill" \
+    && ok "Signals shows delete-then-refill, the sentence the runbook has Greg say" \
+    || bad "the runbook promises a rejected delete-then-refill signal the demo did not produce" \
+           "$(printf '%s' "$sig" | head -c 200)"
+
+  printf '%s' "$sig" | grep -qE "not matched|not applicable" \
+    && ok "and says why it was rejected — reasoning on the record, not just a verdict" \
+    || bad "a discriminator is listed without saying why it did not apply"
+
+  # Beat 3's closing line: "that last line is the recovery point."
+  python3 -c "
+import json,sys
+rows=[r for r in json.load(open('$WORK/incidents.json')) if r]
+hi=[r for r in rows if r.get('severity')=='HIGH'][0]
+acts=' '.join(hi.get('recommended_actions') or [])
+sys.exit(0 if 'Restore to immediately before commit' in acts else 1)
+" 2>/dev/null \
+    && ok "the incident carries the recovery point, which is beat 3's closing line" \
+    || bad "no recovery point on the incident; the demo's last sentence has nothing behind it"
+
+fi
+
 # --- 2. the bus path, which is the engine-abstraction story -------------------
 
 echo
