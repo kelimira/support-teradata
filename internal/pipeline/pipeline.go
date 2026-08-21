@@ -78,7 +78,17 @@ func (p *Pipeline) Run(ctx context.Context) error {
 				// Two different transactions under one logical id. That is an
 				// identity collision, not a retry, and continuing would record
 				// whichever arrived first as the truth.
-				return fmt.Errorf("accepting %s: %w", env.LogicalID(), err)
+				//
+				// This arm used to be byte-identical to the one below, so the
+				// comment described a distinction the code did not make and a
+				// mutation deleting the branch was equivalent. Saying which of
+				// the two happened is the whole value: a collision means the
+				// identity scheme is wrong, and a caller that cannot tell it
+				// from a transient failure will retry forever.
+				return fmt.Errorf(
+					"accepting %s: two different transactions share this logical id, so the "+
+						"identity is not unique and one of them would be recorded as the "+
+						"other: %w", env.LogicalID(), err)
 			}
 			return fmt.Errorf("accepting %s: %w", env.LogicalID(), err)
 		}

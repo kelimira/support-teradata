@@ -36,6 +36,15 @@ import (
 // make this suite slow and brittle, and they are graded elsewhere.
 func TestPublishedCountsMatchTheRepository(t *testing.T) {
 	root := repoRoot(t)
+	goPackages := func(pattern string) int {
+		cmd := exec.Command("go", "list", pattern)
+		cmd.Dir = root // the test runs with the package directory as cwd
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go list %s: %v", pattern, err)
+		}
+		return len(strings.Fields(string(out)))
+	}
 	readme := readFile(t, filepath.Join(root, "README.md"))
 	design := readFile(t, filepath.Join(root, "docs", "MVP-DESIGN.md"))
 
@@ -56,24 +65,40 @@ func TestPublishedCountsMatchTheRepository(t *testing.T) {
 		pattern string
 		want    int
 	}{
-		{"packages", readme, "README.md", `(\d+) packages`, countDirs(t, filepath.Join(root, "internal"))},
-		{"commands", readme, "README.md", `(\d+) commands|and (four|three|five) commands`, countDirs(t, filepath.Join(root, "cmd"))},
+		// go list, NOT a count of top-level directories. Two packages here are
+		// nested -- internal/ledger/ledgertest and internal/source/fixture -- so
+		// counting directories reported 15 where the toolchain reports 17, and
+		// docs/ARCHITECTURE.md's own layout table agrees with the toolchain. The
+		// first version pinned the wrong number and would have certified it
+		// indefinitely.
+		{"packages", readme, "README.md", `(\d+) packages`, goPackages("./internal/...")},
+		{"commands", readme, "README.md", `(\d+) commands|and (four|three|five) commands`, goPackages("./cmd/...")},
 		{"corpus scenarios", readme, "README.md", `(\d+) corpus`, len(corpus.All())},
 		{"benign scenarios (summary)", readme, "README.md", `across (\w+) benign`, benign},
 		{"corpus scenarios", design, "docs/MVP-DESIGN.md", `\((\d+) scenarios`, len(corpus.All())},
 		{"benign scenarios", design, "docs/MVP-DESIGN.md", `(\d+) benign`, benign},
 		{"malicious scenarios", design, "docs/MVP-DESIGN.md", `(\d+) malicious`, malicious},
 	} {
-		got, found := firstNumber(tc.doc, tc.pattern)
-		if !found {
+		found := allNumbers(tc.doc, tc.pattern)
+		if len(found) == 0 {
 			t.Errorf("%s: no %q figure found with /%s/. Either the sentence was rewritten "+
 				"and this check now verifies nothing, or the figure was removed. A check that "+
 				"matches nothing is not a passing check.", tc.docName, tc.what, tc.pattern)
 			continue
 		}
-		if got != tc.want {
-			t.Errorf("%s publishes %d %s; the repository has %d. Update the document, or "+
-				"this check.", tc.docName, got, tc.what, tc.want)
+		// EVERY occurrence, not the first. Taking the first match is how this
+		// check goes permanently blind: one earlier sentence mentioning the same
+		// number satisfies it forever while the figure it was written to guard
+		// rots below. Review demonstrated it -- an innocuous added sentence let
+		// the status line decay to "41 packages, 99 corpus scenarios" unnoticed.
+		//
+		// It is also the only form that addresses the decay this check exists
+		// for, which is a figure published twice and corrected once.
+		for _, got := range found {
+			if got != tc.want {
+				t.Errorf("%s publishes %d %s; the repository has %d. Update the document, or "+
+					"this check.", tc.docName, got, tc.what, tc.want)
+			}
 		}
 	}
 }
@@ -82,6 +107,10 @@ func TestPublishedCountsMatchTheRepository(t *testing.T) {
 // that only reads digits would silently stop covering a sentence the moment
 // someone spelled one out -- which is exactly how "eleven benign scenarios"
 // survived a commit that corrected the digit form four lines below it.
+// Hyphens are stripped before lookup, so "twenty-four" resolves. The first
+// version carried a "twentyfour" key that \w+ could never match, which implied
+// hyphenated forms were handled when they were not -- and the only spelled-out
+// 24 in the tree is hyphenated.
 var words = map[string]int{
 	"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
 	"eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
@@ -89,23 +118,24 @@ var words = map[string]int{
 	"nineteen": 19, "twenty": 20, "twentyfour": 24,
 }
 
-func firstNumber(doc, pattern string) (int, bool) {
-	m := regexp.MustCompile(pattern).FindStringSubmatch(doc)
-	if m == nil {
-		return 0, false
+func allNumbers(doc, pattern string) []int {
+	var out []int
+	for _, m := range regexp.MustCompile(pattern).FindAllStringSubmatch(doc, -1) {
+		for _, g := range m[1:] {
+			if g == "" {
+				continue
+			}
+			if n, err := strconv.Atoi(g); err == nil {
+				out = append(out, n)
+				break
+			}
+			if n, ok := words[strings.ToLower(strings.ReplaceAll(g, "-", ""))]; ok {
+				out = append(out, n)
+				break
+			}
+		}
 	}
-	for _, g := range m[1:] {
-		if g == "" {
-			continue
-		}
-		if n, err := strconv.Atoi(g); err == nil {
-			return n, true
-		}
-		if n, ok := words[strings.ToLower(g)]; ok {
-			return n, true
-		}
-	}
-	return 0, false
+	return out
 }
 
 func countDirs(t *testing.T, dir string) int {
@@ -132,11 +162,32 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
+// repoRoot walks up to the directory holding go.mod.
+//
+// NOT `git rev-parse`. That SKIPPED silently whenever git could not answer -- a
+// release tarball, a `git archive` extract, a container build that does not copy
+// the .git directory, git missing from PATH -- and `go test ./...` prints ok for
+// a skip. CI's anti-skip step covers only TestLive*, so this gate could have been
+// reporting success while reading nothing. Review found it on the first try, by
+// running the suite in a `git archive` extract.
+//
+// It also resolved the ENCLOSING repository rather than this module, so with the
+// module nested inside an unrelated checkout it read the wrong README.
 func repoRoot(t *testing.T) string {
 	t.Helper()
-	out, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
+	dir, err := os.Getwd()
 	if err != nil {
-		t.Skipf("not in a git checkout: %v", err)
+		t.Fatalf("working directory: %v", err)
 	}
-	return strings.TrimSpace(string(out))
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("no go.mod above %s; this check cannot locate the documents it "+
+				"verifies, and a skip here would report success for work nobody did", dir)
+		}
+		dir = parent
+	}
 }

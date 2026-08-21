@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +54,12 @@ var errCrash = errors.New("simulated process termination")
 type crashingLedger struct {
 	inner ledger.Ledger
 
+	// mu guards accepts. The Ledger contract requires implementations to be
+	// "safe for concurrent use ... safe by construction rather than by
+	// convention", and a fake that is not cannot be handed to the conformance
+	// suite -- which reports a data race on this counter the moment it is.
+	mu sync.Mutex
+
 	// crashOnAccept: die on the Nth Accept, BEFORE storing. 0 disables.
 	crashOnAccept int
 	// crashAfterAccept: die on the Nth Accept, AFTER storing. The distinction
@@ -64,15 +71,19 @@ type crashingLedger struct {
 }
 
 func (c *crashingLedger) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
+	c.mu.Lock()
 	c.accepts++
-	if c.crashOnAccept != 0 && c.accepts == c.crashOnAccept {
+	n := c.accepts
+	c.mu.Unlock()
+
+	if c.crashOnAccept != 0 && n == c.crashOnAccept {
 		return false, errCrash
 	}
 	fresh, err := c.inner.Accept(ctx, e)
 	if err != nil {
 		return fresh, err
 	}
-	if c.crashAfterAccept != 0 && c.accepts == c.crashAfterAccept {
+	if c.crashAfterAccept != 0 && n == c.crashAfterAccept {
 		return fresh, errCrash
 	}
 	return fresh, nil
@@ -108,7 +119,13 @@ func (s *checkpointingSource) Acknowledge(ctx context.Context, p evidence.Positi
 	if s.crashOnAck != 0 && s.acks == s.crashOnAck {
 		return errCrash
 	}
-	s.through, s.hasThrough = p, true
+	// Monotonic, like pgoutput.Source and replication.Conn: both refuse to move
+	// a confirmed position backwards. A fake that records last-acked instead of
+	// highest-acked would let a pipeline that acked 5 then 2 present 2, and pass
+	// a safety assertion the real system would fail at 5.
+	if !s.hasThrough || s.through.Before(p) {
+		s.through, s.hasThrough = p, true
+	}
 	if s.crashAfterAck != 0 && s.acks == s.crashAfterAck {
 		return errCrash
 	}
@@ -154,6 +171,40 @@ func TestFaultMatrix(t *testing.T) {
 			}
 			err := pipeline.New(src, crashed).Run(ctx)
 
+			// What the ledger held AT THE MOMENT OF THE CRASH. Recorded before
+			// recovery erases the difference: the eight rows produce eight
+			// distinct crash states and exactly one post-recovery state, so
+			// asserting only the latter is one assertion evaluated eight times.
+			atCrash, _ := store.Since(ctx, "fault-src", "1", evidence.Position{}, 1000)
+			ackedAtCrash := src.through
+			t.Logf("at the crash: %d stored, acknowledged through %q", len(atCrash), ackedAtCrash.Raw)
+
+			// THE RULE, checked at every placement rather than only after a
+			// completed store. The first version looped only over crashAfter
+			// placements -- the window in which the acknowledgement CANNOT lead
+			// the ledger -- so the test named for the unrecoverable direction
+			// could not fail for it.
+			if src.hasThrough {
+				held, ok, err := store.Accepted(ctx, "fault-src", "1")
+				if err != nil {
+					t.Fatalf("Accepted: %v", err)
+				}
+				if !ok {
+					t.Errorf("the source acknowledged %q while the ledger reports nothing "+
+						"accepted; WAL would be freed for evidence that is not stored",
+						src.through.Raw)
+				} else if held.Before(src.through) {
+					// Position.Before, not Raw string comparison. evidence.Position
+					// says Ordinal "is the only part downstream code may compare",
+					// and real LSNs are variable-width hex where lexicographic and
+					// numeric order disagree: "0/9F0" > "0/1A2B3C" as strings, and
+					// far behind it as positions.
+					t.Errorf("the source acknowledged %q (ordinal %d), beyond the ledger's "+
+						"%q (ordinal %d). WAL would be freed for evidence that is not stored",
+						src.through.Raw, src.through.Ordinal, held.Raw, held.Ordinal)
+				}
+			}
+
 			faulted := tc.crashOnAccept+tc.crashAfterAccept+tc.crashOnAck+tc.crashAfterAck > 0
 			if faulted && !errors.Is(err, errCrash) {
 				t.Fatalf("the fault was not reached: err = %v. A fault matrix entry that "+
@@ -163,17 +214,34 @@ func TestFaultMatrix(t *testing.T) {
 				t.Fatalf("the control run failed: %v", err)
 			}
 
-			// --- recovery: a NEW pipeline, the SAME ledger, the source replayed ---
+			// --- recovery, TWO ways, because they test different things ---
 			//
-			// Replayed from the beginning rather than from the acknowledged
-			// position. A real source resumes from what it acknowledged, so
-			// replaying everything is a strict superset: it re-delivers
-			// transactions the ledger already holds, which is exactly the case
-			// idempotency exists for and the case a narrower replay would skip.
-			recovered := pipeline.New(
+			// Replaying from zero tests IDEMPOTENCY: it re-delivers transactions
+			// the ledger already holds. That is what the first version of this
+			// test did, and on its own it is not enough -- review demonstrated
+			// that a pipeline acknowledging on receipt, losing one transaction
+			// per crash permanently, passed every row. Replaying everything
+			// structurally cannot exhibit loss, because nothing is ever skipped.
+			//
+			// Resuming from the checkpoint tests NO-LOSS, and it is what a real
+			// source does: PostgreSQL restarts the stream at the confirmed
+			// position and everything before it is gone. If the pipeline
+			// acknowledged further than the ledger stored, the gap is skipped
+			// here and never comes back.
+			replayed := pipeline.New(
 				&checkpointingSource{Source: fixture.New("fault-src", envs)}, store)
-			if err := recovered.Run(ctx); err != nil {
-				t.Fatalf("recovery failed: %v", err)
+			if err := replayed.Run(ctx); err != nil {
+				t.Fatalf("recovery by replay failed: %v", err)
+			}
+
+			resumeFrom := envs
+			if src.hasThrough {
+				resumeFrom = after(envs, src.through)
+			}
+			resumed := pipeline.New(
+				&checkpointingSource{Source: fixture.New("fault-src", resumeFrom)}, store)
+			if err := resumed.Run(ctx); err != nil {
+				t.Fatalf("recovery by resume failed: %v", err)
 			}
 
 			// --- the property ---
@@ -247,6 +315,18 @@ func TestACrashNeverAcknowledgesPastTheLedger(t *testing.T) {
 				"%q. WAL would be freed for evidence that is not stored", at, src.through.Raw, held.Raw)
 		}
 	}
+}
+
+// after returns the envelopes strictly beyond p, which is what a source resuming
+// from a checkpoint would deliver. Compared by Ordinal: Raw is a display form.
+func after(envs []evidence.Envelope, p evidence.Position) []evidence.Envelope {
+	out := make([]evidence.Envelope, 0, len(envs))
+	for _, e := range envs {
+		if p.Before(e.Commit) {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // txns builds n valid, distinct committed transactions in commit order.

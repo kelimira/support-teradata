@@ -7,7 +7,7 @@ activity as it happens — what was destroyed, how much of it, and **the exact
 transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
-> **Status:** M1 met, M2 partly met, M3 mostly built. 15 packages, 24 corpus
+> **Status:** M1 met, M2 partly met, M3 mostly built. 17 packages, 24 corpus
 > scenarios and four commands exist, and the connector now streams from a live
 > PostgreSQL. The coverage gap the scope rests on is measured rather than assumed
 > (§1.1.1 of the design).
@@ -163,7 +163,7 @@ that let this row sit at *not started* while four of its packages were on `main`
 | Live transport | built — `internal/replication`, `pgconn` only |
 | Slot-retention observation | built — `internal/retention`; what the valve *does* is an open decision |
 | Health | not built |
-| Fault matrix | **passes** — `internal/pipeline`, terminating at six points in the accept/acknowledge cycle, exactly-once after recovery at each |
+| Fault matrix | **passes** — `internal/pipeline`, seven placements across three points in the accept/acknowledge cycle; exactly-once after replaying, and no loss after resuming from the checkpoint |
 
 The **gate** is a different question and is not met. The fault matrix now passes,
 but the valve observes without acting and health does not exist. Contents built is not a gate passed —

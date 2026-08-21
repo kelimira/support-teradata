@@ -466,3 +466,86 @@ func loadCaptureHex(t *testing.T, path string) [][]byte {
 	}
 	return out
 }
+
+// The ledger's Accepted is documented as the only authority on what a source may
+// acknowledge, and its ERROR path was exercised by nothing: a mutation replacing
+// the check with `_ = err` survived every test in this package.
+//
+// It matters because the contract permits returning a position AND an error --
+// any SQL-backed implementation does exactly that on a scan failure. Ignoring
+// the error then acknowledges a position the ledger did not vouch for.
+type failingAccepted struct {
+	ledger.Ledger
+	pos evidence.Position
+}
+
+func (f failingAccepted) Accepted(context.Context, string, string) (evidence.Position, bool, error) {
+	// A position, a true flag, AND an error: the shape the contract allows and
+	// the one that makes ignoring the error dangerous.
+	return f.pos, true, errors.New("scan: connection reset")
+}
+
+func TestAFailureAskingTheLedgerAcknowledgesNothing(t *testing.T) {
+	ctx := context.Background()
+	var log []event
+
+	src := &recordingSource{envs: []evidence.Envelope{env(1), env(2), env(3)}, log: &log}
+	led := failingAccepted{
+		Ledger: ledger.NewMemory(),
+		pos:    evidence.Position{Raw: "0/999", Ordinal: 999},
+	}
+
+	err := pipeline.New(src, led).Run(ctx)
+	if err == nil {
+		t.Fatal("Run returned nil after the ledger failed to report what it holds; the " +
+			"position it returned alongside that error was never vouched for")
+	}
+	if !strings.Contains(err.Error(), "connection reset") {
+		t.Errorf("the error should carry the ledger's reason: %v", err)
+	}
+	for _, e := range log {
+		if e.kind == "acknowledge" {
+			t.Errorf("acknowledged %q despite the ledger failing to answer; WAL would be "+
+				"freed on the strength of a position that came with an error", e.id)
+		}
+	}
+}
+
+// An identity collision must be reported as one, distinguishably from a
+// transient failure.
+//
+// Both arms of the error branch used to return byte-identical text, so the
+// comment described a distinction the code did not make and deleting the branch
+// was an equivalent mutation. The distinction is worth having: a collision means
+// the identity scheme is wrong and retrying will never help, while a transient
+// failure means retrying is exactly right. A caller that cannot tell them apart
+// retries forever against a defect.
+func TestAnIdentityCollisionIsReportedAsOne(t *testing.T) {
+	ctx := context.Background()
+	led := ledger.NewMemory()
+
+	first := env(1)
+	if _, err := led.Accept(ctx, first); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+
+	// Same logical identity, different contents.
+	clash := env(1)
+	clash.TransactionRef = "a-different-transaction"
+	clash.Changes[0].Table = "somewhere_else"
+
+	var log []event
+	src := &recordingSource{envs: []evidence.Envelope{clash}, log: &log}
+
+	err := pipeline.New(src, led).Run(ctx)
+	if err == nil {
+		t.Fatal("two different transactions under one logical id were accepted silently")
+	}
+	if !errors.Is(err, ledger.ErrConflictingEvidence) {
+		t.Errorf("err = %v, want it to wrap ErrConflictingEvidence", err)
+	}
+	if !strings.Contains(err.Error(), "identity is not unique") {
+		t.Errorf("the error does not say WHAT went wrong, so a caller cannot tell a "+
+			"collision from a transient failure and will retry forever: %v", err)
+	}
+}

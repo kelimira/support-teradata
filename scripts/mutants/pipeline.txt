@@ -1,0 +1,187 @@
+# Mutation corpus for internal/pipeline.
+#
+# This package carries the system's central invariant -- a source may never
+# acknowledge a position whose evidence is not durably accepted -- and was the
+# one package with no recorded corpus, which an adversarial review pointed out
+# while finding that both of its gate tests passed on a pipeline that
+# acknowledged on receipt and lost a transaction per crash.
+#
+#   python3 scripts/mutate.py scripts/mutants/pipeline.txt
+#
+# Several of these die ONLY through the fault matrix, and several only through
+# the ordering tests. Neither set subsumes the other, which is the argument for
+# keeping both.
+
+### acknowledge the envelope, not what the ledger holds
+file: internal/pipeline/pipeline.go
+--- from
+		if err := p.ack.Acknowledge(ctx, through); err != nil {
+--- to
+		if err := p.ack.Acknowledge(ctx, env.Commit); err != nil {
+--- end
+
+### acknowledge a zero position
+file: internal/pipeline/pipeline.go
+--- from
+		if err := p.ack.Acknowledge(ctx, through); err != nil {
+--- to
+		if err := p.ack.Acknowledge(ctx, evidence.Position{}); err != nil {
+--- end
+
+### the ledger-reports-nothing guard is removed
+file: internal/pipeline/pipeline.go
+--- from
+		if !ok {
+--- to
+		_ = ok
+		if false {
+--- end
+
+### a failed accept is skipped rather than fatal
+file: internal/pipeline/pipeline.go
+--- from
+			return fmt.Errorf("accepting %s: %w", env.LogicalID(), err)
+		}
+		if fresh {
+--- to
+			continue
+		}
+		if fresh {
+--- end
+
+### the Accepted() error is ignored
+file: internal/pipeline/pipeline.go
+--- from
+		through, ok, err := p.led.Accepted(ctx, env.SourceID, env.Lineage)
+		if err != nil {
+--- to
+		through, ok, err := p.led.Accepted(ctx, env.SourceID, env.Lineage)
+		_ = err
+		if false {
+--- end
+
+### an acknowledgement failure is swallowed
+file: internal/pipeline/pipeline.go
+--- from
+		if err := p.ack.Acknowledge(ctx, through); err != nil {
+			return fmt.Errorf("acknowledging %s after accepting it: %w", through.Raw, err)
+		}
+--- to
+		_ = p.ack.Acknowledge(ctx, through)
+--- end
+
+### the source stream error is ignored
+file: internal/pipeline/pipeline.go
+--- from
+	if err := <-errs; err != nil {
+--- to
+	if err := <-errs; false {
+--- end
+
+### an identity collision is indistinguishable from a transient failure
+file: internal/pipeline/pipeline.go
+--- from
+				return fmt.Errorf(
+					"accepting %s: two different transactions share this logical id, so the "+
+						"identity is not unique and one of them would be recorded as the "+
+						"other: %w", env.LogicalID(), err)
+--- to
+				return fmt.Errorf("accepting %s: %w", env.LogicalID(), err)
+--- end
+
+### accepted and duplicate counters swapped
+file: internal/pipeline/pipeline.go
+--- from
+		if fresh {
+			p.accepted++
+		} else {
+			p.duplicate++
+		}
+--- to
+		if fresh {
+			p.duplicate++
+		} else {
+			p.accepted++
+		}
+--- end
+
+### the acknowledged count never advances
+file: internal/pipeline/pipeline.go
+--- from
+		p.acked++
+--- to
+
+--- end
+
+### the acknowledged position is never recorded
+file: internal/pipeline/pipeline.go
+--- from
+		p.through = through
+--- to
+
+--- end
+
+### Stats reports nothing
+file: internal/pipeline/pipeline.go
+--- from
+	return p.accepted, p.duplicate, p.acked
+--- to
+	return 0, 0, 0
+--- end
+
+### AcknowledgedThrough reports the zero position
+file: internal/pipeline/pipeline.go
+--- from
+func (p *Pipeline) AcknowledgedThrough() evidence.Position { return p.through }
+--- to
+func (p *Pipeline) AcknowledgedThrough() evidence.Position { return evidence.Position{} }
+--- end
+
+### redelivery is not acknowledged
+file: internal/pipeline/pipeline.go
+--- from
+		if p.ack == nil {
+			continue
+		}
+--- to
+		if p.ack == nil || !fresh {
+			continue
+		}
+--- end
+
+### nothing is ever acknowledged
+file: internal/pipeline/pipeline.go
+--- from
+		if p.ack == nil {
+--- to
+		if p.ack != nil {
+--- end
+
+### a checkpointing source is never wired up
+file: internal/pipeline/pipeline.go
+--- from
+	if c, ok := src.(source.Checkpointer); ok {
+		p.ack = c
+	}
+--- to
+
+--- end
+
+### the source id and lineage are swapped
+file: internal/pipeline/pipeline.go
+--- from
+p.led.Accepted(ctx, env.SourceID, env.Lineage)
+--- to
+p.led.Accepted(ctx, env.Lineage, env.SourceID)
+--- end
+
+### the loop stops after the first transaction
+file: internal/pipeline/pipeline.go
+--- from
+		p.through = through
+	}
+--- to
+		p.through = through
+		return nil
+	}
+--- end
