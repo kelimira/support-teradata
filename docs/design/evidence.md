@@ -227,6 +227,101 @@ reconnection, and behaviour across a server restart or failover. Those belong to
 the M3 fault matrix ([`../MVP-DESIGN.md`](../MVP-DESIGN.md) §10), which this
 package does not yet satisfy.
 
+#### Slot retention, and the field that would have made the check vacuous
+
+A logical replication slot holds write-ahead log until the client acknowledges
+it. That is the mechanism the whole design depends on — and it is also the way
+this tool could take down a customer's database, because an engine that stops
+consuming is indistinguishable from one that is deliberately retaining, and the
+server pays for both. `design/testing.md` states the consequence plainly: a tool
+that can fill a customer's `pg_wal` volume takes down their primary and never
+gets installed twice.
+
+`internal/retention` observes it. It decides **nothing** about what to do, which
+is deliberate — see below.
+
+**The measurement that shaped the design, made before any code existed.** The
+obvious field is `pg_replication_slots.safe_wal_size`: PostgreSQL's own "headroom
+before this slot loses data". On a stock server, with a slot holding 41 MB, it is
+**NULL** — because it is only populated when `max_slot_wal_keep_size` is set, and
+the default is `-1`. Setting that cap to `64MB` on the same slot, with nothing
+else changed, made it report a real figure instead (477 MB).
+
+The reproducible claim is **NULL versus populated**, not the number: the absolute
+value depends on the cap and on segment alignment, and swings by tens of megabytes
+between runs. The first version of this paragraph quoted "477 MB" without saying
+what cap produced it, which is false precision — a figure nobody can reproduce as
+stated.
+
+A valve built on `safe_wal_size` would therefore be **vacuous on every
+default-configured PostgreSQL**, reporting healthy while the volume filled — and
+it would work correctly on any server where someone had set a cap, so it could
+pass a staging soak and fail at the first customer. The live test pins this,
+conditioned on `max_slot_wal_keep_size` so it reports the truth on a configured
+server rather than failing on one.
+
+What is used instead is `pg_current_wal_lsn() - restart_lsn`, plus the server's
+own `wal_status`.
+
+**Both were documented here as "always populated", and neither is.** A physical
+slot created without reserving WAL returns NULL for `wal_status`, `restart_lsn`
+and the subtraction all at once — measured on PostgreSQL 15. It means the slot
+reserves nothing, so zero is the right answer; but "the server declined to state a
+status" and "the server says fine" must not share a code path, so NULL is now its
+own branch. A NULL status alongside a non-zero byte count is a **contradiction**
+and is graded `at_risk`, never healthy: that is how a column the code failed to
+read would otherwise become an all-clear.
+
+They are still the right columns. `safe_wal_size` is NULL on every stock server;
+these two are NULL only for a slot that genuinely reserves nothing.
+
+**`restart_lsn`, not `confirmed_flush_lsn`.** The server retains from the first,
+and the difference is not academic. Advance a slot's confirmed position past its
+restart position and the two readings diverge completely — measured: 42,841,520
+bytes from `restart_lsn`, **0** from `confirmed_flush_lsn`. A monitor reading the
+wrong column reports a perfectly healthy zero while the database holds 41 MB it
+cannot reclaim. This survived the first round of mutation testing, in code whose
+own comment named the hazard; the live test now manufactures the divergence and
+kills it.
+
+**Absence is not health.** A slot that has vanished reads as zero bytes retained,
+which is exactly what a healthy idle slot reads. It gets its own level, because
+otherwise the safest-looking number in the system is also the most dangerous one:
+a missing slot is a stream that cannot resume, and every transaction since it
+disappeared is unobserved.
+
+**Worst-wins, and the server outranks us.** `wal_status` of `lost` means the log
+is already gone; `unreserved` means removal is imminent. Both outrank the
+configured byte budget, because the server is talking about data and the budget
+is talking about disk.
+
+**The vacuity came back anyway, through the budget parameter.** `Assess` takes a
+byte budget, and a budget of zero was documented as deferring to the server — "a
+real configuration, an operator who *has set* `max_slot_wal_keep_size`". The code
+never checked that precondition. On a stock server the setting is `-1`, so
+PostgreSQL never raises `unreserved` or `lost` at any volume, and review measured a
+real slot holding **1.5 GB grading healthy**, permanently.
+
+That is precisely the `safe_wal_size` failure this section opens by rejecting,
+re-entered one parameter over, in the package written to avoid it. The observation
+now carries whether the server has a ceiling at all, and the combination of no
+budget and no server ceiling is its own level — `unguarded` — because **a check
+that cannot fail is not a check**.
+
+**What the valve DOES when it fires is deliberately not decided here.** The
+options cost the customer differently — report degraded and keep streaming, stop
+and alert (which does not help; an idle slot still pins WAL), or drop the slot
+(which saves the primary and blinds detection until it is re-established). That
+is a product decision, and deferring it costs nothing: the observation is what
+makes the decision informed, and it is useful on its own.
+
+**One action is prohibited in writing.** Never advance the slot to relieve
+pressure. It works, it is a single call, it makes every graph healthy, and it
+silently destroys exactly the evidence this product exists to preserve. It is
+acknowledging on receipt, chosen deliberately. The only place that call appears
+is in a test, to manufacture the `restart_lsn`/`confirmed_flush_lsn` divergence
+above, with a comment saying so.
+
 One property worth recording rather than rediscovering: an envelope's `Begin`
 position equals its `Commit` position on this protocol. pgoutput's Begin message
 carries the transaction's *final* LSN, which is its commit LSN, and the protocol

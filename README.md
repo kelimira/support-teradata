@@ -7,9 +7,10 @@ activity as it happens — what was destroyed, how much of it, and **the exact
 transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
-> **Status:** M1 met, M2 partly met. Ten packages, 24 corpus scenarios and three
-> commands exist; the connector does not. The coverage gap the scope rests on is
-> now measured rather than assumed (§1.1.1 of the design).
+> **Status:** M1 met, M2 partly met, M3 mostly built. 15 packages, 24 corpus
+> scenarios and three commands exist, and the connector now streams from a live
+> PostgreSQL. The coverage gap the scope rests on is measured rather than assumed
+> (§1.1.1 of the design).
 >
 > The central claim — that bulk deletion can be separated from routine database
 > work at an acceptable false-positive rate — has a **first answer, and it is
@@ -146,8 +147,26 @@ scripts/workload.sh <container> <db> <user> ./captured
 |---|---|---|---|
 | **M1** | Transaction envelope, ledger, replay harness, fixture corpus | Replay is byte-stable; duplicate delivery yields one logical record | **met** |
 | **M2** | Features, rules, discriminators | Findings on every malicious fixture, none on the benign set, boundary error within one transaction | **partly met — see below** |
-| **M3** | Live `pgoutput` decoder, durable acknowledgement, enrichment, health | Fault matrix passes; no loss or logical duplication; slot-retention valve fires | not started |
+| **M3** | Live `pgoutput` decoder, durable acknowledgement, enrichment, health | Fault matrix passes; no loss or logical duplication; slot-retention valve fires | **contents mostly built, gate not met — see below** |
 | **M4** | Backup metadata correlation, candidate recovery point | Fixture with backup metadata selects the expected pre-boundary candidate | not started |
+
+### Where M3 actually stands
+
+Stated item by item rather than as one word, because "partly met" is the phrasing
+that let this row sit at *not started* while four of its packages were on `main`.
+
+| Contents | State |
+|---|---|
+| Live `pgoutput` decoder | built — `internal/pgoutput`, decoded against recorded bytes and a live server |
+| Durable acknowledgement | built — `internal/pipeline`; a source never acknowledges past what the ledger holds |
+| Enrichment | built — `internal/enrich` |
+| Live transport | built — `internal/replication`, `pgconn` only |
+| Slot-retention observation | built — `internal/retention`; what the valve *does* is an open decision |
+| Health | not built |
+
+The **gate** is a different question and is not met: the fault matrix has not been
+run, and the valve observes without acting. Contents built is not a gate passed —
+conflating the two is what made this row wrong in the first place.
 
 ### Where M2 actually stands
 

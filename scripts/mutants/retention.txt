@@ -1,0 +1,227 @@
+# Mutation corpus for internal/retention.
+#
+# Every mutant here encodes a hazard that is real: most were found SURVIVING a
+# suite whose author believed it covered them, by an adversarial review. Keeping
+# them in the repository is what turns "13 of 13 killed" from a claim into a
+# check -- and stops a mutant that was killed once from quietly coming back.
+#
+#   python3 scripts/mutate.py scripts/mutants/retention.txt
+#
+# Run it with QUELL_PG_DSN and QUELL_PG_DISPOSABLE set. Several of these are
+# killed ONLY by a live test -- the ones that rewrite the server's own alarm are
+# invisible to any fixture, which is exactly why they survived.
+
+### the server's lost alarm is rewritten to reserved
+file: internal/retention/observe.go
+--- from
+       wal_status,
+--- to
+       replace(wal_status, 'lost', 'reserved'),
+--- end
+
+### wal_status is hardcoded and never read
+file: internal/retention/observe.go
+--- from
+       wal_status,
+--- to
+       'reserved'::text,
+--- end
+
+### the lost alarm is erased to null
+file: internal/retention/observe.go
+--- from
+       wal_status,
+--- to
+       nullif(wal_status, 'lost'),
+--- end
+
+### the unreserved alarm is erased to null
+file: internal/retention/observe.go
+--- from
+       wal_status,
+--- to
+       nullif(wal_status, 'unreserved'),
+--- end
+
+### lost is not recognised
+file: internal/retention/assess.go
+--- from
+case "lost":
+--- to
+case "lost_never_matches":
+--- end
+
+### unreserved is not recognised
+file: internal/retention/assess.go
+--- from
+case "unreserved":
+--- to
+case "unreserved_never_matches":
+--- end
+
+### held bytes read from confirmed_flush_lsn
+file: internal/retention/observe.go
+--- from
+       (pg_current_wal_lsn() - restart_lsn)::text,
+--- to
+       (pg_current_wal_lsn() - confirmed_flush_lsn)::text,
+--- end
+
+### null restart_lsn coalesced to the start of WAL
+file: internal/retention/observe.go
+--- from
+       (pg_current_wal_lsn() - restart_lsn)::text,
+--- to
+       (pg_current_wal_lsn() - coalesce(restart_lsn, '0/0'))::text,
+--- end
+
+### the slot name is matched as a prefix
+file: internal/retention/observe.go
+--- from
+WHERE slot_name = $1`
+--- to
+WHERE slot_name LIKE $1 || '%'`
+--- end
+
+### lost slots are filtered out of the result
+file: internal/retention/observe.go
+--- from
+WHERE slot_name = $1`
+--- to
+WHERE slot_name = $1 AND wal_status IS DISTINCT FROM 'lost'`
+--- end
+
+### no budget and no server ceiling reads as healthy
+file: internal/retention/assess.go
+--- from
+	if !o.ServerCapped {
+--- to
+	if false {
+--- end
+
+### ServerCapped is always true
+file: internal/retention/observe.go
+--- from
+	o.ServerCapped = len(row[5]) > 0 && row[5][0] == 't'
+--- to
+	o.ServerCapped = true
+--- end
+
+### the budget is checked before the server's verdict
+file: internal/retention/assess.go
+--- from
+	switch o.Status {
+--- to
+	if limitBytes > 0 && o.HeldBytes >= limitBytes {
+		return at(OverBudget, "over budget")
+	}
+	switch o.Status {
+--- end
+
+### a missing slot reads as healthy
+file: internal/retention/assess.go
+--- from
+	if !o.Exists {
+--- to
+	if false {
+--- end
+
+### the budget boundary excludes equality
+file: internal/retention/assess.go
+--- from
+o.HeldBytes >= limitBytes
+--- to
+o.HeldBytes > limitBytes
+--- end
+
+### an unnamed level renders as healthy
+file: internal/retention/assess.go
+--- from
+	return fmt.Sprintf("Level(%d)", int(l))
+--- to
+		return "healthy"
+--- end
+
+### a null status falls through instead of being recognised
+file: internal/retention/assess.go
+--- from
+	case "":
+--- to
+	case "\x00never":
+--- end
+
+### retained bytes parsed as 32-bit
+file: internal/retention/observe.go
+--- from
+strconv.ParseUint(strings.TrimSpace(string(row[4])), 10, 64)
+--- to
+strconv.ParseUint(strings.TrimSpace(string(row[4])), 10, 32)
+--- end
+
+### parseLSN drops the high half
+file: internal/retention/observe.go
+--- from
+	return high<<32 | low, nil
+--- to
+	return high*0 | low, nil
+--- end
+
+### an error path returns the half-built observation
+file: internal/retention/observe.go
+--- from
+			return Observation{Slot: slot}, fmt.Errorf("restart_lsn for %q: %w", slot, err)
+--- to
+			return o, fmt.Errorf("restart_lsn for %q: %w", slot, err)
+--- end
+
+### a confirmed_flush_lsn parse failure is swallowed
+file: internal/retention/observe.go
+--- from
+		if o.ConfirmedFlushLSN, err = parseLSN(string(row[2])); err != nil {
+			return Observation{Slot: slot}, fmt.Errorf("confirmed_flush_lsn for %q: %w", slot, err)
+		}
+--- to
+		o.ConfirmedFlushLSN, _ = parseLSN(string(row[2]))
+--- end
+
+### the column-count guard is removed
+file: internal/retention/observe.go
+--- from
+	if len(row) != 6 {
+--- to
+	if false {
+--- end
+
+### duplicate rows are resolved by taking the first
+file: internal/retention/observe.go
+--- from
+	case 1:
+	default:
+--- to
+	default:
+	case 1:
+--- end
+
+### a temporary slot's holder reads as inactive
+file: internal/retention/observe.go
+--- from
+	o.Active = len(row[0]) > 0 && row[0][0] == 't'
+--- to
+	o.Active = false
+--- end
+
+### humanBytes truncates instead of rounding
+file: internal/retention/assess.go
+--- from
+(n+1)/2
+--- to
+n/2
+--- end
+
+### humanBytes switches units at 1024
+file: internal/retention/assess.go
+--- from
+const limit = 10 * 1024
+--- to
+const limit = 1024
+--- end

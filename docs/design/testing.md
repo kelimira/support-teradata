@@ -149,9 +149,33 @@ eighteen undefined zeros dragged `key_density`'s minimum to 0.
 **A feature the capture cannot compute must never be scored.** `prefix_extent` is
 zero both when deletions are packed at the head of a key range and when no key was
 recoverable at all. Scoring the second case would publish a confident claim about
-real traffic that is actually a claim about our parser. Measured: identical traffic
-whose key column is named `event_id` rather than `id` yields `prefix_extent` 1
-instead of 0.6, because the capture path infers the key from the column name.
+real traffic that is actually a claim about our parser.
+
+Measured on identical traffic differing only in the key column's name — deletions
+covering keys 1–3 of an observed range 1–5:
+
+| | key named `id` | key named `event_id` |
+|---|---|---|
+| `prefix_extent` | 0.6 | 0 |
+| `extent_observed` | true | **false** |
+
+The capture path infers the key from the column name, so the second stream
+recovers no key at all and the value is **withheld rather than published**.
+
+*(An earlier version of this paragraph said the second case "yields `prefix_extent`
+1 instead of 0.6". That was true when written and stopped being true six hours
+later: #72 added a per-relation guard — `if d.RowsDeleted > 0 && d.KeysNumeric &&
+d.ExtentObserved` — so an unrecoverable key now withholds the value instead of
+publishing a confident wrong one. The commit that added the guard edited 289 lines
+of this document's parent and did not touch this sentence. Worse, the paragraph
+then contradicted itself two sentences apart: the line above already says
+`prefix_extent` is zero when no key was recoverable. Nothing caught it — the
+section checker validates that references resolve, not that prose agrees with
+itself.)*
+
+The argument this measurement supports survives intact, and is stronger than when
+it was written: the harm described — a confident value sitting beside an honest
+false flag — no longer happens, because the flag now gates the value.
 Every feature therefore declares the condition under which its value is evidence,
 and `ExtentObserved` is what catches this case.
 

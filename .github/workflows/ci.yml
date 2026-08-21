@@ -105,6 +105,11 @@ jobs:
         if: steps.detect.outputs.module == 'true'
         env:
           QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
+          # This runner's PostgreSQL is a container built for this job and thrown
+          # away with it, so a test may change server-wide settings that would be
+          # destructive on a shared database -- capping max_slot_wal_keep_size
+          # invalidates every slot on the server, not only its own.
+          QUELL_PG_DISPOSABLE: "1"
         run: |
           go vet ./...
           go test ./...
@@ -117,15 +122,31 @@ jobs:
       #
       # -count=1 because `go test` serves cached passes, which has already
       # produced a green run of a suite that did not execute.
-      - name: The live replication test ran rather than skipped
+      - name: Every live test ran rather than skipped
         if: steps.detect.outputs.module == 'true'
         env:
           QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
+          QUELL_PG_DISPOSABLE: "1"
         run: |
-          go test ./internal/replication/ -run TestLiveReplicationRoundTrip -v -count=1 \
-            | tee live.log
-          if ! grep -q -- '--- PASS: TestLiveReplicationRoundTrip' live.log; then
-            echo "::error::The live replication test did not run. A skipped test is not a pass."
+          # The denominator comes from the source, not from a list maintained
+          # here. A guard that names the tests it expects silently stops covering
+          # the next one somebody adds -- and these are the only tests that can
+          # fail on a server rather than on a fixture.
+          expected=$(grep -rho '^func TestLive[A-Za-z0-9_]*' --include='*_test.go' . \
+                     | sort -u | wc -l | tr -d ' ')
+          if [ "$expected" -eq 0 ]; then
+            echo "::error::Found no TestLive* functions. This guard is checking nothing."
+            exit 1
+          fi
+
+          go test ./... -run '^TestLive' -v -count=1 | tee live.log
+
+          passed=$(grep -c -- '--- PASS: TestLive' live.log || true)
+          skipped=$(grep -c -- '--- SKIP: TestLive' live.log || true)
+          echo "live tests: $passed passed, $skipped skipped, $expected defined"
+
+          if [ "$skipped" -ne 0 ] || [ "$passed" -ne "$expected" ]; then
+            echo "::error::$expected live tests are defined but $passed passed and $skipped skipped. A skipped test is not a pass."
             exit 1
           fi
 
