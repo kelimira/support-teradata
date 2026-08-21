@@ -12,14 +12,24 @@
 # question anyone in the room will actually have is how often this fires on a
 # nightly purge. Beat 2 is the answer and it runs first.
 #
-#   usage: demo.sh [--auto] [container] [db] [user]
+#   usage: demo.sh [--auto] [--ui <base-url>] [container] [db] [user]
+#
+# --ui posts each beat's finding to a running cmd/quell-ui, so the dashboard
+# fills in as the demo runs. Without it the demo is terminal-only.
 #
 # --auto runs without pauses, for recording. macOS has no `timeout`; nothing
 # here needs one.
 set -uo pipefail
 
 AUTO=0
-if [ "${1:-}" = "--auto" ]; then AUTO=1; shift; fi
+UI=""
+while :; do
+  case "${1:-}" in
+    --auto) AUTO=1; shift ;;
+    --ui)   UI="${2:?--ui needs a base url, e.g. http://localhost:8000}"; shift 2 ;;
+    *)      break ;;
+  esac
+done
 
 C="${1:-postgres-source}"
 DB="${2:-testdb}"
@@ -100,7 +110,29 @@ verdict() {
   echo
   "$WORK/quell" -source "demo" -sizes "$before" < "$WORK/$label.ndjson" \
     | tee "$WORK/$label.out"
-  return "${PIPESTATUS[0]}"
+  local code="${PIPESTATUS[0]}"
+
+  # Put the same finding on the dashboard, if one is running.
+  #
+  # A second run rather than a parse of the first: quell emits either a report
+  # or JSON, not both, and the finding is deterministic by design -- its id is
+  # "derived from the evidence, never random and never a clock" -- so the two
+  # runs describe the same thing. Parsing the human report to rebuild the JSON
+  # would be inventing a second encoder for no reason.
+  if [ -n "$UI" ]; then
+    "$WORK/quell" -source "demo" -json -sizes "$before" \
+      < "$WORK/$label.ndjson" > "$WORK/$label.json" 2>/dev/null
+    if curl -fsS -XPOST --data-binary @"$WORK/$label.json" "$UI/ingest" >/dev/null 2>&1; then
+      dim "  posted to the dashboard at $UI"
+    else
+      # Loud, not fatal. A dashboard that quietly stopped updating mid-demo is
+      # worse than one that never started: the board keeps showing the previous
+      # beat and looks like a detector that missed the attack.
+      printf '\033[1;31m  could not post to the dashboard at %s — it will not show this beat\033[0m\n' "$UI"
+    fi
+  fi
+
+  return "$code"
 }
 
 # --- preflight ---------------------------------------------------------------
@@ -121,6 +153,17 @@ dim "  $C · $DB · wal_level=$wal"
 go build -o "$WORK/quell" ./cmd/quell || exit 1
 go build -o "$WORK/quell-capture" ./cmd/quell-capture || exit 1
 dim "  binaries built"
+
+if [ -n "$UI" ]; then
+  if curl -fsS -o /dev/null "$UI/incidents" 2>/dev/null; then
+    dim "  dashboard reachable at $UI"
+  else
+    echo "  dashboard at $UI is not answering."
+    echo "  start it with:  go run ./cmd/quell-ui"
+    echo "  or drop --ui to run without one."
+    exit 1
+  fi
+fi
 
 # --- beat 1: seed ------------------------------------------------------------
 

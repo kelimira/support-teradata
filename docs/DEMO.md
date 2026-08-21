@@ -1,0 +1,113 @@
+# Running the demo
+
+Five minutes. Ordinary database work produces nothing; one transaction produces a
+specific, evidenced finding on the dashboard.
+
+## What it shows, and in what order
+
+**Beat 2 comes before beat 3 deliberately.** Detecting a large deletion is about
+forty lines of code. The question anyone in the room actually has is *how often
+does this fire on my nightly purge*, so ordinary work is the opening argument and
+the destruction is the answer to it.
+
+| beat | what happens | what Quell says |
+|---|---|---|
+| 1 | a database with realistic volume | — |
+| 2 | retention purge, ETL truncate-and-reload, migration backfill, all with live OLTP beside them | **silent** |
+| 3 | one transaction removing 95% of a table | **finding**, with the relation, the share, the transaction and the recovery point |
+
+## Before anyone is watching
+
+```bash
+# the demo database, with logical replication on
+docker ps | grep postgres-source
+
+# everything the demo needs, checked in one go
+bash scripts/demo.sh --auto --ui http://localhost:8000 >/dev/null && echo ok
+```
+
+That last line is the real preflight: it runs the whole thing end to end. If it
+prints `ok`, the live version will work. Run it once before the meeting and once
+more if anything on the machine changed.
+
+## Running it
+
+Two terminals.
+
+```bash
+# terminal 1 — the dashboard
+go run ./cmd/quell-ui
+# then open http://localhost:8000
+
+# terminal 2 — the demo, posting each beat to the dashboard as it goes
+bash scripts/demo.sh --ui http://localhost:8000
+```
+
+It pauses between beats. Press enter to move on. Add `--auto` to run without
+pauses, which is what you want when recording.
+
+## What to say
+
+**Beat 1.** *"An ordinary application schema. Quell watches every committed
+transaction through the same logical replication a read replica uses — nothing
+is installed on the database, and it cannot slow anything down or block a
+write."*
+
+**Beat 2.** Let it run, then:
+
+> *"Thousands of rows were just deleted. A retention purge, a table truncated and
+> reloaded, a backfill, and continuous application traffic. Every one of those is
+> a large deletion. None of them is an incident, and nothing was raised."*
+
+This is the beat that matters. If someone is going to object, it is here, and the
+answer is on screen.
+
+**Beat 3.** After the finding appears:
+
+> *"One transaction. Not an anomaly score — what was destroyed, how much of the
+> table, which transaction, at which position, and which benign explanations were
+> considered and rejected. That last line is the recovery point."*
+
+Then click the incident on the dashboard, and open **Signals**:
+
+> *"Delete-then-refill was checked and rejected — the removed rows were not
+> replaced. The reasoning is on the record, not just the verdict."*
+
+## If something goes wrong
+
+| symptom | cause | do this |
+|---|---|---|
+| dashboard says **Disconnected**, board empty | browser holding a page from an earlier run | hard reload (`cmd-shift-R`). The server redirects to a fresh URL each start, so this only bites a browser that loaded an older one |
+| `dashboard at … is not answering` | `quell-ui` is not running | start terminal 1, or drop `--ui` and run terminal-only |
+| `wal_level is 'replica'` | wrong database | check `docker ps`; the demo needs `postgres-source` |
+| beat 2 raises a finding | **stop and say so** | this is the one outcome worth interrupting for. It is the failure the beat exists to rule out, and pretending otherwise in front of this audience would be worse than the failure |
+
+**The terminal is the source of truth.** If the dashboard misbehaves, keep going —
+every verdict is printed in terminal 2 as well, and the demo still works without
+the board.
+
+## Recording a backup
+
+```bash
+go run ./cmd/quell-ui &
+bash scripts/demo.sh --auto --ui http://localhost:8000
+```
+
+`--auto` removes the pauses. Record both the terminal and the browser; the
+terminal carries the evidence and the browser carries the story.
+
+Have the recording ready even if you intend to run it live.
+
+## What this demo does not show
+
+Worth knowing before someone asks.
+
+- **Table sizes are supplied, not sampled.** The demo counts them exactly before
+  each window. Nothing in the tree samples them automatically, and the estimate a
+  production deployment would use is unreliable (#103).
+- **Nothing here survives a restart.** The ledger is in memory (#102).
+- **There is no onset estimate.** The finding says where destruction was *seen*,
+  never where it began — that is a deliberate refusal, not a gap in the demo.
+- **This is a demo surface, not the integration.** The dashboard is dbwatch's own
+  page and Quell is answering it directly; the real path is Quell emitting signals
+  onto the platform's bus. See [`design/integration.md`](design/integration.md).

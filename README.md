@@ -131,6 +131,7 @@ See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and [`docs/design/features.md
 | [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) | Design and reasoning. Source of truth; §6 indexes the per-stage documents under [`docs/design/`](docs/design). |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Diagram, stage contracts, seams, concurrency, deployment. |
 | [`docs/design/integration.md`](docs/design/integration.md) | How Quell runs inside the dbwatch platform: the event bus, signals not verdicts, and what was verified about the bus rather than assumed. |
+| [`docs/DEMO.md`](docs/DEMO.md) | Running the demo: the commands, what to say at each beat, and what to do when something breaks. |
 | [`CLAUDE.md`](CLAUDE.md) | Working agreement: invariants, definition of done, conventions. |
 
 ## Getting started
@@ -171,11 +172,14 @@ scripts/workload.sh <container> <db> <user> ./captured
 
 ```bash
 # 1. serve dbwatch's dashboard, backed by Quell instead of the platform
-go run ./cmd/quell-ui &
+go run ./cmd/quell-ui        # then open http://localhost:8000
 
-# 2. run the demo; each beat's finding lands on the board
-make demo
+# 2. run the demo, posting each beat to the board as it goes
+bash scripts/demo.sh --ui http://localhost:8000
 ```
+
+[`docs/DEMO.md`](docs/DEMO.md) is the runbook — preflight, talk track, and what
+to do when something breaks.
 
 `cmd/quell-ui` serves dbwatch's own `demo/web_ui.html` **unmodified** and answers
 the two endpoints it polls, so the dashboard cannot tell that Quell is replying
