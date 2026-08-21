@@ -122,11 +122,27 @@ jobs:
       #
       # -count=1 because `go test` serves cached passes, which has already
       # produced a green run of a suite that did not execute.
+      # A plain service container would do here -- unlike PostgreSQL, Redis needs
+      # no command-line setting -- but keeping both brokers started the same way
+      # means one place to look when either fails to come up.
+      - name: Redis for the event-bus transport
+        if: steps.detect.outputs.module == 'true'
+        run: |
+          docker run -d --name quell-redis -p 6379:6379 redis:7-alpine
+          for _ in $(seq 1 60); do
+            if docker exec quell-redis redis-cli PING 2>/dev/null | grep -q PONG; then
+              echo "redis is up"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Redis did not become ready"; exit 1
+
       - name: Every live test ran rather than skipped
         if: steps.detect.outputs.module == 'true'
         env:
           QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
           QUELL_PG_DISPOSABLE: "1"
+          QUELL_REDIS_URL: redis://127.0.0.1:6379/0
         run: |
           # The denominator comes from the source, not from a list maintained
           # here. A guard that names the tests it expects silently stops covering
@@ -155,7 +171,7 @@ jobs:
       - name: Report what was verified
         run: |
           if [ "${{ steps.detect.outputs.module }}" = "true" ]; then
-            echo "::notice::Verified: go vet, go test, go test -race, and one live replication round-trip against PostgreSQL 15 at wal_level=logical."
+            echo "::notice::Verified: go vet, go test, go test -race, a live replication round-trip against PostgreSQL 15 at wal_level=logical, and the event-bus transport against Redis 7."
           else
             echo "::notice::No Go module yet. This job verified only that no Go sources exist outside a module. It is not yet a test gate."
           fi

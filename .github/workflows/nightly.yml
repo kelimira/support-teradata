@@ -91,9 +91,24 @@ jobs:
 
       # The same guard the per-push workflow uses: the denominator comes from
       # the source, so a live test added and never run fails the build.
+      # The live guard counts every TestLive* in the tree, so the Redis ones are
+      # in scope here too. Without this the nightly reds every night on tests
+      # that are perfectly fine.
+      - name: Redis for the event-bus transport
+        run: |
+          docker run -d --name quell-redis-nightly -p 6379:6379 redis:7-alpine
+          for _ in $(seq 1 60); do
+            if docker exec quell-redis-nightly redis-cli PING 2>/dev/null | grep -q PONG; then
+              echo "redis is up"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Redis did not become ready"; exit 1
+
       - name: Every live test ran rather than skipped
         env:
           QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
+          QUELL_REDIS_URL: redis://127.0.0.1:6379/0
           QUELL_PG_DISPOSABLE: "1"
         run: |
           expected=$(grep -rho '^func TestLive[A-Za-z0-9_]*' --include='*_test.go' . \

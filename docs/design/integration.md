@@ -493,6 +493,37 @@ the type so a supervisor can alarm on them. The counters exist because a partial
 transaction dropped without a count is indistinguishable from one that never
 existed.
 
+### 12.6.2.2 Two of these are fixed rather than inherited
+
+`internal/bus`'s Redis transport does not reproduce the platform's two loss paths.
+
+**The group is created at `"0"`, not `"$"`.** A group created at the tail sees only
+entries published after it first exists, so a workload started before the consumer
+is invisible — silently, with the consumer reporting a healthy empty stream. `"0"`
+applies at creation only, so the first start reads what the stream still holds and
+later starts resume where the group left off.
+
+That claim is a live test, and it needed one more thing to mean anything: **the
+test must delete the stream first.** A consumer group survives between runs, so
+`XGroupCreateMkStream` returns `BUSYGROUP` on the second run and the position
+argument is ignored entirely. The first version passed just as happily with the
+group created at `"$"` — the very defect it exists to catch. Against a clean
+stream the same test times out at *0 of 3 events*.
+
+**Stranded entries are reclaimed on startup** (`XAUTOCLAIM`), so a consumer that
+died does not abandon its read batch permanently — issue #116, fixed on Quell's
+side of the boundary rather than waiting for the platform's.
+
+**The read batch is 32, not 100.** A whole batch enters the pending list the
+moment it is read, so the batch size *is* the loss window on a crash. 100 was not
+chosen with that in mind; 32 is.
+
+**What is not fixed: the acknowledgement is still early.** An entry is acked once
+handed to the reader, not once its evidence is durable. That is deliberate — there
+is nowhere durable to have put it. The ledger is in memory (#102), so an ack
+waiting on durability would wait for something that does not exist. Tightening it
+is a follow-up to #102, not a thing to do before it.
+
 ### 12.6.3 The slot acknowledgement — inherited, and early
 
 In `connectors/postgres.py`:
