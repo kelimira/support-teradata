@@ -28,10 +28,21 @@ work rather than in whichever backup happened to run last.
 > — how many rows, which tables, what proportion of each table, when it began, and
 > whether it matches that database's known-legitimate bulk patterns.
 
-Quell is a **recorder with a discriminator**, not a detector. Every bulk deletion
-produces a record; only some produce a finding. That distinction is deliberate: the
-recovery boundary has to exist whether or not detection fires, because the boundary
-is what the recovery side actually consumes.
+Quell is a **recorder that emits signals**, not a detector and not a verdict
+engine. Every bulk deletion produces a signal carrying what was destroyed and every
+attribute that might bear on whether it matters. **It never emits silence** — there
+is no threshold that converts a finding into nothing and no suppressor that
+withholds one.
+
+That is deliberate. Quell runs as the detection stage inside a platform that
+already has a scoring engine, suppression rules and incident folding, and it is
+fused with attack events from the recovery side. Deciding what constitutes an
+incident is that layer's job and it can see more than one signal at a time. Quell's
+job is to make sure the incident, if there was one, is fully evidenced.
+
+The discriminators — refill, quantisation, key shape — still run. They annotate the
+signal rather than gate it, which carries strictly more information than a veto
+did. See [`docs/design/integration.md`](docs/design/integration.md) §12.3.
 
 ## Why this scope
 
@@ -70,19 +81,33 @@ characterise where the detection floor sits. See [`docs/MVP-DESIGN.md`](docs/MVP
 - Not an attribution product. Actor is best-effort and reported as `unknown` when
   it is unknown, never guessed and never backfilled with the monitoring account.
 - Not automated response, restoration, or backup certification.
+- **Not a verdict engine.** Quell does not decide what is an incident. It emits
+  evidence and attributes; scoring, suppression and incident folding belong to the
+  platform it runs inside (§12.3).
 
 ## How it works
 
-Quell subscribes to PostgreSQL logical replication the way a read replica does —
-no agent, no plugin, nothing installed on the database host — and runs committed
-transactions through six stages:
+Quell is the detection stage inside the dbwatch platform. The platform's connector
+layer subscribes to PostgreSQL logical replication and MySQL binlog — no agent, no
+plugin, nothing installed on the database host — and normalises both into one event
+stream. Quell reads that stream and runs committed transactions through six stages:
 
 ```text
-decode → ledger → enrich → features → rules → finding
+subscribe → ledger → enrich → features → rules → signal
 ```
 
-A second read-only connection supplies two side inputs: **table size**, because a
-row count without a denominator is not a signal, and **best-effort attribution**.
+The last stage is the important one: Quell emits a **signal**, never a verdict and
+never silence. Scoring, suppression and incident folding belong to the platform,
+which can see more than one signal at a time and fuses them with attack events from
+the recovery side.
+
+Because the connector layer normalises engines before the bus, **no stage of Quell
+knows which database an event came from** — which is what makes MySQL free rather
+than a second product.
+
+One side input is still missing: **table size**, because a row count without a
+denominator is weak evidence. Nothing samples it today (#103); it is supplied by
+hand at the command line.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the diagram, the stage
 contracts, and where the seams are.
@@ -105,6 +130,7 @@ See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and [`docs/design/features.md
 |---|---|
 | [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) | Design and reasoning. Source of truth; §6 indexes the per-stage documents under [`docs/design/`](docs/design). |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Diagram, stage contracts, seams, concurrency, deployment. |
+| [`docs/design/integration.md`](docs/design/integration.md) | How Quell runs inside the dbwatch platform: the event bus, signals not verdicts, and what was verified about the bus rather than assumed. |
 | [`CLAUDE.md`](CLAUDE.md) | Working agreement: invariants, definition of done, conventions. |
 
 ## Getting started
@@ -222,6 +248,9 @@ until an owner is named next to it.
 
 | Date | Decision | Owner | Rationale |
 |---|---|---|---|
+| 2026-08-21 | Quell emits signals, never silence; no thresholds and no suppression | Gary | Deciding what is an incident belongs to a layer that can see more than one signal at a time, and is fused with attack events from the recovery side |
+| 2026-08-21 | Detection reads the dbwatch event bus, not a database directly | Gary | The bus is already the engine-neutral boundary and normalises two engines; reading it makes MySQL free and changes nothing above `internal/source` |
+| 2026-08-21 | Keep the platform's PostgreSQL connector rather than converting it to Quell's decoder | Gary | Converting it is not where the value is. Deferred to the last responsible moment; the fidelity and acknowledgement costs are recorded in §12.5 and §12.6.3 |
 | 2026-08-17 | PostgreSQL-first; MySQL deferred | Gary | Splitting correctness work across two change-data models before either is proven |
 | 2026-08-18 | Narrow the MVP to bulk deletion only | Gary, Greg | Competitor's first-listed signal, confirmed coverage gap, exactly measurable from the log |
 | 2026-08-18 | Recorder with a discriminator, not a detector | Gary | The recovery boundary must not depend on threshold tuning |
@@ -234,9 +263,20 @@ until an owner is named next to it.
 
 ## Relationship to the prototype
 
-An earlier Go prototype (`dbwatch` / `seqql`) proved the end-to-end path works and
-is kept as **reference, not foundation**. Its capture and durability defects are
-catalogued in [`CLAUDE.md`](CLAUDE.md) as a do-not-reproduce list.
+There are two prototypes and they play different roles.
+
+**`dbwatch` (Python) is the platform Quell runs inside.** Its CDC connectors, event
+bus, behavioural profiler, storage and incident manager are live infrastructure,
+not reference material. Quell subscribes to its event bus and emits signals back
+into its scoring path. The integration, and what was verified about it, is in
+[`docs/design/integration.md`](docs/design/integration.md).
+
+**`dbwatch-go` (Go, under `seqql`) is reference, not foundation.** Its capture and
+durability defects are catalogued in [`CLAUDE.md`](CLAUDE.md) as a do-not-reproduce
+list — including a bus that acknowledges an entry the moment it is handed to a
+channel, which is the same class of defect as the in-memory ledger this project
+still carries. §12.6.4 records all three instances, because the pattern is more
+instructive than any one of them.
 
 ## An honest note on maturity
 

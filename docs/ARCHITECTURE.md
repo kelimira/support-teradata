@@ -5,66 +5,93 @@
 
 ## One picture
 
+Quell runs as the detection stage inside the dbwatch platform. The platform owns
+the database connections and the acknowledgements; Quell owns evidence and
+judgement. `[planned]` marks what is designed but not yet built — see
+[`design/integration.md`](design/integration.md).
+
 ```text
-                        PostgreSQL primary
-                                │
-        logical replication     │     read-only SQL connection
-        (pgoutput)              │     (catalog + activity view)
-                                │
-            ┌───────────────────┴───────────────────┐
-            ▼                                       ▼
-      ┌───────────┐                          ┌─────────────┐
-      │ 1 decode  │  bytes -> envelope       │  side inputs │
-      └─────┬─────┘  ENGINE-SPECIFIC         │  table size  │
-            │                                │  actor (best │
-            ▼                                │   effort)    │
-      ┌───────────┐                          └──────┬───────┘
-      │ 2 ledger  │  durable, idempotent            │
-      └─────┬─────┘  append-only                    │
-            │                                       │
-            ▼                                       │
-      ┌───────────┐ ◄───────────────────────────────┘
-      │ 3 enrich  │  denominator + attribution
-      └─────┬─────┘
-            ▼
-      ┌───────────┐
-      │ 4 features│  proportion, key-range shape, trajectory
-      └─────┬─────┘
-            ▼
-      ┌───────────┐ ◄──── rules.yaml  (thresholds, windows, policy)
-      │ 5 rules   │
-      └─────┬─────┘
-            ▼
-      ┌───────────┐
-      │ 6 finding │  evidence + boundary + candidate recovery point
-      └─────┬─────┘
-            ▼
-      JSON  ·  CLI report  ·  (later) API
+   PostgreSQL primary                         MySQL
+        │                                       │
+        │ logical replication                   │ binlog
+        ▼                                       ▼
+  ┌──────────────────────────────────────────────────────┐
+  │  CDC CONNECTOR LAYER          (dbwatch — not Quell)  │
+  │  owns the slots · owns the acknowledgement           │
+  └───────────────────────┬──────────────────────────────┘
+                          │ DBWatchEvent
+                          ▼
+  ┌──────────────────────────────────────────────────────┐
+  │  EVENT BUS  — Redis Streams / in-process             │
+  └───────────────────────┬──────────────────────────────┘
+                          │
+        ══════════════════╪══════════════ QUELL ═════════
+                          ▼
+                  ┌───────────────┐
+                  │ 1 subscribe   │  events -> envelope,
+                  │   [planned]   │  grouped by transaction
+                  └───────┬───────┘  a FORMAT boundary, not an
+                          │          engine one — the bus is
+                          │          already neutral
+                          ▼
+                  ┌───────────────┐
+                  │ 2 ledger      │  idempotent append-only
+                  └───────┬───────┘  (durable: not yet — #102)
+                          ▼
+                  ┌───────────────┐ ◄──── table size [not built — #103]
+                  │ 3 enrich      │
+                  └───────┬───────┘
+                          ▼
+                  ┌───────────────┐
+                  │ 4 features    │  proportion, key shape, refill,
+                  └───────┬───────┘  batching, trajectory
+                          ▼
+                  ┌───────────────┐
+                  │ 5 rules       │  DESCRIBE, never decide
+                  └───────┬───────┘  no threshold · no suppression
+                          ▼
+                  ┌───────────────┐
+                  │ 6 signal      │  evidence + attributes
+                  └───────┬───────┘  NEVER silence
+        ══════════════════╪═══════════════════════════════
+                          ▼
+            Scoring Engine ─► Incident Manager
+            + attack events from the recovery side
 ```
 
 ```mermaid
 flowchart TD
-    PG[(PostgreSQL primary)]
-    PG -->|pgoutput| D[1 decode<br/>engine-specific]
-    PG -->|read-only SQL| S[side inputs<br/>table size · actor]
-    D --> L[2 ledger<br/>durable · idempotent]
+    PG[(PostgreSQL)]
+    MY[(MySQL)]
+    PG -->|logical replication| C[CDC connector layer<br/>dbwatch · owns slot + ack]
+    MY -->|binlog| C
+    C -->|DBWatchEvent| B[Event bus<br/>Redis Streams / in-process]
+    B --> SUB[1 subscribe<br/>group by transaction<br/>PLANNED]
+    SUB --> L[2 ledger<br/>idempotent · durable pending #102]
     L --> E[3 enrich]
-    S --> E
+    SZ[/table size · NOT BUILT #103/] -.-> E
     E --> F[4 features]
-    F --> R[5 rules]
-    Y[/rules.yaml/] --> R
-    R --> O[6 finding<br/>evidence · boundary]
-    O --> OUT[JSON · CLI report]
+    F --> R[5 rules<br/>describe, never decide]
+    R --> O[6 signal<br/>evidence + attributes<br/>never silence]
+    O --> SC[Scoring engine]
+    SC --> INC[Incident manager]
+    ATT[/attack events · recovery side/] --> SC
     FX[/fixtures NDJSON/] -.replay.-> L
 ```
 
-Only stage 1 and the side-input adapters know they are talking to PostgreSQL.
-Everything downstream operates on the engine-neutral envelope, which is what makes
-MySQL a connector project rather than a second product.
+**No stage of Quell knows which engine produced an event.** The connector layer
+normalises PostgreSQL and MySQL into one event type before the bus, so stage 1
+groups events into transactions without caring which database they came from, and
+everything downstream operates on the engine-neutral envelope. `DBWatchEvent`
+carries `source_db_type`, so a rule that genuinely needs to know can ask — neutral
+is the default, not a restriction.
+
+That is why MySQL is not a second product and, in this shape, not even a connector
+project: it is already on the bus.
 
 ## Code layout
 
-Every row below except the last names a package that exists. The table previously
+Every row below names a package that exists, except the two marked as not existing. The table previously
 listed `internal/source/postgres` — the decoder lives at `internal/pgoutput` and
 never had that path — and omitted six packages that had been merged, which is the
 same staleness the README's package count had. A layout table that names
@@ -89,10 +116,18 @@ directories a reader cannot `cd` into is worse than no table.
 | `internal/retention` | What a replication slot is holding, and whether that is safe. Observes; never acts | Yes |
 | `internal/enrich` | Comparing a window against what came before it | No |
 | `internal/rules` | The decision stage: findings, suppression, gaps, verdict identity | No |
-| `internal/source/mysql` | Binlog decoder — **does not exist**, listed as the shape a second engine would take | Yes |
+| `internal/source/dbwatch` | Subscribes to the dbwatch event bus and groups events into transactions — **does not exist yet**; the planned third `Source`. See [`design/integration.md`](design/integration.md) | No — the bus is already engine-neutral |
+| `internal/source/mysql` | Binlog decoder — **does not exist**, and is unlikely to: MySQL reaches Quell through the dbwatch bus instead | Yes |
 | `cmd/quell-replay` | Replays a fixture file or directory, prints canonical JSON | No |
 | `testdata/envelopes` | Golden structural fixtures, generated | No |
 | `testdata/corpus` | Behavioural corpus and its manifest, generated | No |
+
+**In deployment, that boundary is the dbwatch event bus**, which already normalises
+PostgreSQL and MySQL into one event type. Quell subscribes to it rather than
+decoding an engine directly, which makes the engine-neutrality above the source
+boundary a fact about the running system rather than an intention. What that
+integration costs and what was verified about it is in
+[`design/integration.md`](design/integration.md).
 
 Adding MySQL or MariaDB means adding one package under `internal/source`. It must
 not require a change to `evidence`, the ledger, features or rules — and if it

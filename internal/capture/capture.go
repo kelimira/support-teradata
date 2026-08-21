@@ -212,11 +212,37 @@ func parseChange(data string) (evidence.Change, error) {
 // key carries the same set under `old-key:`. Both are read here.
 //
 // Where a relation was never deleted from and never had its key updated, the key
-// columns are genuinely not observable from a test_decoding stream, and the key
-// is left ABSENT rather than filled with a plausible column. That is the
-// three-state contract doing its job: absent means "not captured", which is what
-// this is, and the comparison stage already refuses to score a feature whose
-// inputs were not observed.
+// columns are genuinely not observable from a test_decoding stream.
+//
+// For an INSERT the key is then left ABSENT, which is the three-state contract
+// doing its job: absent means "not captured", which is what this is, and the
+// comparison stage already refuses to score a feature whose inputs were not
+// observed.
+//
+// FOR AN UPDATE, ABSENT IS NOT AN AVAILABLE ANSWER. The envelope contract
+// requires a key on every update -- "without replica identity the changed row
+// cannot be named" -- so an update with no key is REJECTED rather than recorded
+// incomplete. Leaving it absent therefore does not withhold a feature, it
+// discards the transaction.
+//
+// That is a regression this fix introduced and this fallback repairs. Measured on
+// the capture path's own workload: qw.invoices receives 120 updates and zero
+// deletes, so nothing reveals its key, and every one of those transactions was
+// refused -- 120 of 492, aborting scripts/workload.sh, which is the documented
+// route in design/testing.md 8.2.1. Before this inference existed the name-based
+// guess found `id` on those lines and the same capture produced zero rejections.
+//
+// So the guess survives, as a LAST RESORT and only where nothing observable
+// exists. The hazard it carries -- a non-key column called `id` read as the key
+// -- is unchanged in kind and much smaller in surface: it can now only reach a
+// relation that is never deleted from, where previously it applied to every
+// relation whether or not its key was observable.
+// lastResortKeyColumn is the name guessed for an UPDATE on a relation whose key
+// nothing in the stream reveals. It is a guess, it is wrong on any table whose
+// primary key is named otherwise, and it exists only because the alternative is
+// discarding the transaction entirely.
+const lastResortKeyColumn = "id"
+
 func learnKeys(envelopes []evidence.Envelope) {
 	// relation -> the column names that its deletes revealed as the key.
 	keyCols := map[string][]string{}
@@ -252,6 +278,13 @@ func learnKeys(envelopes []evidence.Envelope) {
 			}
 			cols, known := keyCols[c.Schema+"."+c.Table]
 			if !known {
+				// Nothing observable. An insert can carry an absent key; an
+				// update cannot, so fall back rather than discard it.
+				if c.Operation == evidence.OpUpdate {
+					if v, ok := c.New[lastResortKeyColumn]; ok {
+						c.Key = map[string]*string{lastResortKeyColumn: v}
+					}
+				}
 				continue
 			}
 			key := make(map[string]*string, len(cols))

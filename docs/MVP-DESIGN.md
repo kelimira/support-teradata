@@ -216,6 +216,7 @@ still resolves.
 | §6.5, §6.6, §6.8 | [`design/rules.md`](design/rules.md) | Rules, the finding, and M2's exit gate as graded |
 | §6.7 | [`design/concurrency.md`](design/concurrency.md) | What may run in parallel and what may not |
 | §8 | [`design/testing.md`](design/testing.md) | Fitness function, corpus discipline, and what a capture can establish |
+| §12 | [`design/integration.md`](design/integration.md) | How Quell runs inside the dbwatch platform: the event bus, signals not verdicts, and the bus properties that were verified rather than assumed |
 
 ## 7 Build now versus defer
 

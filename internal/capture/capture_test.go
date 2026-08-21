@@ -222,3 +222,53 @@ func TestAnUnobservedKeyIsLeftAbsent(t *testing.T) {
 			"observable and must be absent rather than plausible", c.Key)
 	}
 }
+
+// A relation that is only ever UPDATED still has to produce a key, because the
+// envelope contract requires one on every update and rejects the transaction
+// otherwise. Absent is a valid answer for an insert and is not one here.
+//
+// This is the regression the delete-based inference introduced: measured on the
+// capture path's own workload, qw.invoices takes 120 updates and zero deletes,
+// so nothing revealed its key and all 120 transactions were refused -- aborting
+// scripts/workload.sh, the documented route in design/testing.md 8.2.1.
+func TestAnUpdateOnlyRelationStillProducesAKey(t *testing.T) {
+	const stream = "0/500\t904\tBEGIN 904\n" +
+		"0/510\t904\ttable qw.invoices: UPDATE: id[bigint]:2 account_id[bigint]:3 total[numeric]:3\n" +
+		"0/520\t904\tCOMMIT 904 (at 2026-08-21 10:00:04.000000+00)\n"
+
+	envs := parse(t, stream)
+	if len(envs) != 1 {
+		t.Fatalf("parsed %d transactions, want 1; an update with no recoverable key was "+
+			"rejected by the contract and the whole transaction discarded", len(envs))
+	}
+	c := envs[0].Changes[0]
+	if len(c.Key) != 1 || c.Key["id"] == nil {
+		t.Errorf("key is %v, want the last-resort id; the contract requires a key on every "+
+			"update", c.Key)
+	}
+	if err := envs[0].Validate(); err != nil {
+		t.Errorf("the captured transaction does not satisfy the contract: %v", err)
+	}
+}
+
+// The fallback is a LAST resort: where deletes reveal the real key, it must not
+// be used, even on a relation that also has an `id` column.
+func TestTheLastResortNeverBeatsAnObservedKey(t *testing.T) {
+	const stream = "0/600\t905\tBEGIN 905\n" +
+		"0/610\t905\ttable public.events: DELETE: event_id[bigint]:44\n" +
+		"0/620\t905\ttable public.events: UPDATE: event_id[bigint]:45 id[text]:'a external ref'\n" +
+		"0/630\t905\tCOMMIT 905 (at 2026-08-21 10:00:05.000000+00)\n"
+
+	for _, c := range parse(t, stream)[0].Changes {
+		if c.Operation != evidence.OpUpdate {
+			continue
+		}
+		if _, wrong := c.Key["id"]; wrong {
+			t.Errorf("the update took the column named id (%v) although the deletes revealed "+
+				"event_id; the fallback must only apply where nothing is observable", c.Key)
+		}
+		if c.Key["event_id"] == nil {
+			t.Errorf("the update's key is %v, want event_id from the deletes", c.Key)
+		}
+	}
+}
