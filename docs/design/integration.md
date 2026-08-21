@@ -150,9 +150,16 @@ is an honest attribute rather than a failed exit gate.
 
 ## 12.4 The one hard dependency: transaction boundary
 
-`DBWatchEvent` today has no transaction identity. It carries `session_id`, which
-correlates a session, and `raw_offset`, which is a position — neither delimits a
-transaction.
+`DBWatchEvent` **has** a `transaction_id` field. It is assigned by nothing: the
+declaration at `models.py:101` is the only occurrence of the name in the whole
+source tree, so every event ever published carries `null`.
+
+The field being present and dead rather than absent is the same distinction as
+the one drawn for `actor` below, and it is worth the same care — the earlier
+version of this section said the event "has no transaction identity", which is
+the looser and wrong version of the finding. It also *reduces* the work: the
+field already exists in the model and in the wire format, so the connector has
+to start setting it, not the schema start carrying it.
 
 Quell's evidence model is transaction-shaped throughout. An envelope **is** one
 committed transaction; `LogicalID` is `source:lineage:commit_ordinal`; idempotency
@@ -173,7 +180,22 @@ for line in payload.splitlines():
 — the transaction id and the commit timestamp, which is the field `DBWatchEvent`
 lacks. Its `timestamp` is receipt time, not commit time, and the two differ.
 
-Required on the event: **`transaction_id`, `commit_position`, `commit_time`.**
+Required on the event: **`commit_position` and `commit_time` added**, and
+**`transaction_id` populated.** Two fields, not three.
+
+**And an explicit opening.** A transaction id alone lets the reassembler group
+rows; it does not let it know whether it has all of them. The bus loses events in
+two ways that leave no trace — a stranded pending entry (§12.6.2) and a silent
+`MAXLEN` trim (§12.6.2) — and both remove events from the *front* of a stream, so
+what survives is the tail of a transaction: rows, then a commit, with the opening
+gone.
+
+So the rule is: **a transaction that was not seen to open is refused, not
+emitted.** One check, both failure modes, and it converts invisible data loss into
+a transaction Quell declines out loud — which is the same posture as
+`internal/capture` rejecting a change that fails the evidence contract, and for the
+same reason. A partial transaction is not a small transaction; it is a measurement
+of what survived.
 
 ## 12.5 What the connector gives up, and what it gives
 
@@ -184,22 +206,81 @@ text with a regular expression, and `dbwatch.yaml.example` defaults to
 Text decoding cannot distinguish a column that is absent from one holding SQL NULL,
 which is a distinction Quell's three-state contract depends on. Quell's own binary
 decoder does not have that limitation and refuses any message it cannot fully
-consume. Using the connector is therefore a fidelity trade, taken deliberately:
-converting it is work that does not serve the demo, and is best left until
-something needs it.
+consume.
 
-What the connector gives in exchange is real, and Quell has never had it:
-**`actor`** — username, client address, application name.
+This used to conclude that the connector was a fidelity *trade*, deliberately
+taken, and best left alone until something needed it. Measuring it says otherwise
+— see §12.5.1. It is not a trade, and what it costs is not what this paragraph
+guessed.
 
-Quell has the field and has never populated it. Measured across the corpus: the
-`actor` object is present on all 1,561 envelopes and every field inside it is null
-— `{"username": null, "client_addr": null, "application": null}` — with **0 of
-1,561** carrying a username. The same holds for envelopes produced from a live
-stream, because the replication protocol does not carry the acting role and
-nothing else supplies it.
+**The exchange this section used to claim does not exist.** It said the connector
+gives `actor` — username, client address, application name — in return. Measured:
 
-(Stated precisely because the looser version — "actor is null" — is wrong: the
-object exists, its contents do not.)
+```python
+actor=Actor(username=self._config.username),   # connectors/postgres.py:203
+```
+
+That is the *replication connection's own configured username*, the same constant
+string on every event the connector will ever emit. `client_ip` and
+`application_name` are never assigned anywhere. It does not identify who did
+anything.
+
+The reason is stated correctly one paragraph above and was then contradicted: the
+replication protocol does not carry the acting role, and nothing else supplies it.
+The connector reads that same protocol, so it cannot know the actor either. Quell's
+own corpus measurement stands — the `actor` object is present on all 1,561
+envelopes with every field null, **0 of 1,561** carrying a username — but the
+connector does not improve on it.
+
+This matters because the missing benefit was the *justification* for accepting a
+text decoder. With it removed, §12.5.1 is the whole picture, and it is worse than
+a trade.
+
+### 12.5.1 Measured: what the text parser actually keeps
+
+Measured against a live PostgreSQL 16 and dbwatch at commit `5c86ba6`, running the
+connector's own regular expressions over real `test_decoding` output rather than
+reading them.
+
+**Every column of a multi-word type is silently dropped.** The field pattern is
+`(\w+)\[\w+\]:(...)`, and `\w+` cannot match a type name containing a space.
+PostgreSQL reports types by their SQL names, so this is not an edge case:
+
+    table probe.t: INSERT: id[integer]:1 name[character varying]:'ann'
+                           amount[double precision]:2.5
+                           seen[timestamp without time zone]:'2026-08-21 10:00:00'
+
+    the connector keeps: 1/4 columns  {'id': '1'}
+    dropped:             name, amount, seen
+
+`varchar`, `timestamp`, `double precision`, `character varying`, `timestamp with
+time zone` — an ordinary application table loses most of its columns, with no
+error to anyone. Quell's features are computed from column contents; rows shaped
+like this are not evidence of anything.
+
+The fix is one character class, `\[\w+\]` → `\[[^\]]+\]`, and it recovers 4/4
+on the same line. It is not a redesign.
+
+**SQL NULL becomes the four-character string `null`.** `note[text]:null` and
+`note[text]:'null'` both reach the model as `"null"` after `.strip("'")`. This is
+sharper than "cannot distinguish absent from NULL": it also merges NULL with a
+text value that happens to spell it.
+
+**An UPDATE carries no before-image**, but that one is not the connector's doing.
+Under `REPLICA IDENTITY DEFAULT` the protocol itself emits only the new tuple:
+
+    table probe.t: UPDATE: id[integer]:1 name[character varying]:'bea' ...
+    table probe.t: DELETE: id[integer]:1
+
+which is #106, and it is the same for Quell's own decoder.
+
+**The conclusion that matters is a good one.** `DBWatchEvent` holds `change.before`
+and `change.after` as JSON objects, so an absent key and a `null` value are already
+distinguishable on the wire, and `before` exists for every operation. **The model
+can carry Quell's evidence; the text parser destroys it before it gets there.**
+Gary's architecture direction — Quell consumes the bus, so it is indifferent to the
+engine — is sound as specified. What it needs is a producer that does not throw the
+evidence away, which is what "the connector is ours now" buys.
 
 ## 12.6 Verified properties of the bus
 
@@ -220,9 +301,9 @@ says ordering "is part of the contract, not an accident of implementation" — t
 is how that contract is met, and it is a deployment constraint rather than a
 property of the bus.
 
-### 12.6.2 Delivery — at-least-once, with a bounded stream
+### 12.6.2 Delivery — at-most-once across a restart, with a bounded stream
 
-The Python bus acknowledges correctly. In `bus/redis_streams.py`:
+The acknowledgement *ordering* is right. In `bus/redis_streams.py`:
 
 ```python
 event = DBWatchEvent.model_validate_json(fields["data"])
@@ -231,9 +312,35 @@ await client.xack(stream_key, group, msg_id)
 ```
 
 The generator suspends at `yield`, so the acknowledgement fires only when the
-consumer returns for the next entry — after processing. A consumer that dies
-mid-processing leaves the entry pending and it is redelivered. The ledger is
-idempotent, so redelivery costs nothing.
+consumer returns for the next entry — after processing.
+
+**What this section used to say next was the opposite of the truth.** It said a
+consumer that dies mid-processing leaves the entry pending "and it is redelivered",
+and that idempotency therefore made redelivery free. Nothing in the platform ever
+reclaims a pending entry: there is no `XAUTOCLAIM`, no `XPENDING` sweep, and the
+read is `{stream_key: ">"}`, which returns only entries never delivered to anyone.
+A restart resumes at new entries and steps over everything stranded.
+
+Run against a live Redis 7.4 using the platform's own `RedisStreamsBus`, publishing
+three events and killing the consumer while it processed the second:
+
+    first consumer saw:    ['e1', 'e2']
+    pending after death:   ['e2', 'e3']
+    restarted consumer:    []
+    e2 redelivered?        NO — lost
+
+Note `e3`. **It was never delivered to the consumer at all, and it is lost too.**
+`XREADGROUP` is called with `count=100`, and every entry in a batch enters the
+pending list the moment it is read, whether or not the generator ever yields it.
+So the loss window on a restart is the read batch — up to 100 events — rather than
+the one event in hand.
+
+For Quell this is the same class as everything in §12.6.4, arriving from upstream:
+evidence can disappear without anyone being told. The response is not to trust the
+bus for continuity. It is why the reassembler must require an explicit transaction
+opening before it will emit a transaction — see §12.4 — because that one rule turns
+both stranded entries *and* silent `MAXLEN` trimming from invisible data loss into
+a transaction Quell refuses out loud.
 
 **The stream is capped**, and this is the part with teeth:
 
@@ -293,8 +400,11 @@ in-memory ledger is a defect rather than a simplification.
 
 ## 12.7 Deferred, deliberately
 
-- Converting the PostgreSQL connector to Quell's binary decoder. Later, when
-  fidelity or the acknowledgement ordering earns it.
+- ~~Converting the PostgreSQL connector to Quell's binary decoder. Later, when
+  fidelity or the acknowledgement ordering earns it.~~ **Earned** — §12.5.1 measured
+  the text parser keeping 1 of 4 columns on an ordinary table. The producer has to
+  change before the bus can carry evidence; whether that is a repaired regex or
+  Quell's own decoder is a scope question, not a fidelity one.
 - Migrating the platform's existing detectors into Quell.
 - A durable ledger, reconnection, automatic table-size sampling, and the boundary
   estimator. Each is filed, and none blocks this integration.
