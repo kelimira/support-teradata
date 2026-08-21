@@ -118,6 +118,16 @@ func (s *Stream) Apply(msg any) (*evidence.Envelope, error) {
 		if len(m.RelationOIDs) == 0 {
 			return nil, fmt.Errorf("TRUNCATE names no relations; a truncate of nothing is not a message this stream can record")
 		}
+		// Checked HERE because the staging loop below reads len(s.open.Changes)
+		// at the call site, BEFORE describe gets to perform its own nil check.
+		// Insert, Update and Delete all reach that check and return cleanly; this
+		// one path dereferenced nil first and panicked -- in the package whose
+		// stated contract is that it refuses anything it cannot fully consume.
+		// For exactly one message kind, the refusal path was a segfault.
+		if s.open == nil {
+			return nil, fmt.Errorf("%s for %d relation(s) arrived with no open transaction",
+				evidence.OpTruncate, len(m.RelationOIDs))
+		}
 		staged := make([]evidence.Change, 0, len(m.RelationOIDs))
 		for _, oid := range m.RelationOIDs {
 			c, err := s.describe(oid, evidence.OpTruncate, nil, nil, len(s.open.Changes)+len(staged))

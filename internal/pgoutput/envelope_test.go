@@ -599,3 +599,31 @@ func TestInvalidUTF8IsRenderedAsHexThroughTheStream(t *testing.T) {
 		t.Errorf("the hex rendering does not satisfy the contract: %v", err)
 	}
 }
+
+// Every change kind must REFUSE a message that arrives with no open
+// transaction, and refusing means an error, not a segfault.
+//
+// Truncate did not. The staging loop reads len(s.open.Changes) at the call site,
+// before describe performs its own nil check, so this one path dereferenced nil
+// and panicked -- in the package whose whole contract is that it refuses what it
+// cannot fully consume.
+func TestEveryChangeKindRefusesAMessageOutsideATransaction(t *testing.T) {
+	for name, msg := range map[string]any{
+		"insert":   pgoutput.Insert{RelationOID: 1},
+		"update":   pgoutput.Update{RelationOID: 1},
+		"delete":   pgoutput.Delete{RelationOID: 1},
+		"truncate": pgoutput.Truncate{RelationOIDs: []uint32{1, 2}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := pgoutput.NewStream("src", "1")
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("panicked instead of refusing: %v", r)
+				}
+			}()
+			if _, err := s.Apply(msg); err == nil {
+				t.Errorf("accepted a %s with no open transaction", name)
+			}
+		})
+	}
+}
