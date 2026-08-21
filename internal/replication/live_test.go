@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,7 +58,15 @@ func TestLiveReplicationRoundTrip(t *testing.T) {
 
 	// A unique suffix so a failed run does not poison the next one, and so two
 	// runs against the same server do not collide.
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000)
+	//
+	// This was `UnixNano() % 1_000_000`, which looks unique and is not: the
+	// clock's resolution here is a microsecond, so the last three digits are
+	// always zero and the suffix has about a thousand distinct values. Twenty
+	// runs collide roughly a fifth of the time, and `-count=N` -- the way one
+	// hunts exactly the kind of race this test just had -- fails on a duplicate
+	// table instead. The counter makes it unique within a process and the clock
+	// keeps it unique across them.
+	suffix := fmt.Sprintf("%d_%d", time.Now().UnixNano(), atomic.AddUint64(&liveSuffix, 1))
 	table := "quell_live_" + suffix
 	pub := "quell_pub_" + suffix
 	slot := "quell_slot_" + suffix
@@ -183,22 +192,43 @@ func TestLiveReplicationRoundTrip(t *testing.T) {
 	// nothing at all -- and this test still passed, reporting a position the
 	// client had never produced. In the one test CI has a special guard to ensure
 	// actually runs, in the package that decides when PostgreSQL may destroy WAL.
-	var confirmed string
-	res := admin.ExecParams(ctx,
-		fmt.Sprintf("SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = '%s'", slot),
-		nil, nil, nil, nil).Read()
-	if res.Err != nil {
-		t.Fatalf("reading the slot back: %v", res.Err)
-	}
-	if len(res.Rows) == 1 && len(res.Rows[0]) == 1 {
-		confirmed = string(res.Rows[0][0])
-	}
-	// Two halves in hex, which is how PostgreSQL renders a position.
+	// POLLED, and the polling is not a weakening. Confirm writes a standby
+	// status update to the socket with replyRequested false and returns; it
+	// waits for nothing, and the walsender applies it asynchronously. So the
+	// value read here on a SEPARATE connection races the server, and reading it
+	// once is a coin flip -- CI lost that flip on a change to an unrelated
+	// package, which is how a test in charge of when PostgreSQL may destroy WAL
+	// gets re-run until green and then believed.
+	//
+	// The assertion it makes is unchanged: the slot must reach EXACTLY the
+	// position passed to Confirm. A Confirm that sends nothing never reaches it
+	// and still fails here, which is the hole the adversarial review found.
+	// Waiting only removes the dependence on scheduling.
 	want := fmt.Sprintf("%X/%X", uint32(lastCommit>>32), uint32(lastCommit))
+	var confirmed string
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		res := admin.ExecParams(ctx,
+			fmt.Sprintf("SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = '%s'", slot),
+			nil, nil, nil, nil).Read()
+		if res.Err != nil {
+			t.Fatalf("reading the slot back: %v", res.Err)
+		}
+		if len(res.Rows) == 1 && len(res.Rows[0]) == 1 {
+			confirmed = string(res.Rows[0][0])
+		}
+		if confirmed == want || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	if confirmed != want {
-		t.Errorf("the slot's confirmed position is %q; want %q, the exact position passed to "+
-			"Confirm. A mismatch means the standby status update did not reach the server, "+
-			"or reached it and was not understood.", confirmed, want)
+		t.Errorf("the slot's confirmed position is %q after 5s; want %q, the exact position "+
+			"passed to Confirm. A mismatch means the standby status update did not reach the "+
+			"server, or reached it and was not understood.", confirmed, want)
 	}
 	t.Logf("live stream verified: %v, slot confirmed at %s", kinds, confirmed)
 }
+
+// liveSuffix keeps fixture names distinct between tests in one process.
+var liveSuffix uint64
