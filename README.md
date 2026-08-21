@@ -163,9 +163,10 @@ that let this row sit at *not started* while four of its packages were on `main`
 | Live transport | built — `internal/replication`, `pgconn` only |
 | Slot-retention observation | built — `internal/retention`; what the valve *does* is an open decision |
 | Health | not built |
+| Fault matrix | **passes** — `internal/pipeline`, terminating at six points in the accept/acknowledge cycle, exactly-once after recovery at each |
 
-The **gate** is a different question and is not met: the fault matrix has not been
-run, and the valve observes without acting. Contents built is not a gate passed —
+The **gate** is a different question and is not met. The fault matrix now passes,
+but the valve observes without acting and health does not exist. Contents built is not a gate passed —
 conflating the two is what made this row wrong in the first place.
 
 ### Where M2 actually stands
