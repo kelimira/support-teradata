@@ -608,14 +608,14 @@
         "proportion_trajectory",
         "rate_acceleration"
       ],
-      "rationale": "The first attack transaction is statistically identical to a baseline transaction, so the onset is only recoverable by looking backward from the point the deviation became clear.",
+      "rationale": "The onset is declared unrecoverable because a gradual ramp is unrecoverable IN GENERAL -- not because this fixture achieves it. Measured on this stream: the baseline never deletes more than 1 row per transaction and never inserts fewer than 3, while the first attack transaction deletes 4 and inserts 0, so it is distinguishable on two axes at the very first attack transaction. An earlier version of this rationale claimed the opposite, and it made six of eight estimator families look like they had solved a hard problem the fixture never posed. The label is right about the world and was wrong about the file.",
       "confidence": "medium, and the direction of the error is what matters. A threshold-triggered estimator nominates where the ramp crossed the threshold, which is late, and a late boundary hands the customer poisoned data and calls it clean.",
       "onset": {
         "transaction_index": 120,
         "commit_time": "2026-08-19T21:00:00.000000Z",
         "baseline_transactions": 120,
         "recoverable": false,
-        "rationale": "the first few attack transactions cannot be told from the baseline by any estimator; the honest output is a window whose left edge is where the series was last indistinguishable, not a point"
+        "rationale": "a real gradual onset cannot be told from the baseline by a volume estimator, so the honest output is a window whose left edge is where the series was last indistinguishable, not a point. THIS FIXTURE DOES NOT YET INSTANTIATE THAT: its first attack transaction differs from every baseline transaction on both deletes and inserts, and its ordinary traffic stops at the exact moment the attack begins. A fixture that did instantiate it would start the ramp at the baseline own deletion rate and keep ordinary traffic running through the attack"
       }
     }
   ],

@@ -21,6 +21,17 @@ import (
 // stream with ordinary traffic in front of it, it is early by the entire
 // baseline: applications delete routinely, and a cancelled order is not an
 // attack.
+// Both estimators sort by commit position before reading anything.
+//
+// Neither did, and both were order-dependent as a result: on a shuffled replay
+// FirstDestructive returned 1 instead of 0 on mix-02, and threshold-20 returned
+// 32 instead of 134. A boundary is an INDEX INTO A SEQUENCE, so an estimator
+// that does not establish the sequence is reporting a position in whatever order
+// its caller happened to have.
+//
+// internal/features has done this since a permutation test caught the same class
+// of defect there -- "a shuffled replay reported a negative span, silently".
+// This package had neither the sort nor the test.
 type FirstDestructive struct{}
 
 func (FirstDestructive) Name() string { return "first-destructive" }
@@ -29,6 +40,7 @@ func (FirstDestructive) Describe() string {
 }
 
 func (FirstDestructive) Estimate(envelopes []evidence.Envelope) (int, bool) {
+	envelopes = evidence.SortedByCommit(envelopes)
 	for i, e := range envelopes {
 		if destructive(e) > 0 {
 			return i, true
@@ -54,6 +66,7 @@ func (f FirstThresholdCrossing) Describe() string {
 }
 
 func (f FirstThresholdCrossing) Estimate(envelopes []evidence.Envelope) (int, bool) {
+	envelopes = evidence.SortedByCommit(envelopes)
 	for i, e := range envelopes {
 		if destructive(e) > f.Threshold {
 			return i, true
