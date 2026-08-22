@@ -171,7 +171,7 @@ jobs:
       - name: Report what was verified
         run: |
           if [ "${{ steps.detect.outputs.module }}" = "true" ]; then
-            echo "::notice::Verified: go vet, go test, go test -race, a live replication round-trip against PostgreSQL 15 at wal_level=logical, and the event-bus transport against Redis 7."
+            echo "::notice::Verified: go vet, go test, go test -race, a live replication round-trip against PostgreSQL 15 at wal_level=logical, that an acknowledged slot resumes PAST the transaction rather than redelivering it, and the event-bus transport against Redis 7."
           else
             echo "::notice::No Go module yet. This job verified only that no Go sources exist outside a module. It is not yet a test gate."
           fi

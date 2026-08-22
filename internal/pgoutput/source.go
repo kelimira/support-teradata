@@ -64,13 +64,45 @@ type Source struct {
 	emitted uint64
 	// confirmed is the last position sent to the server, so a retry or an
 	// out-of-order acknowledgement cannot move it backwards.
+	//
+	// Held in COMMIT space, like emitted and like every position a caller
+	// hands us -- not in the resume space actually written to the wire. The
+	// translation happens at the transport call and nowhere else, so that
+	// acknowledging the same transaction twice stays the no-op it has always
+	// been. Storing the resume position here instead would make the second
+	// acknowledgement of a commit look like an attempt to rewind, and it would
+	// be refused as one.
 	confirmed uint64
+	// resume maps an emitted transaction's commit position to the position the
+	// stream may restart from -- pgoutput's Commit carries both, and they are
+	// not the same number (#105).
+	//
+	// Bounded, and the bound is safe in one direction only. A missing entry
+	// means the commit position is acknowledged as itself, which makes the
+	// server redeliver that one transaction; redelivery is idempotent because
+	// logical identity is stable. There is no entry whose absence could
+	// release WAL early, because the fallback is always the LOWER of the two
+	// positions. Losing this map costs a duplicate, never a gap.
+	resume map[uint64]uint64
 }
+
+// resumeBound caps the outstanding commit->resume entries.
+//
+// One entry is added per emitted transaction and every entry at or below an
+// acknowledged position is dropped, so the live depth is the number of
+// transactions accepted but not yet acknowledged -- one, on the pipeline's
+// path, which acknowledges each transaction before reading the next. The cap
+// exists for a caller that acknowledges rarely or never, and #107 is the wider
+// question of what bounds the live path.
+// A var rather than a const so the internal tests can lower it and drive the
+// cap for real; nothing outside this package can see it.
+var resumeBound = 1 << 16
 
 // NewSource returns a source reading from transport.
 func NewSource(id, lineage string, transport Transport) *Source {
 	return &Source{
 		id:        id,
+		resume:    map[uint64]uint64{},
 		transport: transport,
 		stream:    NewStream(id, lineage),
 	}
@@ -140,6 +172,14 @@ func (s *Source) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-cha
 			// mutation, verified across the capture rather than assumed. Commit
 			// is written because it is the one that is defined to mean this.
 			s.emitted = env.Commit.Ordinal
+			// Commit is identity and must not change; the resume position is a
+			// separate fact about the same transaction, kept beside it rather
+			// than in it. Putting it in the envelope would make it evidence,
+			// and it is not -- it is a detail of one engine's transport that
+			// no downstream stage can act on.
+			if c, ok := msg.(Commit); ok {
+				s.noteResume(env.Commit.Ordinal, c.EndLSN)
+			}
 			s.mu.Unlock()
 
 			select {
@@ -151,6 +191,29 @@ func (s *Source) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-cha
 	}()
 
 	return out, errs
+}
+
+// noteResume records where the stream may restart after the transaction that
+// commits at commitLSN. Caller holds s.mu.
+//
+// A method rather than four lines inline because it is the half of the pairing
+// that the tests could otherwise only reach by reimplementing it -- and a test
+// that reimplements the rule it is checking verifies its own copy. Dropping the
+// cap survived a mutation run for exactly that reason.
+func (s *Source) noteResume(commitLSN, endLSN uint64) {
+	if endLSN <= commitLSN {
+		// Nothing to translate; the fallback in Acknowledge is already this
+		// number. Storing it would be a no-op that costs memory.
+		return
+	}
+	if len(s.resume) >= resumeBound {
+		// Refusing the new entry rather than evicting an old one. Both are
+		// safe -- a missing entry costs one redelivery -- but the outstanding
+		// entries were promised to a caller that has not acknowledged yet,
+		// and the newest transaction is the one most likely to be superseded.
+		return
+	}
+	s.resume[commitLSN] = endLSN
 }
 
 // Acknowledge tells the server it may release WAL up to pos.
@@ -182,12 +245,36 @@ func (s *Source) Acknowledge(ctx context.Context, pos evidence.Position) error {
 		return nil
 	}
 
-	if err := s.transport.Confirm(ctx, pos.Ordinal); err != nil {
+	// The commit position identifies the transaction. It is NOT where the
+	// stream may resume: pgoutput's Commit carries an end position as well,
+	// one record further on, and confirming the commit position leaves the
+	// server decoding from the commit record itself. Every reconnect then
+	// redelivers the last confirmed transaction.
+	//
+	// That was harmless while the ledger deduplicated it, and it is why a
+	// restart LOOKED like a clean resume in #102 -- the run that had lost nine
+	// transactions received exactly one and reported success.
+	s.mu.Lock()
+	send, translated := s.resume[pos.Ordinal]
+	if !translated {
+		send = pos.Ordinal
+	}
+	s.mu.Unlock()
+
+	if err := s.transport.Confirm(ctx, send); err != nil {
 		return fmt.Errorf("confirming %s: %w", pos.Raw, err)
 	}
 
 	s.mu.Lock()
 	s.confirmed = pos.Ordinal
+	// Everything at or below the acknowledged commit is settled. Dropping it
+	// here is what keeps the map at the depth of what is outstanding rather
+	// than at the length of the stream.
+	for commit := range s.resume {
+		if commit <= pos.Ordinal {
+			delete(s.resume, commit)
+		}
+	}
 	s.mu.Unlock()
 	return nil
 }

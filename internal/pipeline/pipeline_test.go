@@ -407,19 +407,67 @@ func TestTheRealSourceAcknowledgesOnlyWhatTheLedgerHolds(t *testing.T) {
 		t.Errorf("acknowledged %d, expected 5", acked)
 	}
 
-	// The server was told exactly what the ledger holds, and never more.
+	// THE INVARIANT: no WAL may be released for a transaction nobody has.
+	//
+	// Stated in the right space, which is not the one this test used to state
+	// it in. It asserted `confirmed == ledger's accepted COMMIT position`, and
+	// that equality held only because of #105 -- the connector was confirming
+	// the commit position, so the server resumed AT the last transaction and
+	// redelivered it on every reconnect.
+	//
+	// What is confirmed now is the transaction's END position, one record
+	// further on. That is past the commit position and it is still safe, for a
+	// reason worth writing down rather than trusting: the span between a
+	// transaction's commit position and its end position is that transaction's
+	// own commit record, and no other transaction's commit can lie inside a
+	// single record. So releasing it releases nothing but evidence we hold.
+	//
+	// The checkable form of "nothing but evidence we hold" is therefore not an
+	// equality. It is: every position confirmed is strictly before the commit
+	// position of the NEXT transaction -- the one that had not been accepted
+	// when that acknowledgement was sent.
 	held, ok, err := led.Accepted(context.Background(), "qw", "1")
 	if err != nil || !ok {
 		t.Fatalf("ledger reports nothing accepted: ok=%v err=%v", ok, err)
 	}
-	if last := tr.lastConfirmed(); last != held.Ordinal {
-		t.Errorf("confirmed %d to the server, ledger holds through %d", last, held.Ordinal)
+	commits := commitPositions(t, msgs)
+	if len(commits) != len(tr.confirmed) {
+		t.Fatalf("%d transactions but %d acknowledgements", len(commits), len(tr.confirmed))
 	}
-	for _, c := range tr.confirmed {
-		if c > held.Ordinal {
-			t.Errorf("confirmed %d, past what the ledger holds (%d)", c, held.Ordinal)
+	if last := tr.lastConfirmed(); last <= held.Ordinal {
+		t.Errorf("confirmed %d, which is not past the last accepted commit %d — the stream "+
+			"resumes at that transaction and redelivers it forever", last, held.Ordinal)
+	}
+	for i, c := range tr.confirmed {
+		if c < commits[i] {
+			t.Errorf("acknowledgement %d confirmed %d, before its own transaction's commit %d",
+				i, c, commits[i])
+		}
+		if i+1 < len(commits) && c >= commits[i+1] {
+			t.Errorf("acknowledgement %d confirmed %d, at or past the commit position %d of a "+
+				"transaction the ledger did not hold yet — that releases WAL for evidence nobody has",
+				i, c, commits[i+1])
 		}
 	}
+}
+
+// commitPositions decodes the same capture independently and returns each
+// transaction's commit position, so the assertions above compare against the
+// stream rather than against the pipeline's own bookkeeping.
+func commitPositions(t *testing.T, msgs [][]byte) []uint64 {
+	t.Helper()
+	src := pgoutput.NewSource("qw", "1", &countingTransport{msgs: msgs})
+	out, errs := src.Envelopes(context.Background())
+	var got []uint64
+	for env := range out {
+		got = append(got, env.Commit.Ordinal)
+	}
+	for err := range errs {
+		if err != nil && !errors.Is(err, source.ErrEndOfStream) {
+			t.Fatalf("decoding the capture a second time: %v", err)
+		}
+	}
+	return got
 }
 
 type countingTransport struct {

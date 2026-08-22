@@ -23,11 +23,17 @@ var _ pgoutput.Transport = (*replication.Conn)(nil)
 // a real PostgreSQL, over a real replication connection, and decodes what comes
 // back with the same decoder the product uses.
 //
-// It is the only test in the repository that needs a database, and it exists
-// because everything above it -- decoder, envelope, ledger, acknowledgement --
-// was built and verified against RECORDED bytes. Recorded bytes prove the
-// decoder reads what a server once sent. They cannot prove this package can
-// still open the connection that produces them.
+// It exists because everything above it -- decoder, envelope, ledger,
+// acknowledgement -- was built and verified against RECORDED bytes. Recorded
+// bytes prove the decoder reads what a server once sent. They cannot prove this
+// package can still open the connection that produces them.
+//
+// It is no longer the only test that needs a database. Its siblings are
+// TestLiveTheSlotResumesPastTheAcknowledgedTransaction, which asks what the
+// server does with a position we confirmed, and internal/retention's, which
+// asks whether the slot query returns what that package believes. CI counts
+// every TestLive* it can find and fails if any SKIPPED, so a new one is
+// covered by adding it.
 //
 // QUELL_PG_DSN must point at a server with wal_level=logical. CI supplies one;
 // see the guard there that fails if this test skipped rather than ran.

@@ -411,6 +411,27 @@ zero" — the defect that comment records the prototype shipping, where the
 replication position advanced on receipt and a crash produced a silent gap that
 anyone able to crash the engine could arrange.
 
+**And the position sent to the server is not the position that identifies the
+transaction.** pgoutput's `Commit` carries both: a commit position, which is the
+transaction's identity and what the ledger stores, and an end position one record
+further on, which is where the stream may restart. Confirming the commit position
+leaves the server decoding from the commit record itself, so every reconnect
+redelivers the last confirmed transaction. The translation happens in the
+engine-specific source at the moment of confirming, and nowhere else — the
+envelope carries only the identity, because the resume position is a detail of
+one engine's transport that no downstream stage can act on.
+
+Releasing the span between them is safe, and the reason is worth stating rather
+than trusting: what lies between a transaction's commit position and its end
+position is that transaction's own commit record, and no other transaction's
+commit can lie inside a single record. A transaction still in progress is not at
+risk either — the server tracks that itself through the slot's `restart_lsn`,
+which is why `restart_lsn` sits behind `confirmed_flush_lsn` rather than with it.
+
+If the end position is missing or is not ahead of the commit position, the commit
+position is confirmed as itself. That fallback is always the **lower** of the two,
+so its cost is one redelivery and never a gap (#105).
+
 An acknowledgement failure stops the run rather than being retried quietly: a
 source that believes it has checkpointed further than it has resumes from the
 wrong place, and the gap between the two is evidence nobody will look for. A

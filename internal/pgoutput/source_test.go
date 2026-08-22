@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/pgoutput"
@@ -143,11 +144,23 @@ func TestAcknowledgingBeyondWhatWasEmittedIsRefused(t *testing.T) {
 	}
 
 	// And the position that WAS emitted is accepted.
+	//
+	// What reaches the wire is the transaction's END position, not its commit
+	// position, and on this real capture the two are 368 bytes apart. This
+	// assertion used to read `got[0] != last.Ordinal` and passed, which is what
+	// #105 looked like from inside the suite: the defect was ASSERTED. The
+	// refusal above is still keyed on the commit position, because that is what
+	// "emitted" means.
 	if err := s.Acknowledge(context.Background(), last); err != nil {
 		t.Fatalf("the last emitted position was refused: %v", err)
 	}
-	if got := tr.sent(); len(got) != 1 || got[0] != last.Ordinal {
-		t.Errorf("confirmed %v, expected [%d]", got, last.Ordinal)
+	got := tr.sent()
+	if len(got) != 1 {
+		t.Fatalf("confirmed %v, expected exactly one position", got)
+	}
+	if got[0] <= last.Ordinal {
+		t.Errorf("confirmed %d, which is not past the commit position %d — the server resumes AT "+
+			"this transaction and redelivers it on every reconnect", got[0], last.Ordinal)
 	}
 }
 
@@ -338,3 +351,209 @@ type failingTransport struct{ err error }
 func (f *failingTransport) Next(context.Context) ([]byte, error)  { return nil, f.err }
 func (f *failingTransport) Confirm(context.Context, uint64) error { return nil }
 func (f *failingTransport) Close() error                          { return nil }
+
+// --- synthetic messages -----------------------------------------------------
+//
+// Hand-built rather than captured, because the point of these tests is a
+// transaction whose commit and end positions DIFFER, and a real capture's two
+// positions are whatever that database happened to produce. Building them makes
+// the difference the subject of the test rather than a property of a fixture.
+
+func u16(v uint16) []byte { return []byte{byte(v >> 8), byte(v)} }
+func u32(v uint32) []byte { return []byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)} }
+func u64(v uint64) []byte {
+	b := make([]byte, 8)
+	for i := 0; i < 8; i++ {
+		b[7-i] = byte(v >> (8 * i))
+	}
+	return b
+}
+func cstr(s string) []byte { return append([]byte(s), 0) }
+
+// 'B' + final lsn + commit time + xid.
+func beginMsg(finalLSN uint64) []byte {
+	m := []byte{'B'}
+	m = append(m, u64(finalLSN)...)
+	m = append(m, u64(0)...) // commit time, postgres epoch microseconds
+	m = append(m, u32(42)...)
+	return m
+}
+
+// 'C' + flags + commit lsn + END lsn + commit time. The two positions are the
+// whole subject here.
+func commitMsg(commitLSN, endLSN uint64) []byte {
+	m := []byte{'C', 0}
+	m = append(m, u64(commitLSN)...)
+	m = append(m, u64(endLSN)...)
+	m = append(m, u64(0)...)
+	return m
+}
+
+// 'R' + oid + namespace + name + replica identity + one key column.
+func relationMsg() []byte {
+	m := []byte{'R'}
+	m = append(m, u32(1234)...)
+	m = append(m, cstr("qw")...)
+	m = append(m, cstr("events")...)
+	m = append(m, 'd')          // REPLICA IDENTITY DEFAULT
+	m = append(m, u16(1)...)    // one column
+	m = append(m, 1)            // flags: part of the key
+	m = append(m, cstr("id")...)
+	m = append(m, u32(23)...)   // int4
+	m = append(m, u32(0xffffffff)...)
+	return m
+}
+
+// 'I' + relation oid + 'N' + one text tuple field.
+func insertMsg() []byte {
+	m := []byte{'I'}
+	m = append(m, u32(1234)...)
+	m = append(m, 'N')
+	m = append(m, u16(1)...)
+	m = append(m, 't')
+	m = append(m, u32(1)...)
+	m = append(m, '1')
+	return m
+}
+
+// --- the resume position (#105) ---------------------------------------------
+//
+// A transaction has two positions in pgoutput's Commit message and they are not
+// the same number: the commit position identifies it, the end position is where
+// the stream may restart. Acknowledging the first leaves the server decoding
+// from the commit record itself, so every reconnect redelivers the last
+// confirmed transaction.
+//
+// These drive Acknowledge directly rather than through a replay, because what
+// is being asserted is the number that reaches the WIRE -- and the wire is the
+// only place the two positions differ observably.
+
+// emitOne runs a source over one synthetic transaction whose commit and end
+// positions are deliberately different, and returns it ready to acknowledge.
+func emitOne(t *testing.T, commitLSN, endLSN uint64) (*pgoutput.Source, *replayTransport) {
+	t.Helper()
+	tr := &replayTransport{msgs: [][]byte{
+		beginMsg(commitLSN),
+		relationMsg(),
+		insertMsg(),
+		commitMsg(commitLSN, endLSN),
+	}}
+	src := pgoutput.NewSource("s", "L", tr)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, errs := src.Envelopes(ctx)
+	var got int
+	for range out {
+		got++
+	}
+	for err := range errs {
+		if err != nil && !errors.Is(err, source.ErrEndOfStream) {
+			t.Fatalf("streaming: %v", err)
+		}
+	}
+	if got != 1 {
+		t.Fatalf("expected exactly one transaction, got %d", got)
+	}
+	return src, tr
+}
+
+func TestAcknowledgeConfirmsTheResumePositionNotTheCommitPosition(t *testing.T) {
+	const commitLSN, endLSN = 0x1000, 0x1040
+	src, tr := emitOne(t, commitLSN, endLSN)
+
+	if err := src.Acknowledge(context.Background(), evidence.Position{Ordinal: commitLSN, Raw: "0/1000"}); err != nil {
+		t.Fatalf("acknowledging: %v", err)
+	}
+
+	sent := tr.sent()
+	if len(sent) != 1 {
+		t.Fatalf("expected one confirmation, got %v", sent)
+	}
+	if sent[0] == commitLSN {
+		t.Fatalf("confirmed the commit position %#x — the server will resume AT this transaction "+
+			"and redeliver it on every reconnect; the end position %#x is where the stream may resume",
+			commitLSN, endLSN)
+	}
+	if sent[0] != endLSN {
+		t.Fatalf("confirmed %#x, want the end position %#x", sent[0], endLSN)
+	}
+}
+
+// Acknowledging the same transaction twice has always been a no-op, and it must
+// stay one. This is the check that fails if the resume position is stored as
+// `confirmed` instead of being translated at the wire: the second call compares
+// a commit position against a resume position, decides the caller is trying to
+// rewind, and refuses.
+func TestAcknowledgingTheSameCommitTwiceIsStillANoOp(t *testing.T) {
+	const commitLSN, endLSN = 0x2000, 0x2080
+	src, tr := emitOne(t, commitLSN, endLSN)
+	pos := evidence.Position{Ordinal: commitLSN, Raw: "0/2000"}
+
+	if err := src.Acknowledge(context.Background(), pos); err != nil {
+		t.Fatalf("first acknowledgement: %v", err)
+	}
+	if err := src.Acknowledge(context.Background(), pos); err != nil {
+		t.Fatalf("second acknowledgement of the same position should be a no-op, got: %v", err)
+	}
+	if sent := tr.sent(); len(sent) != 1 {
+		t.Fatalf("the repeat should not have reached the wire; sent %v", sent)
+	}
+}
+
+// A position with no recorded end falls back to itself. The fallback is the
+// LOWER of the two positions, so its cost is one redelivery and never a gap.
+func TestAcknowledgeFallsBackToTheCommitPositionWhenNoEndIsKnown(t *testing.T) {
+	// Same commit and end: the source records nothing, because there is nothing
+	// to translate. Acknowledging must still work and must still confirm.
+	const lsn = 0x3000
+	src, tr := emitOne(t, lsn, lsn)
+
+	if err := src.Acknowledge(context.Background(), evidence.Position{Ordinal: lsn, Raw: "0/3000"}); err != nil {
+		t.Fatalf("acknowledging: %v", err)
+	}
+	if sent := tr.sent(); len(sent) != 1 || sent[0] != lsn {
+		t.Fatalf("expected the commit position %#x to be confirmed as itself, sent %v", lsn, sent)
+	}
+}
+
+// The guard that matters most is unchanged by the translation: nothing may be
+// acknowledged past what this source has emitted, even though the resume
+// position of the last transaction lies beyond its commit position.
+func TestAcknowledgeStillRefusesToRunPastWhatWasEmitted(t *testing.T) {
+	const commitLSN, endLSN = 0x4000, 0x4100
+	src, tr := emitOne(t, commitLSN, endLSN)
+
+	err := src.Acknowledge(context.Background(), evidence.Position{Ordinal: endLSN, Raw: "0/4100"})
+	if err == nil {
+		t.Fatalf("acknowledging %#x should be refused: it is past the last emitted commit %#x, "+
+			"and the end position of a transaction is not evidence that a later one exists", endLSN, commitLSN)
+	}
+	if sent := tr.sent(); len(sent) != 0 {
+		t.Fatalf("a refused acknowledgement must not reach the wire; sent %v", sent)
+	}
+}
+
+// Settled entries are dropped, so the map is the depth of what is outstanding
+// rather than the length of the stream. Asserted through behaviour: after
+// acknowledging, a source that kept its entries would still translate.
+func TestSettledResumeEntriesAreDropped(t *testing.T) {
+	const commitLSN, endLSN = 0x5000, 0x5040
+	src, tr := emitOne(t, commitLSN, endLSN)
+	pos := evidence.Position{Ordinal: commitLSN, Raw: "0/5000"}
+
+	if err := src.Acknowledge(context.Background(), pos); err != nil {
+		t.Fatalf("acknowledging: %v", err)
+	}
+	if got := tr.sent(); len(got) != 1 || got[0] != endLSN {
+		t.Fatalf("first acknowledgement: sent %v, want [%#x]", got, endLSN)
+	}
+	// Nothing observable should remain for this commit. There is no accessor
+	// for the map by design, so this asserts the only consequence that is
+	// visible: the repeat is a no-op and adds nothing to the wire.
+	if err := src.Acknowledge(context.Background(), pos); err != nil {
+		t.Fatalf("repeat: %v", err)
+	}
+	if got := tr.sent(); len(got) != 1 {
+		t.Fatalf("sent %v, want exactly one confirmation", got)
+	}
+}
