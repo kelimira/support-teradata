@@ -411,6 +411,23 @@ zero" — the defect that comment records the prototype shipping, where the
 replication position advanced on receipt and a crash produced a silent gap that
 anyone able to crash the engine could arrange.
 
+**Capped at what this process has received.** A durable ledger legitimately
+holds more than the running process has seen — that is what surviving the
+process means — so on a restart the ledger's highest accepted position can be
+ahead of the transaction in hand. A source is right to refuse a position it
+never emitted, because releasing WAL for transactions nobody has seen is the one
+irreversible mistake available here. Both guards are correct, and together they
+deadlocked: the first redelivered transaction after a restart was refused, the
+run stopped, nothing was confirmed, and every later run met the same state with
+`pg_wal` growing behind it (#153).
+
+The acknowledged position is therefore the **lesser** of the two. When the
+ledger is *behind* the envelope, something earlier is outstanding and the
+ledger's answer wins — which is the whole reason it is asked, unchanged. The cap
+bites only when the ledger is *ahead*, where the envelope's own position is
+durable and seen, and replaying forward walks the acknowledgement up to the
+ledger's so the slot catches up rather than stalling.
+
 **And the position sent to the server is not the position that identifies the
 transaction.** pgoutput's `Commit` carries both: a commit position, which is the
 transaction's identity and what the ledger stores, and an end position one record

@@ -124,6 +124,35 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			return fmt.Errorf("the ledger reports nothing accepted for %s/%s immediately after accepting %s",
 				env.SourceID, env.Lineage, env.LogicalID())
 		}
+		// CAPPED AT WHAT THIS PROCESS HAS SEEN, and only there.
+		//
+		// A durable ledger legitimately holds MORE than the current process has
+		// received -- that is what a ledger surviving the process means. On a
+		// restart the ledger's highest accepted position can therefore be ahead
+		// of the transaction in hand, and a source is right to refuse a position
+		// it never emitted: releasing WAL for transactions nobody has seen is
+		// the one irreversible mistake here.
+		//
+		// Both guards are correct, and together they deadlocked. The first
+		// redelivered transaction after a restart produced
+		//
+		//	refusing to acknowledge 0/2B9A1B28: this source has emitted evidence
+		//	only up to 0/2B993E10
+		//
+		// which stopped the run. Nothing was ever confirmed, so the slot stayed
+		// where it was, so the next run met the same state -- self-sustaining,
+		// with pg_wal growing behind it (#153).
+		//
+		// The minimum satisfies both. When the ledger is BEHIND the envelope,
+		// something earlier is outstanding and the ledger's answer is the one
+		// that must win -- which is the whole reason the ledger is asked, and it
+		// still does. The cap only bites when the ledger is AHEAD, where the
+		// envelope's position is itself durable and seen. Replaying forward then
+		// walks the acknowledged position up to the ledger's, so the slot
+		// catches up rather than stalling.
+		if env.Commit.Before(through) {
+			through = env.Commit
+		}
 		if err := p.ack.Acknowledge(ctx, through); err != nil {
 			return fmt.Errorf("acknowledging %s after accepting it: %w", through.Raw, err)
 		}

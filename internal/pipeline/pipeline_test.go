@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -598,3 +599,88 @@ func TestAnIdentityCollisionIsReportedAsOne(t *testing.T) {
 			"collision from a transient failure and will retry forever: %v", err)
 	}
 }
+
+// A RESTART OVER A DURABLE LEDGER MUST STILL MAKE PROGRESS (#153).
+//
+// The ledger survives the process; the source's idea of what it has emitted
+// does not. So on a restart the ledger legitimately holds more than the new
+// process has seen, and the two guards that protect this path -- acknowledge
+// the LEDGER's position, refuse anything above what this source EMITTED --
+// used to contradict each other on the first redelivered transaction:
+//
+//	acknowledging 0/2B9A1B28 after accepting it: refusing to acknowledge
+//	0/2B9A1B28: this source has emitted evidence only up to 0/2B993E10
+//
+// The run stopped, nothing was confirmed, the slot stayed put, and the next run
+// met the same state. Self-sustaining, with pg_wal growing behind it.
+func TestARestartOverADurableLedgerStillAcknowledges(t *testing.T) {
+	msgs := loadCaptureHex(t, "../../testdata/pgoutput/capture.hex")
+	path := filepath.Join(t.TempDir(), "ledger.ndjson")
+
+	// Run 1 consumes everything and the ledger keeps it.
+	led1, err := ledger.OpenFile(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	p1 := pipeline.New(pgoutput.NewSource("qw", "1", &countingTransport{msgs: msgs}), led1)
+	if err := p1.Run(context.Background()); err != nil && !errors.Is(err, source.ErrEndOfStream) {
+		t.Fatalf("run 1: %v", err)
+	}
+	held, ok, err := led1.Accepted(context.Background(), "qw", "1")
+	if err != nil || !ok {
+		t.Fatalf("run 1 ledger: ok=%v err=%v", ok, err)
+	}
+	if err := led1.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// Run 2: a fresh process over the same durable ledger, with the server
+	// redelivering from the beginning -- which is what a slot that was never
+	// confirmed does, and is exactly the state run 1 leaves if it dies between
+	// Accept returning and the confirmation reaching the socket.
+	led2, err := ledger.OpenFile(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer led2.Close()
+
+	tr := &countingTransport{msgs: msgs}
+	p2 := pipeline.New(pgoutput.NewSource("qw", "1", tr), led2)
+	if err := p2.Run(context.Background()); err != nil && !errors.Is(err, source.ErrEndOfStream) {
+		t.Fatalf("run 2 stopped: %v\n\nA restart over a ledger that is ahead of the slot must "+
+			"still acknowledge. Refusing here leaves the slot where it was, so every later run "+
+			"meets the same state and pg_wal grows without bound.", err)
+	}
+
+	accepted, duplicate, acked := p2.Stats()
+	if duplicate != 5 {
+		t.Errorf("run 2 saw %d duplicates and %d fresh; the ledger already held all five",
+			duplicate, accepted)
+	}
+	if acked == 0 {
+		t.Fatal("run 2 acknowledged nothing, so the replication slot never advances")
+	}
+
+	// And it caught up: the last thing confirmed is what the ledger holds.
+	if len(tr.confirmed) == 0 {
+		t.Fatal("nothing reached the server")
+	}
+	if last := tr.lastConfirmed(); last < held.Ordinal {
+		t.Errorf("confirmed up to %d but the ledger holds through %d; the slot has not caught up",
+			last, held.Ordinal)
+	}
+
+	// The cap must never let an acknowledgement run past the evidence. Every
+	// position confirmed is one this process actually received.
+	commits := commitPositions(t, msgs)
+	for i, c := range tr.confirmed {
+		if i < len(commits) && c < commits[i] {
+			t.Errorf("confirmation %d was %d, before the transaction %d it followed", i, c, commits[i])
+		}
+	}
+}
+
+// The direction the cap must NOT change -- a ledger that is BEHIND the envelope
+// in hand, meaning something earlier is still outstanding -- is already covered
+// by TestTheAcknowledgedPositionComesFromTheLedger above, which drives exactly
+// that shape through laggingLedger. A second test of it would be a duplicate.
