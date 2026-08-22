@@ -48,6 +48,12 @@ WORK="$(mktemp -d)"
 # the sentence a recovery conversation actually needs.
 LEDGER="$WORK/evidence.ndjson"
 SLOT="quell_demo_$$"
+PUB="quell_demo_pub_$$"
+
+# The connector speaks to PostgreSQL over TCP rather than through `docker exec`,
+# so it needs a DSN. Derived below from the container's published port, so the
+# demo still takes a container name rather than a connection string.
+STREAM_DSN=""
 
 cd "$ROOT"
 
@@ -70,6 +76,7 @@ psqlt() { psql -t -A "$@"; }
 
 cleanup() {
   psqlt -c "SELECT pg_drop_replication_slot('$SLOT') FROM pg_replication_slots WHERE slot_name='$SLOT'" >/dev/null 2>&1
+  psql -c "DROP PUBLICATION IF EXISTS $PUB" >/dev/null 2>&1
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -129,10 +136,14 @@ verdict() {
   local after="$WORK/$label.after.json"
   sizes > "$after"
 
-  bash "$HERE/capture-stream.sh" "$C" "$DB" "$U" "$SLOT" > "$WORK/$label.tsv"
+  # THE REAL CONNECTOR: the binary protocol, the relation's own key flags, and
+  # the three-state contract intact. This used to run capture-stream.sh and
+  # parse its text with quell-capture -- a command whose own doc comment says
+  # "MEASUREMENT INSTRUMENT, NOT THE CONNECTOR".
   local txns
-  txns=$("$WORK/quell-capture" -out "$WORK/$label.ndjson" < "$WORK/$label.tsv" 2>/dev/null |
-         awk '/^captured/{print $2}')
+  txns=$("$WORK/quell-stream" -dsn "$STREAM_DSN" -slot "$SLOT" -publication "$PUB" \
+           -source "demo" -ledger "$LEDGER" -out "$WORK/$label.ndjson" 2>&1 |
+         awk '/^streamed [0-9]+ committed/{print $2}')
   dim "  $txns transaction(s) observed"
   echo
   # With --via, the evidence crosses the platform's event bus on its way to the
@@ -155,10 +166,10 @@ verdict() {
   fi
 
   if [ ${#read_from[@]} -gt 0 ]; then
-    "$WORK/quell" -source "demo" "${read_from[@]}" -ledger "$LEDGER" -sizes-counted -sizes "$before" -sizes-after "$after" \
+    "$WORK/quell" -source "demo" "${read_from[@]}" -sizes-counted -sizes "$before" -sizes-after "$after" \
       | tee "$WORK/$label.out"
   else
-    "$WORK/quell" -source "demo" -ledger "$LEDGER" -sizes-counted -sizes "$before" -sizes-after "$after" < "$WORK/$label.ndjson" \
+    "$WORK/quell" -source "demo" -sizes-counted -sizes "$before" -sizes-after "$after" < "$WORK/$label.ndjson" \
       | tee "$WORK/$label.out"
   fi
   local code="${PIPESTATUS[0]}"
@@ -201,12 +212,27 @@ docker inspect "$C" >/dev/null 2>&1 || { echo "  container '$C' is not running";
 
 wal=$(psqlt -c "SHOW wal_level" 2>/dev/null)
 [ "$wal" = "logical" ] || { echo "  wal_level is '$wal', needs 'logical'"; exit 1; }
+
+# The connector connects over TCP, so find the port the container publishes.
+# Discovered rather than configured: the demo's argument is a container name,
+# and asking for a DSN as well would be two ways to say the same thing that can
+# disagree.
+port=$(docker port "$C" 5432/tcp 2>/dev/null | head -1 | sed 's/.*://')
+if [ -z "$port" ]; then
+  echo "  container '$C' does not publish port 5432, so the connector cannot reach it."
+  echo "  the demo streams through the replication protocol, which needs a TCP connection."
+  exit 1
+fi
+pw=$(docker inspect "$C" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+     sed -n 's/^POSTGRES_PASSWORD=//p' | head -1)
+STREAM_DSN="postgres://$U:${pw:-postgres}@127.0.0.1:$port/$DB?sslmode=disable"
+dim "  connector will stream from 127.0.0.1:$port"
 dim "  $C · $DB · wal_level=$wal"
 
 # Prebuilt, deliberately: `go run` returns its own exit code rather than the
 # program's, which turns a finding into an indistinguishable error.
 go build -o "$WORK/quell" ./cmd/quell || exit 1
-go build -o "$WORK/quell-capture" ./cmd/quell-capture || exit 1
+go build -o "$WORK/quell-stream" ./cmd/quell-stream || exit 1
 if [ -n "$VIA" ]; then
   go build -o "$WORK/quell-publish" ./cmd/quell-publish || exit 1
 fi
@@ -247,8 +273,10 @@ dim "
   about to watch every committed transaction on it, through the same logical
   replication a read replica uses. Nothing is installed on the database."
 
-psqlt -c "SELECT pg_create_logical_replication_slot('$SLOT','test_decoding')" >/dev/null
-dim "  replication slot '$SLOT' created — Quell is now watching"
+# A PUBLICATION AND A PGOUTPUT SLOT, which is what a deployment creates.
+psql -c "CREATE PUBLICATION $PUB FOR ALL TABLES" >/dev/null 2>&1
+psqlt -c "SELECT pg_create_logical_replication_slot('$SLOT','pgoutput')" >/dev/null
+dim "  publication '$PUB' and pgoutput slot '$SLOT' created — Quell is now watching"
 
 pause
 

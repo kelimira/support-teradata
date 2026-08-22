@@ -92,9 +92,15 @@ demo.
 ## What to say
 
 **Beat 1.** *"An ordinary application schema. Quell watches every committed
-transaction through the same logical replication a read replica uses — nothing
-is installed on the database, and it cannot slow anything down or block a
-write."*
+transaction through the same logical replication a read replica uses — a
+publication and a `pgoutput` slot, which is exactly what you would create for a
+read replica. Nothing is installed on the database, and it cannot slow anything
+down or block a write."*
+
+The demo creates the publication and slot in front of you, and drops them at the
+end. It never creates a slot you did not watch it create: a slot holds
+write-ahead log on your primary, so leaving one behind is the failure mode that
+gets a tool uninstalled.
 
 **Beat 2.** Let it run, then:
 

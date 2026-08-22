@@ -8,7 +8,7 @@ transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
 > **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 20 packages,
-> 24 corpus scenarios and 7 commands exist, and the connector streams from a live
+> 24 corpus scenarios and 8 commands exist, and the connector streams from a live
 > PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,
 > and a slot-retention valve that fires: the first two hold — against a ledger
 > that now survives the process, which is what they were previously being
@@ -144,6 +144,7 @@ See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and [`docs/design/features.md
 | [`docs/design/integration.md`](docs/design/integration.md) | How Quell runs inside the dbwatch platform: the event bus, signals not verdicts, and what was verified about the bus rather than assumed. |
 | [`docs/DEMO.md`](docs/DEMO.md) | Running the demo: the commands, what to say at each beat, and what to do when something breaks. |
 | [`internal/bus`](internal/bus) | The wire format shared with the dbwatch platform: one committed transaction encoded as row events, and reassembled only when it arrives whole. |
+| [`cmd/quell-stream`](cmd/quell-stream) | The connector: committed transactions from a live PostgreSQL, decoded with `pgoutput`, accepted into the ledger, and only then acknowledged. |
 | [`internal/supervisor`](internal/supervisor) | Keeps a source running across the failures a database hands out routinely: one restart used to end monitoring permanently, while the abandoned slot filled the customer's disk. |
 | [`internal/source/dbwatch`](internal/source/dbwatch) | Reading committed transactions from the platform's event bus, which is what makes Quell indifferent to the database engine. |
 | [`CLAUDE.md`](CLAUDE.md) | Working agreement: invariants, definition of done, conventions. |

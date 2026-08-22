@@ -1,0 +1,241 @@
+// Command quell-stream reads committed transactions from a live PostgreSQL and
+// writes them as evidence.
+//
+// THIS IS THE CONNECTOR. cmd/quell-capture says of itself "MEASUREMENT
+// INSTRUMENT, NOT THE CONNECTOR" -- it parses recorded `test_decoding` text,
+// which is a text format that cannot distinguish an absent column from a NULL
+// one and which the demo was using as its source of evidence. This uses
+// internal/replication and internal/pgoutput: the binary protocol, the
+// relation's own key flags, and the three-state contract intact.
+//
+// docs/design/integration.md §12 draws a CDC connector layer feeding the rest
+// of the system. Until this existed the drawn box was occupied by a measurement
+// instrument, and the difference is not cosmetic: §12.5.1 measured a text
+// decoder keeping one column of four on an ordinary table.
+//
+// # It never creates or drops a slot
+//
+// A slot is what holds write-ahead log on the server, so creating one is an
+// operational act with a disk-space consequence and dropping one destroys the
+// client's place in the stream. Both belong to whoever runs the database.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/kelimira/quell/internal/evidence"
+	"github.com/kelimira/quell/internal/ledger"
+	"github.com/kelimira/quell/internal/pgoutput"
+	"github.com/kelimira/quell/internal/pipeline"
+	"github.com/kelimira/quell/internal/replication"
+	"github.com/kelimira/quell/internal/source"
+)
+
+func main() {
+	dsn := flag.String("dsn", os.Getenv("QUELL_PG_DSN"), "PostgreSQL connection string; defaults to $QUELL_PG_DSN")
+	slot := flag.String("slot", "", "an existing logical replication slot using the pgoutput plugin")
+	publication := flag.String("publication", "", "the publication whose tables are streamed")
+	sourceID := flag.String("source", "quell", "source id to stamp on the evidence")
+	lineage := flag.String("lineage", "1", "lineage to stamp on the evidence")
+	out := flag.String("out", "-", `write NDJSON here; "-" means stdout`)
+	idle := flag.Duration("idle", 2*time.Second, "stop once the stream has been quiet this long")
+	ledgerPath := flag.String("ledger", "",
+		"durable ledger to accept evidence into before acknowledging the replication position")
+	quiet := flag.Bool("quiet", false, "stream without reporting progress")
+	flag.Parse()
+
+	switch {
+	case *dsn == "":
+		fail("no -dsn and no QUELL_PG_DSN")
+	case *slot == "":
+		fail("-slot is required; this command never creates one, because a slot holds write-ahead log on the server")
+	case *publication == "":
+		fail("-publication is required")
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	conn, err := replication.Connect(ctx, replication.Options{
+		ConnString:  *dsn,
+		Slot:        *slot,
+		Publication: *publication,
+	})
+	if err != nil {
+		fail("connecting: %v", err)
+	}
+	defer conn.Close()
+
+	if *ledgerPath == "" {
+		fail("-ledger is required; a source may only acknowledge a position whose " +
+			"evidence is durably accepted, and without a ledger there is nowhere to accept it")
+	}
+	led, err := ledger.OpenFile(*ledgerPath)
+	if err != nil {
+		fail("%v", err)
+	}
+	defer led.Close()
+
+	envelopes, err := stream(ctx, pgoutput.NewSource(*sourceID, *lineage, conn), led, *idle)
+	if err != nil {
+		fail("%v", err)
+	}
+	if len(envelopes) == 0 {
+		// The same rule the rest of the tree follows: an empty file looks like
+		// evidence and is not, and a verdict over nothing is not a verdict.
+		fail("the stream carried no committed transactions")
+	}
+
+	w := os.Stdout
+	if *out != "-" {
+		f, err := os.Create(*out)
+		if err != nil {
+			fail("creating %s: %v", *out, err)
+		}
+		defer f.Close()
+		w = f
+	}
+	if err := evidence.WriteNDJSON(w, envelopes); err != nil {
+		fail("writing evidence: %v", err)
+	}
+
+	if !*quiet {
+		changes := 0
+		for _, e := range envelopes {
+			changes += len(e.Changes)
+		}
+		fmt.Fprintf(os.Stderr, "streamed %d committed transaction(s), %d row change(s), decoded with pgoutput\n",
+			len(envelopes), changes)
+	}
+}
+
+// stream runs the pipeline over the live source and returns this window's
+// evidence, read back from the ledger.
+//
+// THE PIPELINE RATHER THAN A DRAIN LOOP, and that is what makes the slot
+// advance. A first version read envelopes and wrote them to a file, never
+// acknowledging anything -- so the replication slot never moved and every
+// capture replayed the whole stream from the beginning. In the demo that meant
+// beat 3 re-observed beat 2's 287 transactions and dropped its finding from
+// HIGH to MEDIUM.
+//
+// Acknowledging is what advances the slot, and the rule for acknowledging is
+// the pipeline's whole reason to exist: never past what the ledger durably
+// holds. Hand-rolling that here would be reimplementing the one piece of this
+// system that has a fault matrix.
+func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time.Duration) ([]evidence.Envelope, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// The wrapper must carry the acknowledgement through, or the slot never
+	// moves. Checked here rather than assumed: embedding a source.Source gives
+	// this type the Source methods and NOT Checkpointer, so the pipeline's type
+	// assertion quietly fails and nothing is ever acknowledged. Measured before
+	// this check existed -- every capture replayed the whole stream from the
+	// beginning, and the demo's beat 3 re-observed beat 2's 287 transactions.
+	ack, ok := src.(source.Checkpointer)
+	if !ok {
+		return nil, fmt.Errorf("this source cannot acknowledge, so the replication slot " +
+			"would never advance and every capture would replay the whole stream")
+	}
+	watched := &idleSource{Source: src, ack: ack, idle: idle, cancel: cancel}
+	if err := pipeline.New(watched, led).Run(ctx); err != nil {
+		if !errors.Is(err, source.ErrEndOfStream) && ctx.Err() == nil {
+			return nil, fmt.Errorf("streaming: %w", err)
+		}
+	}
+
+	// This window, read back from the record it was accepted into.
+	var out []evidence.Envelope
+	for _, id := range watched.accepted {
+		env, ok, err := led.Get(context.Background(), id)
+		if err != nil {
+			return nil, fmt.Errorf("reading the ledger back: %w", err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("the ledger accepted %s and does not hold it", id)
+		}
+		out = append(out, env)
+	}
+	return out, nil
+}
+
+// idleSource ends the stream once it has been quiet, and remembers what passed
+// through so the caller can ask the ledger for exactly this window.
+//
+// A live source never ends by itself, which is correct for a running deployment
+// and wrong for a command that has to finish. The pipeline stops when the
+// envelope channel closes, so closing it on silence is how a one-shot capture
+// ends without pretending the database is finished.
+type idleSource struct {
+	source.Source
+	ack    source.Checkpointer
+	idle   time.Duration
+	cancel context.CancelFunc
+
+	accepted []string
+}
+
+// Acknowledge forwards to the source underneath, which is what advances the
+// replication slot. Embedding source.Source alone would have satisfied the
+// Source interface and silently dropped this.
+func (s *idleSource) Acknowledge(ctx context.Context, pos evidence.Position) error {
+	return s.ack.Acknowledge(ctx, pos)
+}
+
+func (s *idleSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-chan error) {
+	in, errs := s.Source.Envelopes(ctx)
+	out := make(chan evidence.Envelope)
+
+	go func() {
+		defer close(out)
+		timer := time.NewTimer(s.idle)
+		defer timer.Stop()
+
+		for {
+			select {
+			case env, ok := <-in:
+				if !ok {
+					return
+				}
+				s.accepted = append(s.accepted, env.LogicalID())
+				select {
+				case out <- env:
+				case <-ctx.Done():
+					return
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(s.idle)
+
+			case <-timer.C:
+				// Quiet long enough. Cancelling stops the transport too, so the
+				// connection is not left waiting on a server that has nothing
+				// to say.
+				s.cancel()
+				return
+
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	return out, errs
+}
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "quell-stream: "+format+"\n", args...)
+	os.Exit(1)
+}
