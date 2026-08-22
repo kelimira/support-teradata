@@ -47,6 +47,31 @@ of them were checked rather than assumed — what was verified and how.
                               └──────────────────────────────────────┘
 ```
 
+### 12.0 What the demo actually runs
+
+The diagram is not aspirational. `scripts/demo.sh` runs it, and
+`scripts/demo-validate.sh` checks that it did:
+
+| box | what runs it |
+|---|---|
+| CDC connector layer | `cmd/quell-stream` — `internal/replication` + `internal/pgoutput`, a publication and a `pgoutput` slot |
+| event bus | `internal/bus` — Redis Streams with `--via`, the file directly without it |
+| `internal/source/dbwatch` | the bus consumer, reassembling transactions from row events |
+| ledger | `internal/ledger.OpenFile` — appended and fsynced before any position is acknowledged |
+| enrich → features → rules | `cmd/quell`, judging what the ledger holds |
+| Signal → incident view | `cmd/quell-ui`, serving dbwatch's own dashboard |
+
+**Two ledgers in the bus topology, for two reasons.** The connector keeps one
+because it ACKNOWLEDGES, and a source may never acknowledge a position whose
+evidence is not durably accepted. Quell keeps one because it JUDGES, and a
+finding computed from a buffer says "this is what I saw" where one computed from
+the record says "this is what is on file". They are different claims by
+different components, not one record written twice.
+
+The boxes still unbuilt are the platform's own — Behavioral Profiler, Storage,
+Scoring Engine, Incident Manager — and `cmd/quell-ui` stands in for the last two
+by answering the dashboard's endpoints directly.
+
 ### 12.1 Why the bus rather than the database
 
 Quell could read PostgreSQL directly — it has a binary `pgoutput` decoder that is

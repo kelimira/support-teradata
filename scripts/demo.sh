@@ -47,6 +47,11 @@ WORK="$(mktemp -d)"
 # one computed from the ledger says "this is what is on the record" -- which is
 # the sentence a recovery conversation actually needs.
 LEDGER="$WORK/evidence.ndjson"
+
+# The consumer's own record, used only with --via. In the bus topology the
+# connector and Quell are different components and each keeps what it is
+# responsible for.
+CONSUMER_LEDGER="$WORK/consumer-evidence.ndjson"
 SLOT="quell_demo_$$"
 PUB="quell_demo_pub_$$"
 
@@ -166,7 +171,14 @@ verdict() {
   fi
 
   if [ ${#read_from[@]} -gt 0 ]; then
-    "$WORK/quell" -source "demo" "${read_from[@]}" -sizes-counted -sizes "$before" -sizes-after "$after" \
+    # A LEDGER ON THE CONSUMER SIDE, which is where the diagram puts it in this
+    # topology. §12 draws the bus feeding Quell, and Quell keeping the record it
+    # judges from. The connector keeps its own because it ACKNOWLEDGES, and the
+    # rule for acknowledging is that the evidence is durably accepted first --
+    # so in the bus topology there are two records for two reasons, not one
+    # record in two places.
+    "$WORK/quell" -source "demo" "${read_from[@]}" -ledger "$CONSUMER_LEDGER" \
+      -sizes-counted -sizes "$before" -sizes-after "$after" \
       | tee "$WORK/$label.out"
   else
     "$WORK/quell" -source "demo" -sizes-counted -sizes "$before" -sizes-after "$after" < "$WORK/$label.ndjson" \
