@@ -254,11 +254,18 @@ func ransomNote() Scenario {
 				tx.Delete("public", "customers", PrefixKeys(1, scaled(3200)))
 			})
 			b.Tx("2026-08-19T09:12:53.402000Z", func(tx *Tx) {
-				tx.Insert("public", "recover_your_data", map[string]string{
-					"id":              "1",
-					"warning":         ransomNoteText,
-					"bitcoin_address": "1QuellTestAddrDoNotSendFundsXXXXX",
-					"email":           "recover@example.invalid",
+				// InsertNullable, and the null is not decoration. The corpus
+				// held 67,276 columns and not one SQL NULL (#118), so the
+				// three-state contract -- absent, nil, value -- was asserted
+				// everywhere and exercised nowhere. A ransom note with no
+				// contact address is also just what half of them look like.
+				note, addr := ransomNoteText, "1QuellTestAddrDoNotSendFundsXXXXX"
+				id := "1"
+				tx.InsertNullable("public", "recover_your_data", map[string]*string{
+					"id":              &id,
+					"warning":         &note,
+					"bitcoin_address": &addr,
+					"email":           nil,
 				})
 			})
 			return b

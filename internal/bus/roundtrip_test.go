@@ -171,13 +171,19 @@ func TestThreeStateSurvives(t *testing.T) {
 		}
 	}
 
-	// The corpus contributes NOTHING to the null half of this guarantee: it
-	// contains no SQL NULL in any old, new or key column -- 67,276 of them
-	// examined, every null in the files being an actor field. That is issue
-	// #118, and it is why TestNullAndAbsentStayDistinct below constructs a case
-	// rather than trusting the recorded ones. Said out loud here so a reader
-	// does not take this test for evidence it cannot supply.
-	t.Logf("%d columns examined; %d NULL-valued (see #118: the corpus has none)", absents, nulls)
+	// The corpus now carries SQL NULL, and this test is evidence again.
+	//
+	// It did not: 67,276 columns and not one null, every null in the files being
+	// an actor field (#118). A mutation collapsing nil into absent passed the
+	// entire 1,561-transaction round-trip and was caught only by the constructed
+	// case below. Since the corpus grew null-bearing changes the same mutation
+	// fails HERE too, which is what closing that gap was for.
+	if nulls == 0 {
+		t.Errorf("%d columns examined and not one SQL NULL. The corpus lost its "+
+			"null-bearing changes, and this test is back to asserting nothing "+
+			"about the distinction it exists to protect (#118)", absents)
+	}
+	t.Logf("%d columns examined; %d NULL-valued", absents, nulls)
 }
 
 // TestNullAndAbsentStayDistinct is the guarantee the wire format exists to keep.

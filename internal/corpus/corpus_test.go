@@ -193,3 +193,69 @@ func TestCorpusFilesAreValidEvidence(t *testing.T) {
 	}
 	t.Logf("validated %d envelopes across the corpus", checked)
 }
+
+// THE CORPUS MUST CONTAIN SQL NULL, and this test is the reason it does.
+//
+// It contained none: 67,276 columns across every scenario and not one null
+// (#118). The three-state contract -- absent, nil, value -- is the stated
+// reason Quell's binary decoder beats a text one, and it is asserted in the
+// evidence model, the bus wire format and two design documents. Nothing
+// exercised it.
+//
+// That is not a coverage gap in the abstract. Mutating the bus encoder to
+// collapse nil into absent was caught ONLY by a constructed case; the full
+// 1,561-transaction byte-for-byte corpus round-trip passed the mutant.
+//
+// A count rather than a boolean, because "at least one" is satisfied by an
+// accident and would not notice the corpus regenerating without them.
+func TestTheCorpusExercisesSQLNull(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join(corpusDir, "*.ndjson"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no corpus files (%v); this check would be vacuous", err)
+	}
+	var envs []evidence.Envelope
+	for _, path := range paths {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("open %s: %v", path, err)
+		}
+		got, err := evidence.ReadNDJSON(f)
+		f.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		envs = append(envs, got...)
+	}
+
+	columns, nulls := 0, 0
+	byScenario := map[string]int{}
+	for _, e := range envs {
+		for _, c := range e.Changes {
+			for _, m := range []map[string]*string{c.Key, c.Old, c.New} {
+				for _, v := range m {
+					columns++
+					if v == nil {
+						nulls++
+						byScenario[e.SourceID]++
+					}
+				}
+			}
+		}
+	}
+
+	if columns == 0 {
+		t.Fatal("no columns examined, so this check asserts nothing")
+	}
+	if nulls == 0 {
+		t.Fatalf("the corpus holds %d columns in key/old/new and not one SQL NULL. "+
+			"The three-state contract is asserted everywhere and exercised nowhere, "+
+			"and a mutation collapsing nil into absent passes the whole corpus (#118)",
+			columns)
+	}
+	if len(byScenario) < 2 {
+		t.Errorf("SQL NULL appears in only %d scenario(s): %v. One is an accident; "+
+			"the benign and malicious halves both need it, or a regression in either "+
+			"is invisible", len(byScenario), byScenario)
+	}
+	t.Logf("%d SQL NULL(s) across %d scenarios, of %d columns", nulls, len(byScenario), columns)
+}

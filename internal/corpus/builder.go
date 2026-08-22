@@ -179,6 +179,57 @@ func (t *Tx) Insert(schema, table string, row map[string]string) {
 	})
 }
 
+// InsertNullable adds a row that may hold SQL NULLs.
+//
+// Insert takes map[string]string and therefore CANNOT EXPRESS A NULL, which is
+// why the corpus contained none: 67,276 columns across every scenario and not
+// one of them null (#118). The three-state contract -- absent, nil, value -- is
+// the stated reason a binary decoder beats a text one, and the corpus could not
+// exhibit the distinction it rests on. A mutation collapsing nil into absent
+// passed the entire 1,561-transaction round-trip.
+//
+// A nil value here is SQL NULL. Omitting a column entirely is the third state
+// and means it was not captured.
+func (t *Tx) InsertNullable(schema, table string, row map[string]*string) {
+	values := make(map[string]*string, len(row))
+	for k, v := range row {
+		if v == nil {
+			values[k] = nil
+			continue
+		}
+		value := *v
+		values[k] = &value
+	}
+	key := ""
+	if id, ok := row["id"]; ok && id != nil {
+		key = *id
+	}
+	k := key
+	t.add(evidence.Change{
+		Operation: evidence.OpInsert, Schema: schema, Table: table,
+		Key: map[string]*string{"id": &k},
+		New: values,
+	})
+}
+
+// UpdateToNull sets a column to SQL NULL, which is what anonymising a record
+// looks like on the wire: the row survives and a value is gone.
+//
+// The key column is never null. A NULL key identifies nothing -- WHERE id IS
+// NULL is exactly as useless as no key at all -- and internal/pgoutput refuses
+// to emit one, so a fixture containing one would describe a stream the live
+// path cannot produce.
+func (t *Tx) UpdateToNull(schema, table string, keys []string, column string) {
+	for _, k := range keys {
+		key := k
+		t.add(evidence.Change{
+			Operation: evidence.OpUpdate, Schema: schema, Table: table,
+			Key: map[string]*string{"id": &key},
+			New: map[string]*string{"id": &key, column: nil},
+		})
+	}
+}
+
 // Update rewrites a column. Old values are supplied only when the scenario is
 // explicitly about a table configured to publish them.
 func (t *Tx) Update(schema, table string, keys []string, column, value string) {

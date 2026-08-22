@@ -478,6 +478,12 @@ func migrationBackfill() Scenario {
 				at += 7
 				b.Tx(clockAt("2026-08-14T23:12:00.000000Z", at), func(tx *Tx) {
 					tx.Update("identity", "users", keys, "password_algo", "argon2id")
+					// Every tenth batch also clears a column it could not
+					// determine, which is the ordinary shape of a backfill and
+					// the only SQL NULL the benign corpus contains (#118).
+					if at%70 == 0 {
+						tx.UpdateToNull("identity", "users", keys, "legacy_hash")
+					}
 				})
 			}
 			return b

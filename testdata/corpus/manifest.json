@@ -102,11 +102,11 @@
       "description": "One-off password-hash migration: 412,000 rows updated in batches of 10,000, no deletions at all",
       "file": "ben-13-migration-backfill.ndjson",
       "envelopes": 42,
-      "changes": 4120,
+      "changes": 4520,
       "tables_before": {
         "identity.users": 4120
       },
-      "hash": "sha256:bb3e3a2418a55307a7a73f3b6f6db09cc44196bfc84edecb4cae2754509ba99b"
+      "hash": "sha256:6a74780329b47bd1e1e0befb04183ecf94aa217abb5afc73382b020f8e9b4eb0"
     },
     {
       "scenario_id": "ben-14-test-data-reseed",
@@ -218,7 +218,7 @@
         "public.orders": 97,
         "public.payments": 41
       },
-      "hash": "sha256:32c74e7cf3b413a93413ec97c6544e420b23ad38c422b99cda05861bd202d202"
+      "hash": "sha256:3c19913f6ba206804270ce676cd33700c898c89e735b7b487f8df8bcf42850db"
     },
     {
       "scenario_id": "mal-06-evasion-shaped-like-a-purge",
@@ -619,5 +619,5 @@
       }
     }
   ],
-  "content_hash": "sha256:37d595c7584a444a541584da89a8d5fd4616bb7b412b2db271459a2ab9c3ce84"
+  "content_hash": "sha256:0fe6d1a4cc7711ef905be95a27d867291ca65626719a513b96a1011d941b2455"
 }

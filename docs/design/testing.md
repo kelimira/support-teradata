@@ -91,6 +91,29 @@ each withheld for a different and legitimate reason:
 | `proportion` | not computable | no destroyed relation had a known size; a capture carries no catalog |
 | `destructive_share` | **vacuous** | the corpus spans the whole 0..1 domain |
 
+**The corpus now exercises SQL NULL, and until recently it did not.**
+
+67,276 columns across every scenario in `key`, `old` and `new`, and not one of
+them null. Every null in the files was an `actor` field. So the three-state
+contract — absent, nil, value — which is the stated reason a binary decoder
+beats a text one, was asserted in the evidence model, in the bus wire format and
+in two design documents, and exercised nowhere.
+
+That was not abstract. Mutating the bus encoder to collapse nil into absent was
+caught **only** by a constructed case; the full 1,561-transaction byte-for-byte
+corpus round-trip passed the mutant.
+
+The cause was one signature: `Tx.Insert` took `map[string]string` and could not
+express a null even if a scenario had wanted one. `InsertNullable` and
+`UpdateToNull` can, and two scenarios now use them — a migration backfill that
+clears a column it could not determine, and a ransom note with no contact
+address. 401 nulls across the two halves of the corpus, and the same mutation
+now fails three tests including the corpus round-trip.
+
+A key column is never null, deliberately: a null key identifies nothing, and
+`internal/pgoutput` refuses to emit one, so a fixture containing one would
+describe a stream the live path cannot produce.
+
 **`refill_ratio` is now 0 across the entire corpus, and that is a finding rather
 than a formatting change.**
 
