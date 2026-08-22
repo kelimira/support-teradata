@@ -116,7 +116,7 @@ directories a reader cannot `cd` into is worse than no table.
 | `internal/retention` | What a replication slot is holding, and whether that is safe. Observes; never acts | Yes |
 | `internal/enrich` | Comparing a window against what came before it | No |
 | `internal/rules` | The decision stage: findings, suppression, gaps, verdict identity | No |
-| `internal/source/dbwatch` | Subscribes to the dbwatch event bus and groups events into transactions — **does not exist yet**; the planned third `Source`. See [`design/integration.md`](design/integration.md) | No — the bus is already engine-neutral |
+| `internal/source/dbwatch` | Subscribes to the dbwatch event bus and groups events into transactions — the third `Source`. See [`design/integration.md`](design/integration.md) | No — the bus is already engine-neutral |
 | `internal/source/mysql` | Binlog decoder — **does not exist**, and is unlikely to: MySQL reaches Quell through the dbwatch bus instead | Yes |
 | `cmd/quell-replay` | Replays a fixture file or directory, prints canonical JSON | No |
 | `testdata/envelopes` | Golden structural fixtures, generated | No |
@@ -157,6 +157,16 @@ a change to the envelope or the ledger, the contract is wrong. Every roadmap ite
 
 Both ride a single read-only SQL connection. Neither installs anything on the
 database host, which is what preserves the agentless story the product depends on.
+
+That connection is `cmd/quell-sizes`, and it is a SEPARATE COMMAND rather than a
+flag on `cmd/quell` for a reason worth keeping: the decision path holds no
+database connection, so the same NDJSON in gives the same finding out, and a
+finding stays defensible months later. Sampling is the one job that must consult
+the outside world, so it happens out here and leaves behind an ordinary file that
+replays.
+
+For a long time this section described a connection that did not exist — the CLI
+took sizes as *input* and nothing in the tree produced them (issue #103).
 
 | Side input | Source | Answers | Failure mode |
 |---|---|---|---|

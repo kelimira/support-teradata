@@ -18,6 +18,7 @@ test-results/
 # .gitignore only helps the person who has not already staged the file.
 /quell
 /quell-publish
+/quell-sizes
 /quell-capture
 /quell-replay
 /quell-separation

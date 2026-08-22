@@ -8,7 +8,7 @@ transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
 > **Status:** M1 met, M2 partly met, M3 mostly built. 19 packages, 24 corpus
-> scenarios and 6 commands exist, and the connector now streams from a live
+> scenarios and 7 commands exist, and the connector now streams from a live
 > PostgreSQL. The coverage gap the scope rests on is measured rather than assumed
 > (§1.1.1 of the design).
 >
