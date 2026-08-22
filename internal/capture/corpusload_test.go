@@ -53,10 +53,16 @@ func TestThePublishedCorpusRangesHold(t *testing.T) {
 	want := map[string]capture.Range{
 		"destructive_share": {Min: 0, Max: 1, Scenarios: 24, Inadmissible: 0},
 		"modal_share":       {Min: 0.111, Max: 1, Scenarios: 21, Inadmissible: 3},
-		"refill_ratio":      {Min: 0, Max: 1, Scenarios: 18, Inadmissible: 6},
-		"proportion":        {Min: 0.008, Max: 1, Scenarios: 21, Inadmissible: 3},
-		"prefix_extent":     {Min: 0.002, Max: 0.92, Scenarios: 6, Inadmissible: 18},
-		"key_density":       {Min: 0.115, Max: 1, Scenarios: 6, Inadmissible: 18},
+		// 0..0 since #65, and the zero is the point rather than a rounding of
+		// something. refill_ratio counts IDENTITIES now -- which rows left and
+		// which came back -- and no corpus scenario returns a row it deleted, so
+		// the discriminator fires on nothing the corpus contains. It can only
+		// fail to suppress. See docs/design/testing.md; the positive case is
+		// missing from the corpus and is filed.
+		"refill_ratio":  {Min: 0, Max: 0, Scenarios: 18, Inadmissible: 6},
+		"proportion":    {Min: 0.008, Max: 1, Scenarios: 21, Inadmissible: 3},
+		"prefix_extent": {Min: 0.002, Max: 0.92, Scenarios: 6, Inadmissible: 18},
+		"key_density":   {Min: 0.115, Max: 1, Scenarios: 6, Inadmissible: 18},
 	}
 	got := capture.Ranges(sets)
 	if len(got) != len(want) {

@@ -317,6 +317,25 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	destroyedYet := map[string]bool{}
 	insertedAfterDestruction := map[string]int{}
 
+	// Refill is measured by IDENTITY, not by counting rows.
+	//
+	// deletedKeys is what left; refilledKeys is the subset of it that came back.
+	// Counting inserts instead answers a different question -- "did anything at
+	// all get inserted here afterwards" -- and a destroyed relation on a
+	// database that is still taking orders answers yes. Measured on
+	// mix-02-gradual-onset: 383 rows deleted from keys 1-3342, 357 rows
+	// inserted at keys 500000-500478, ratio 0.932, and a 95.8% destruction
+	// SUPPRESSED as a reload. Not one deleted key came back. An attacker
+	// deleting during business hours got suppression for free, from traffic
+	// they neither controlled nor needed to generate.
+	deletedKeys := map[string]map[string]struct{}{}
+	refilledKeys := map[string]map[string]struct{}{}
+
+	// The key columns each relation was seen deleted by, so an INSERT that
+	// carries no key of its own can still be identified by projecting its row
+	// onto them.
+	keyColumns := map[string][]string{}
+
 	// Key extremes, per relation, so extent is measured against the relation's
 	// own key space rather than a global one.
 	minKey := map[string]int64{}
@@ -349,11 +368,34 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 				destructiveHere++
 				deletedPerRelation[rel]++
 				destroyedYet[rel] = true
+				if id, ok := identify(c.Key); ok {
+					if deletedKeys[rel] == nil {
+						deletedKeys[rel] = map[string]struct{}{}
+					}
+					deletedKeys[rel][id] = struct{}{}
+					if _, seen := keyColumns[rel]; !seen {
+						keyColumns[rel] = columnsOf(c.Key)
+					}
+				}
 			case evidence.OpInsert:
 				s.Inserts++
 				insertedPerRelation[rel]++
 				if destroyedYet[rel] {
 					insertedAfterDestruction[rel]++
+
+					// Only an insert of a key that was actually deleted counts
+					// as refilling it. An insert we cannot identify counts as
+					// nothing, which is the safe direction: refill SUPPRESSES a
+					// finding, so unidentifiable evidence must never buy
+					// suppression.
+					if id, ok := insertIdentity(c, keyColumns[rel]); ok {
+						if _, wasDeleted := deletedKeys[rel][id]; wasDeleted {
+							if refilledKeys[rel] == nil {
+								refilledKeys[rel] = map[string]struct{}{}
+							}
+							refilledKeys[rel][id] = struct{}{}
+						}
+					}
 				}
 			case evidence.OpUpdate:
 				s.Updates++
@@ -413,7 +455,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		}
 	}
 	s.CompositeKeys = len(sawComposite) > 0
-	s.RefillRatio = refill(deletedPerRelation, insertedAfterDestruction)
+	s.RefillRatio = refill(deletedKeys, refilledKeys)
 	s.RefillAfterTruncate = refillAfterTruncate(truncatedPerRelation, insertedAfterDestruction)
 
 	for rel := range deletedPerRelation {
@@ -425,7 +467,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		}
 	}
 	sort.Strings(s.DestroyedRelations)
-	s.UnrefilledRelations = unrefilled(deletedPerRelation, truncatedPerRelation, insertedAfterDestruction)
+	s.UnrefilledRelations = unrefilled(deletedKeys, truncatedPerRelation, refilledKeys, insertedAfterDestruction)
 
 	unrefilledSet := map[string]bool{}
 	for _, rel := range s.UnrefilledRelations {
@@ -643,13 +685,13 @@ func aggregateKeyShape(destroyed []RelationDestruction) (rel string, extent, den
 // 96.7% of a table, 165 rows of ordinary business traffic prepended two hours
 // earlier moved the ratio from 0.621 to 0.905 and flipped a graded true positive
 // to suppressed.
-func refill(deleted, insertedAfterFirstDelete map[string]int) float64 {
+func refill(deleted, refilled map[string]map[string]struct{}) float64 {
 	lowest := -1.0
-	for rel, d := range deleted {
-		if d == 0 {
+	for rel, keys := range deleted {
+		if len(keys) == 0 {
 			continue
 		}
-		r := float64(insertedAfterFirstDelete[rel]) / float64(d)
+		r := float64(len(refilled[rel])) / float64(len(keys))
 		if lowest < 0 || r < lowest {
 			lowest = r
 		}
@@ -660,19 +702,82 @@ func refill(deleted, insertedAfterFirstDelete map[string]int) float64 {
 	return round(lowest)
 }
 
+// identify renders a key as one comparable string.
+//
+// Sorted by column, so a composite key compares equal however the producer
+// ordered it, and NUL-separated so that {a:"x", b:"y"} and {a:"x\x00b=y"} are
+// not the same string. A nil value is SQL NULL and is distinct from the empty
+// string: the three-state contract holds here too, and a key that collapsed
+// them would match rows that are not the same row.
+func identify(key map[string]*string) (string, bool) {
+	if len(key) == 0 {
+		return "", false
+	}
+	cols := columnsOf(key)
+	var b strings.Builder
+	for _, col := range cols {
+		b.WriteString(col)
+		b.WriteByte(0)
+		if v := key[col]; v == nil {
+			b.WriteString("\x01NULL")
+		} else {
+			b.WriteString(*v)
+		}
+		b.WriteByte(0)
+	}
+	return b.String(), true
+}
+
+func columnsOf(key map[string]*string) []string {
+	cols := make([]string, 0, len(key))
+	for col := range key {
+		cols = append(cols, col)
+	}
+	sort.Strings(cols)
+	return cols
+}
+
+// insertIdentity works out which row an INSERT put back.
+//
+// An insert may carry its own key, and if it does that is the answer. When it
+// does not -- the evidence contract requires a key for UPDATE and DELETE, not
+// for INSERT -- the row is projected onto the columns this relation was seen
+// deleted by. If any of those columns is missing from the row, the insert is
+// UNIDENTIFIABLE and reports so, because refill suppresses a finding and a
+// guess must never buy suppression.
+func insertIdentity(c evidence.Change, keyCols []string) (string, bool) {
+	if id, ok := identify(c.Key); ok {
+		return id, true
+	}
+	if len(keyCols) == 0 || len(c.New) == 0 {
+		return "", false
+	}
+	projected := make(map[string]*string, len(keyCols))
+	for _, col := range keyCols {
+		v, present := c.New[col]
+		if !present {
+			return "", false
+		}
+		projected[col] = v
+	}
+	return identify(projected)
+}
+
 // unrefilled names the destroyed relations that were NOT meaningfully repopulated.
 //
 // This is what a suppressor must consult. A window-level boolean or average says
 // nothing about WHICH relations were explained, and a discriminator that vetoes a
 // finding without knowing that is defeated by one INSERT into any table at all.
-func unrefilled(deleted map[string]int, truncated map[string]bool, insertedAfter map[string]int) []string {
+func unrefilled(deleted map[string]map[string]struct{}, truncated map[string]bool, refilled map[string]map[string]struct{}, insertedAfter map[string]int) []string {
 	var out []string
-	for rel, d := range deleted {
-		if d == 0 {
+	for rel, keys := range deleted {
+		if len(keys) == 0 {
 			continue
 		}
-		// Same bar as the refill discriminator uses to call something a reload.
-		if float64(insertedAfter[rel])/float64(d) < refillIsAReload {
+		// Same bar as the refill discriminator uses to call something a reload,
+		// and the same measure: which identities came back, not how many rows
+		// arrived afterwards.
+		if float64(len(refilled[rel]))/float64(len(keys)) < refillIsAReload {
 			out = append(out, rel)
 		}
 	}

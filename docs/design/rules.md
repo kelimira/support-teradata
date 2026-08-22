@@ -87,15 +87,42 @@ corpus via `make rules`. Two discriminators ship, per the design's own YAGNI cal
 in §2 — proportion and delete-then-refill.
 
 ```text
-true positives   5
-true negatives  12
-false positives  0
-false negatives  4   mal-02-escalating-blast-radius, mal-03-slow-destruction,
-                     mal-10b-per-relation-sweep, mix-02-gradual-onset
+true positives   6
+true negatives  11
+false positives  1   ben-14-test-data-reseed — accepted, see below
+false negatives  3   mal-02-escalating-blast-radius, mal-03-slow-destruction,
+                     mal-10b-per-relation-sweep
 gaps reported    1   mal-16-partition-drop, correctly
 gaps missed      0
 not gradeable    2   ben-10, mal-10a — undecided by the corpus itself
 ```
+
+**5/12/0 became 6/11/1 in #65, and the trade was taken deliberately.**
+
+`delete-then-refill` divided inserts-after-first-deletion by deletions, so a
+database still taking orders supplied the inserts that suppressed its own
+destruction. On `mix-02-gradual-onset`: 383 rows deleted from keys 1–3342, 357
+rows inserted at keys 500000–500478, **overlap zero**, ratio 0.932, and a 95.8%
+destruction vetoed as a reload. An attacker deleting during business hours got
+suppression for free, from traffic they neither controlled nor generated.
+
+Refill now compares identities — which rows left, and which of those came back —
+and `mix-02` is detected.
+
+The cost is `ben-14-test-data-reseed`, whose suppression came from that same
+row-count coincidence. Walked in order, **684 of its 912 deletions remove rows
+the same window inserted**, a reseed cycling its own data, while the remaining
+25% destroy the original seed. `mix-02` is **0 of 383**. The two are cleanly
+separable and refill is not the measure that separates them, so no threshold on
+it saves `ben-14`.
+
+The gained true positive is a 95.8% destruction on a customer's database. The
+lost true negative is a test-data reseed. **The way back to 12 is a churn
+measure — deleting rows this window created is not destruction of stored data —
+which separates the two completely and deserves its own fitting rather than
+being rushed in beside a bug fix.** Until it lands, the false positive is named
+in `internal/rules/corpus_test.go` rather than counted, so a second one cannot
+hide behind it.
 
 **True negatives rose from 11 to 12, and that is not a detector improvement.**
 `ben-19-purge-mixed-key-shapes` was added to the benign half (#54) and is
@@ -246,8 +273,9 @@ rather than a tuning one:** the verdict is now computed over the destruction
 discriminator has explained contributes its evidence to the record and nothing to
 the verdict.
 
-Re-measured: **0 false positives in the same 20 runs**, with corpus grading
-unchanged at 5/12/0 — twelve true negatives since ben-19-purge-mixed-key-shapes joined the benign half in #54. And the converse is tested — a real deletion sharing a window
+Re-measured: **0 false positives in the same 20 runs**, with corpus grading at
+5/12/0 when that was written. It is 6/11/1 since #65 — see §6.8 for what moved
+and why the trade was accepted. And the converse is tested — a real deletion sharing a window
 with a legitimate reload still fires, because otherwise an attacker would only
 need to trigger an ETL job to go quiet.
 
@@ -316,17 +344,27 @@ among the benign scenarios *the refill discriminator has already removed*, so
 quoting it as the pre-suppression ceiling credited the threshold with work the
 suppressor was doing.
 
-The ablation §8.2 requires, now run: **disabling the refill discriminator takes
-false positives from 0 to 3** — exactly `ben-11`, `ben-12` and `ben-14` — and
-true positives from 5 to **6**. **Three of the twelve true negatives are carried
-entirely by refill**, and none of them by proportion.
+The ablation §8.2 requires, as it stood when refill counted rows: **disabling the
+refill discriminator took false positives from 0 to 3** — exactly `ben-11`,
+`ben-12` and `ben-14` — and true positives from 5 to **6**.
 
-That second number is new and it changes what the ablation says. The refill
-discriminator used to be free: three true negatives at no cost in detection. It
-now **buys three true negatives at the price of one true positive**, because the
-scenario it suppresses is `mix-02-gradual-onset`. A suppressor whose ablation
-recovers a real attack is no longer obviously worth its place, and that trade is
-the decision above, stated as a number.
+That second number is what forced the change. The refill discriminator used to
+look free: three true negatives at no cost in detection. Measured, it **bought
+three true negatives at the price of one true positive**, and the scenario it
+suppressed was `mix-02-gradual-onset` — a real attack.
+
+**Since #65 the ablation says something sharper, and worse.** Refill now compares
+identities, and `refill_ratio` is **0 across the entire corpus**: no scenario
+returns a row it deleted. `ben-11` and `ben-12` are truncate-based and carried by
+`refill_after_truncate`, a different measure. So disabling refill entirely would
+change nothing that is measured today — it suppresses nothing, and can only fail
+to suppress.
+
+That is not an argument for deleting it. It is an argument that **the corpus has
+the negative case and no positive one**: a reload that genuinely puts the same
+rows back, which must be suppressed. Until that scenario exists this
+discriminator's value is untested rather than demonstrated, and nobody should
+claim it earns its slot.
 
 0.573 is still the figure that matters for the *lower* edge: above it, zero false
 positives among the scenarios refill does not explain. Zero FP holds for any

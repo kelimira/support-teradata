@@ -84,12 +84,39 @@ each withheld for a different and legitimate reason:
 
 | Feature | Outcome | Why |
 |---|---|---|
-| `refill_ratio` | **outside** — captured 3.4, corpus 0..1 | the corpus contains no scenario that inserts more than it deletes |
+| `refill_ratio` | **outside** — captured 3.4, corpus 0..0 | since #65 this measures IDENTITY, and no corpus scenario returns a row it deleted — see below |
 | `modal_share` | within — 0.909 vs 0.111..1 (21 scenarios) | — |
 | `prefix_extent` | within — 0.294 vs 0.002..0.92 (6 scenarios) | — |
 | `key_density` | within — 1 vs 0.115..1 (6 scenarios) | — |
 | `proportion` | not computable | no destroyed relation had a known size; a capture carries no catalog |
 | `destructive_share` | **vacuous** | the corpus spans the whole 0..1 domain |
+
+**`refill_ratio` is now 0 across the entire corpus, and that is a finding rather
+than a formatting change.**
+
+Until #65 it counted rows: inserts-after-first-deletion divided by deletions. It
+now counts identities — which rows left, and which of those came back — because
+the row form was defeated by ordinary traffic. On `mix-02-gradual-onset`, 383
+rows were deleted from keys 1–3342 while 357 rows arrived at keys 500000–500478,
+and a 95.8% destruction was suppressed as a reload with **not one deleted key
+returned**.
+
+The consequence is that the discriminator now fires on nothing the corpus
+contains:
+
+| scenario | deleted | of those, returned | ratio |
+|---|---|---|---|
+| `ben-11-etl-reload-same-transaction` | 0 (truncate) | — | handled by `refill_after_truncate` |
+| `ben-12-etl-reload-later-transaction` | 0 (truncate) | — | handled by `refill_after_truncate` |
+| `ben-14-test-data-reseed` | 912 | 0 | it inserts new keys and deletes them on a LATER cycle, which is insert-then-delete rather than delete-then-refill |
+| everything else | — | 0 | — |
+
+So the discriminator can currently only *fail* to suppress. It suppresses nothing,
+which means its value is untested rather than demonstrated: the corpus has the
+negative case (`mix-02`, disjoint keys, must produce a finding) and no positive
+one (a reload that puts the same rows back, which must be suppressed). That gap
+is filed, and until it is closed nobody should claim this discriminator earns its
+slot.
 
 Four consequences, in descending importance:
 

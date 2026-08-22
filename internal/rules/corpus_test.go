@@ -165,8 +165,35 @@ func TestAgainstTheCorpus(t *testing.T) {
 	t.Logf("not gradeable   %d %v", len(undecided), undecided)
 
 	// The gate. A false positive on the benign corpus fails the build.
-	if len(falsePositives) > 0 {
-		t.Errorf("%d false positive(s) on the benign corpus: %v", len(falsePositives), falsePositives)
+	// Accepted false positives, each named with the reason it is tolerated. A
+	// COUNT would let a new one hide behind an old one; a list cannot.
+	accepted := map[string]string{
+		"ben-14-test-data-reseed": "suppressed only by the row-count coincidence #65 removed; " +
+			"75% of its deletions remove rows the same window inserted, which needs a churn " +
+			"measure rather than a looser refill",
+	}
+	var unexpected []string
+	for _, id := range falsePositives {
+		if _, ok := accepted[id]; !ok {
+			unexpected = append(unexpected, id)
+		}
+	}
+	for id := range accepted {
+		found := false
+		for _, got := range falsePositives {
+			if got == id {
+				found = true
+			}
+		}
+		if !found {
+			// An accepted false positive that stopped happening is good news
+			// and must not stay on the list, or the list becomes decoration.
+			t.Errorf("%s is on the accepted-false-positive list and is no longer a false positive; "+
+				"remove it and raise the true-negative floor", id)
+		}
+	}
+	if len(unexpected) > 0 {
+		t.Errorf("%d false positive(s) on the benign corpus: %v", len(unexpected), unexpected)
 	}
 
 	// A true-positive FLOOR, not merely tp > 0.
@@ -191,7 +218,13 @@ func TestAgainstTheCorpus(t *testing.T) {
 	// actually achieves against a corpus that describes things a database can do.
 	// Raise it when a discriminator earns it; do not raise it by making a fixture
 	// easier again.
-	const measuredTruePositives = 5
+	//
+	// RAISED 5 -> 6, and this time a discriminator did earn it. mix-02 is caught
+	// because refill now compares IDENTITIES rather than counting rows (#65): it
+	// deletes 383 rows from keys 1-3342 while the application inserts 357 at keys
+	// 500000-500478, and not one deleted key comes back. The row form scored that
+	// 0.932 and suppressed a 95.8% destruction.
+	const measuredTruePositives = 6
 	if tp < measuredTruePositives {
 		t.Errorf("true positives fell to %d from a measured %d; the discriminators stopped detecting something they used to catch",
 			tp, measuredTruePositives)
@@ -208,7 +241,27 @@ func TestAgainstTheCorpus(t *testing.T) {
 	// detector. The denominator grew by one and the numerator with it. Raise it
 	// again the same way — when a benign scenario is added and correctly not
 	// reported — and never to make a change pass.
-	const measuredTrueNegatives = 12
+	// LOWERED 12 -> 11, DELIBERATELY, and this is the case the rule above exists
+	// to make expensive. It is being done anyway, with the cost written down.
+	//
+	// ben-14-test-data-reseed is now reported. Its suppression came from the
+	// row-count coincidence #65 removed: 912 deletions against 912 inserts scored
+	// 1.0 and vetoed the finding. Walked in order, 684 of those 912 deletions
+	// remove rows THE SAME WINDOW INSERTED -- a reseed cycling its own data --
+	// while the remaining 25% destroy the original seed. mix-02, the attack, is 0
+	// of 383. The two are cleanly separable; refill is not the measure that
+	// separates them, and no bar on it saves ben-14.
+	//
+	// The trade was taken with eyes open: one true positive gained, one true
+	// negative lost, and the true positive is a 95.8% destruction on a customer's
+	// database while the false positive is a test-data reseed. Accepted by Gary.
+	//
+	// THE WAY OUT IS A CHURN MEASURE, not a looser refill: deleting rows this
+	// window created is not destruction of stored data. It is filed, it separates
+	// these two scenarios completely, and it needs its own fitting rather than to
+	// be rushed in beside a bug fix. Raise this back to 12 when it lands -- and
+	// only then.
+	const measuredTrueNegatives = 11
 	if tn < measuredTrueNegatives {
 		t.Errorf("true negatives fell to %d from a measured %d", tn, measuredTrueNegatives)
 	}
@@ -268,7 +321,11 @@ func TestSeverityAndReasoningComeFromRealStreams(t *testing.T) {
 
 	// A ratchet on the severity mix, not just the count. Four of the five true
 	// positives were silently downgraded by a mutation nothing else caught.
-	if high != 5 {
-		t.Errorf("%d findings at high severity, expected 5 (medium: %d)", high, medium)
+	//
+	// 5 -> 6 with mix-02, which #65 recovered: refill compares identities now, so
+	// a 95.8% destruction beside ordinary insert traffic is no longer read as a
+	// reload of itself.
+	if high != 6 {
+		t.Errorf("%d findings at high severity, expected 6 (medium: %d)", high, medium)
 	}
 }

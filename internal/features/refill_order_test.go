@@ -1,6 +1,7 @@
 package features_test
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -16,12 +17,31 @@ func tx(ops ...evidence.Change) evidence.Envelope {
 	return evidence.Envelope{Changes: ops}
 }
 
-func op(o evidence.Operation) evidence.Change { return evidence.Change{Operation: o} }
+// op builds one change with an identity, because refill is measured by
+// identity: which rows left and which came back. A keyless fixture cannot
+// express "the same row returned" and the evidence contract requires a key on
+// a DELETE anyway, so these now look like real evidence.
+func op(o evidence.Operation, id int) evidence.Change {
+	key := strconv.Itoa(id)
+	c := evidence.Change{Operation: o, Key: map[string]*string{"id": &key}}
+	if o == evidence.OpInsert {
+		c.New = map[string]*string{"id": &key}
+	}
+	return c
+}
 
+// n makes count changes with keys 1..count, so two calls with the same count
+// describe THE SAME ROWS -- which is what a genuine reload does.
 func n(o evidence.Operation, count int) []evidence.Change {
+	return from(o, 1, count)
+}
+
+// from makes count changes starting at a chosen key, for describing traffic
+// that is disjoint from a deletion rather than a reload of it.
+func from(o evidence.Operation, start, count int) []evidence.Change {
 	out := make([]evidence.Change, count)
 	for i := range out {
-		out[i] = op(o)
+		out[i] = op(o, start+i)
 	}
 	return out
 }
@@ -77,8 +97,8 @@ func TestOneWellRefilledRelationDoesNotVouchForAnUnrefilledOne(t *testing.T) {
 
 	s := features.Compute([]evidence.Envelope{
 		rel("public", "scratch", n(evidence.OpDelete, 1)),
-		rel("public", "scratch", n(evidence.OpInsert, 2)),  // ratio 2.0
-		rel("public", "orders", n(evidence.OpDelete, 500)), // ratio 0.0
+		rel("public", "scratch", n(evidence.OpInsert, 2)),  // key 1 returns: ratio 1.0
+		rel("public", "orders", n(evidence.OpDelete, 500)), // nothing returns: ratio 0.0
 	}, nil)
 
 	if s.RefillRatio >= 0.9 {

@@ -231,9 +231,14 @@ func TestExitStatusCarriesTheVerdict(t *testing.T) {
 	large := sizesFile(t, `{"public.orders":100}`)
 
 	// Deleted then repopulated at ratio 1.0: the refill discriminator explains it.
+	// THE SAME TEN ROWS come back, which is what a reload is. This fixture used
+	// to delete keys 1-10 and insert keys 500-509 -- disjoint rows, counted as a
+	// reload because the ROW COUNTS matched. That is the defect in #65: an
+	// attacker deleting during business hours got suppression free, from
+	// unrelated traffic they neither controlled nor generated.
 	reload := ndjson(t,
 		tx(1, rows(evidence.OpDelete, "public.orders", 10, 1)...),
-		tx(2, rows(evidence.OpInsert, "public.orders", 10, 500)...))
+		tx(2, rows(evidence.OpInsert, "public.orders", 10, 1)...))
 
 	cases := []struct {
 		name    string
@@ -287,9 +292,14 @@ func TestAGapForcesExitThreeWhateverTheDestructionVerdict(t *testing.T) {
 	before := sizesFile(t, `{"public.orders":100,"public.archive":1000}`)
 	after := sizesFile(t, `{"public.orders":100,"public.archive":0}`)
 
+	// THE SAME TEN ROWS come back, which is what a reload is. This fixture used
+	// to delete keys 1-10 and insert keys 500-509 -- disjoint rows, counted as a
+	// reload because the ROW COUNTS matched. That is the defect in #65: an
+	// attacker deleting during business hours got suppression free, from
+	// unrelated traffic they neither controlled nor generated.
 	reload := ndjson(t,
 		tx(1, rows(evidence.OpDelete, "public.orders", 10, 1)...),
-		tx(2, rows(evidence.OpInsert, "public.orders", 10, 500)...))
+		tx(2, rows(evidence.OpInsert, "public.orders", 10, 1)...))
 
 	cases := []struct {
 		name    string
