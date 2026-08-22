@@ -110,6 +110,20 @@ func TestHumanBytesMatchesPgSizePretty(t *testing.T) {
 		{43002024, "41 MB"},
 		{1073741824, "1024 MB"}, // NOT "1.0 GB"
 		{3221225472, "3072 MB"},
+
+		// The unit boundaries, which this table did not cover while the
+		// function was wrong at every one of them. Each pair is the last value
+		// of a range and the first value of the next. Taken from PostgreSQL
+		// 15.19 rather than reasoned about -- reasoning about it is what
+		// produced the two wrong rows this test is named after.
+		{10485247, "10239 kB"},
+		{10485248, "10 MB"},
+		{10485759, "10 MB"},
+		{10485760, "10 MB"},
+		{10736893951, "10239 MB"},
+		{10736893952, "10 GB"},
+		{10737418239, "10 GB"},
+		{10737418240, "10 GB"},
 	} {
 		if got := humanBytes(tc.n); got != tc.want {
 			t.Errorf("humanBytes(%d) = %q, want %q (as pg_size_pretty renders it)",

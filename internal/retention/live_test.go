@@ -260,8 +260,18 @@ func TestLiveRetentionObservation(t *testing.T) {
 	//    the real function rather than against a table of what we believe it
 	//    returns -- the table was wrong, on 24 of 28 values, in a test named for
 	//    the function it never called.
+	//    THE BOUNDARY VALUES ARE THE POINT. This list once held ten values, all
+	//    in the interior of their ranges, and the function was wrong by one at
+	//    every boundary for months without this test noticing. A comparison
+	//    against a real oracle only covers what it asks about.
 	for _, n := range []uint64{0, 1023, 1024, 10239, 10240, 11264, 1048576,
-		advanced.HeldBytes, 1073741824, 3221225472} {
+		advanced.HeldBytes, 1073741824, 3221225472,
+		// kB -> MB, from below and from above
+		10485247, 10485248, 10485759, 10485760,
+		// MB -> GB
+		10736893951, 10736893952, 10737418239, 10737418240,
+		// GB -> TB
+		10994579406847, 10994579406848} {
 		want := scalar(fmt.Sprintf("SELECT pg_size_pretty(%d::bigint)", n))
 		if got := retention.HumanBytesForTest(n); got != want {
 			t.Errorf("humanBytes(%d) = %q; pg_size_pretty on this server says %q", n, got, want)

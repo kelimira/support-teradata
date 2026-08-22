@@ -232,6 +232,24 @@ func Assess(o Observation, limitBytes uint64) Assessment {
 // The real algorithm, from src/backend/utils/adt/dbsize.c: stay in bytes below
 // 10*1024, then shift by 9 to keep one extra bit and round half-up on the way
 // down. It switches units at 10240, not 1024, and prints integers.
+//
+// AND THEN THE CORRECTED VERSION WAS STILL WRONG, in the same way and for the
+// same reason. PostgreSQL's second threshold is `limit * 2 - 1`; this had
+// `limit * 2`. One off, at every unit boundary, and the effect is not a rounding
+// difference -- it is a string pg_size_pretty cannot produce. Measured against
+// PostgreSQL 15.19:
+//
+//	bytes       pg_size_pretty   this function (before)
+//	10485247    10239 kB         10239 kB
+//	10485248    10 MB            10240 kB     <-- 512 values per boundary
+//	10485759    10 MB            10240 kB
+//	10485760    10 MB            10 MB
+//
+// The tests could not see it, and that is the more useful half of the story.
+// The in-package table and the live comparison list share the same ten values
+// and NONE of them is within 512 bytes of a boundary, so the one comparison
+// that uses the real server as its oracle was asking about the interior of each
+// range. Both lists now carry the boundary values, from below and from above.
 // HumanBytes renders a byte count the way an operator reads one. Exported
 // because the number is for a person: a connector reporting what its slot costs
 // the database should not have to reimplement the formatting the assessment
@@ -240,7 +258,9 @@ func HumanBytes(n uint64) string { return humanBytes(n) }
 
 func humanBytes(n uint64) string {
 	const limit = 10 * 1024
-	const limit2 = limit * 2
+	// -1, exactly as dbsize.c has it. Without it the last 512 byte-values of
+	// every range render one unit too small: "10240 kB" instead of "10 MB".
+	const limit2 = limit*2 - 1
 
 	if n < limit {
 		return fmt.Sprintf("%d bytes", n)
