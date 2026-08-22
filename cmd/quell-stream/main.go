@@ -85,7 +85,7 @@ func main() {
 	}
 	defer led.Close()
 
-	envelopes, err := stream(ctx, pgoutput.NewSource(*sourceID, *lineage, conn), led, *idle)
+	envelopes, err := stream(ctx, pgoutput.NewSource(*sourceID, *lineage, conn), led, *idle, *sourceID, *lineage)
 	if err != nil {
 		fail("%v", err)
 	}
@@ -133,7 +133,7 @@ func main() {
 // the pipeline's whole reason to exist: never past what the ledger durably
 // holds. Hand-rolling that here would be reimplementing the one piece of this
 // system that has a fault matrix.
-func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time.Duration) ([]evidence.Envelope, error) {
+func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time.Duration, sourceID, lineage string) ([]evidence.Envelope, error) {
 	// The derived context is cancelled by the idle timer, so it cannot be used
 	// to ask whether the CALLER gave up. Conflating the two is what made this
 	// function discard every pipeline error: `ctx.Err() == nil` was false on
@@ -143,6 +143,16 @@ func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time
 	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// Where this window starts: whatever the ledger already held before we
+	// streamed anything. Taken before the run, because after it the answer has
+	// moved. On a fresh ledger this is the zero position and the window is
+	// everything; on the demo's shared ledger it is where the previous beat
+	// stopped, which is what keeps beat 2 from re-reporting beat 1.
+	start, _, err := led.Accepted(context.Background(), sourceID, lineage)
+	if err != nil {
+		return nil, fmt.Errorf("asking the ledger where this window starts: %w", err)
+	}
 
 	// The source underneath must be able to acknowledge, or the slot never
 	// moves. This one is a real runtime question -- stream takes a
@@ -155,8 +165,8 @@ func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time
 	}
 	watched := &idleSource{Source: src, ack: ack, idle: idle, cancel: cancel}
 
-	err := pipeline.New(watched, led).Run(ctx)
-	watched.wait(cancel) // no read of watched.accepted before the forwarder has stopped
+	err = pipeline.New(watched, led).Run(ctx)
+	watched.wait(cancel) // stop the forwarder before returning
 
 	switch {
 	case err == nil:
@@ -183,23 +193,38 @@ func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time
 		return nil, fmt.Errorf("streaming: %w", err)
 	}
 
-	// This window, read back from the record it was accepted into.
-	var out []evidence.Envelope
-	for _, id := range watched.window() {
-		env, ok, err := led.Get(context.Background(), id)
-		if err != nil {
-			return nil, fmt.Errorf("reading the ledger back: %w", err)
-		}
-		if !ok {
-			return nil, fmt.Errorf("the ledger accepted %s and does not hold it", id)
-		}
-		out = append(out, env)
+	// This window, ASKED OF THE LEDGER rather than assembled from what passed
+	// through the wrapper.
+	//
+	// The wrapper's list was what had been handed to the pipeline, which is not
+	// the same set. The pipeline can receive a transaction and then fail to
+	// accept it -- a cancelled context is the ordinary case -- so the list
+	// named transactions the ledger had never been given, and the readback
+	// reported "the ledger accepted X and does not hold it": a claim of
+	// evidence loss in the one component whose reason to exist is that its
+	// record can be trusted, produced by somebody pressing ^C.
+	//
+	// Moving the record after the hand-over narrowed that window and did not
+	// close it, which is what CI found and a local run did not. Asking the
+	// ledger closes it, because the question the caller actually has is what
+	// the ledger holds for this window -- and that is what the verdict is
+	// computed from and what the demo says out loud.
+	//
+	// It also settles duplicate delivery for free: a redelivered transaction is
+	// one stored record, so it appears once here rather than twice.
+	out, err := led.Since(context.Background(), sourceID, lineage, start, 0)
+	if err != nil {
+		return nil, fmt.Errorf("reading this window back from the ledger: %w", err)
 	}
 	return out, nil
 }
 
-// idleSource ends the stream once it has been quiet, and remembers what passed
-// through so the caller can ask the ledger for exactly this window.
+// idleSource ends the stream once it has been quiet.
+//
+// It used to also remember what passed through, so the caller could ask the
+// ledger for exactly those transactions. That was the wrong question: what
+// passed through is not what was accepted. The caller asks the ledger for the
+// window directly now.
 //
 // A live source never ends by itself, which is correct for a running deployment
 // and wrong for a command that has to finish. The pipeline stops when the
@@ -211,10 +236,9 @@ type idleSource struct {
 	idle   time.Duration
 	cancel context.CancelFunc
 
-	mu       sync.Mutex
-	accepted []string
-	idled    bool
-	done     chan struct{}
+	mu    sync.Mutex
+	idled bool
+	done  chan struct{}
 }
 
 // A BUILD FAILURE, not a check.
@@ -232,13 +256,8 @@ type idleSource struct {
 // Acknowledge below now stops the build instead.
 var _ source.Checkpointer = (*idleSource)(nil)
 
-// wait stops the forwarding goroutine and blocks until it has returned.
-//
-// Nothing may read accepted before this. On the clean path the closed channel
-// orders the two, but EVERY early return from Run -- cancellation, an accept
-// failure, a refused acknowledgement -- leaves the forwarder live with no
-// ordering edge, which `-race` reports and which can otherwise produce a short
-// read of the very window the verdict is computed from.
+// wait stops the forwarding goroutine and blocks until it has returned, so this
+// command does not exit with a goroutine still holding the transport.
 func (s *idleSource) wait(cancel context.CancelFunc) {
 	cancel()
 	s.mu.Lock()
@@ -253,12 +272,6 @@ func (s *idleSource) stoppedOnIdle() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.idled
-}
-
-func (s *idleSource) window() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]string(nil), s.accepted...)
 }
 
 // Acknowledge forwards to the source underneath, which is what advances the
@@ -292,16 +305,8 @@ func (s *idleSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <
 				select {
 				case out <- env:
 				case <-ctx.Done():
-					// NOT recorded. This transaction was never handed over, so
-					// claiming it was makes the readback below accuse the
-					// ledger of losing evidence it was never offered -- on an
-					// ordinary ^C, in the one component whose reason to exist
-					// is that its record can be trusted.
 					return
 				}
-				s.mu.Lock()
-				s.accepted = append(s.accepted, env.LogicalID())
-				s.mu.Unlock()
 				if !timer.Stop() {
 					select {
 					case <-timer.C:

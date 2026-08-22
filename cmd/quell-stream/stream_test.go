@@ -108,7 +108,7 @@ func newLedger(t *testing.T) ledger.Ledger {
 
 func TestStreamAcknowledgesWhatItAccepted(t *testing.T) {
 	src := &fakeSource{envs: []evidence.Envelope{envAt(10), envAt(20), envAt(30)}}
-	got, err := stream(context.Background(), src, newLedger(t), 150*time.Millisecond)
+	got, err := stream(context.Background(), src, newLedger(t), 150*time.Millisecond, "s", "L")
 	if err != nil {
 		t.Fatalf("stream: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestStreamAcknowledgesWhatItAccepted(t *testing.T) {
 // if the forwarding is ever broken some other way.
 func TestTheWrapperCarriesAcknowledgementThrough(t *testing.T) {
 	src := &fakeSource{envs: []evidence.Envelope{envAt(10)}}
-	if _, err := stream(context.Background(), src, newLedger(t), 150*time.Millisecond); err != nil {
+	if _, err := stream(context.Background(), src, newLedger(t), 150*time.Millisecond, "s", "L"); err != nil {
 		t.Fatalf("stream: %v", err)
 	}
 	if len(src.acks()) == 0 {
@@ -144,7 +144,7 @@ func TestTheWrapperCarriesAcknowledgementThrough(t *testing.T) {
 
 // A source that genuinely cannot checkpoint is refused rather than run blind.
 func TestASourceThatCannotAcknowledgeIsRefused(t *testing.T) {
-	_, err := stream(context.Background(), plainSource{}, newLedger(t), 50*time.Millisecond)
+	_, err := stream(context.Background(), plainSource{}, newLedger(t), 50*time.Millisecond, "s", "L")
 	if err == nil {
 		t.Fatal("a source that cannot acknowledge was accepted; the slot would never advance")
 	}
@@ -176,7 +176,7 @@ func TestAFailedAcknowledgementIsReportedNotSwallowed(t *testing.T) {
 		envs:   []evidence.Envelope{envAt(10)},
 		ackErr: errors.New("sending a standby status update: broken pipe"),
 	}
-	_, err := stream(context.Background(), src, newLedger(t), 100*time.Millisecond)
+	_, err := stream(context.Background(), src, newLedger(t), 100*time.Millisecond, "s", "L")
 	if err == nil {
 		t.Fatal("a failed acknowledgement was reported as success: the slot did not advance, " +
 			"nothing said so, and the next window will re-observe this one")
@@ -191,7 +191,7 @@ func TestAFailedAcknowledgementIsReportedNotSwallowed(t *testing.T) {
 // obvious fix (report everything) breaks every ordinary run.
 func TestTheIdleTimeoutIsNotAnError(t *testing.T) {
 	src := &fakeSource{envs: []evidence.Envelope{envAt(10)}}
-	got, err := stream(context.Background(), src, newLedger(t), 100*time.Millisecond)
+	got, err := stream(context.Background(), src, newLedger(t), 100*time.Millisecond, "s", "L")
 	if err != nil {
 		t.Fatalf("a quiet database was reported as a failure: %v", err)
 	}
@@ -210,51 +210,66 @@ func TestCallerCancellationIsNotReportedAsAStreamingFailure(t *testing.T) {
 		cancel()
 	}()
 	// An idle timeout long enough that cancellation wins the race.
-	if _, err := stream(ctx, src, newLedger(t), 10*time.Second); err != nil {
+	if _, err := stream(ctx, src, newLedger(t), 10*time.Second, "s", "L"); err != nil {
 		t.Fatalf("^C was reported as a streaming failure: %v", err)
 	}
 }
 
-// ON CANCELLATION, DO NOT ACCUSE THE LEDGER.
+// ON CANCELLATION, DO NOT ACCUSE THE LEDGER — AND RETURN EXACTLY WHAT IT HOLDS.
 //
-// A transaction was recorded as handed over BEFORE the hand-over, so an
-// interrupt between the two produced "the ledger accepted X and does not hold
-// it" -- a claim of evidence loss in the one component whose reason to exist is
-// that its record can be trusted. The real event was somebody pressing ^C.
-func TestCancellationDoesNotClaimTheLedgerLostSomething(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	// Many envelopes, so cancellation lands mid-stream rather than after it.
-	var envs []evidence.Envelope
-	for i := 1; i <= 200; i++ {
-		envs = append(envs, envAt(uint64(i*10)))
-	}
-	src := &fakeSource{envs: envs}
+// The window used to be assembled from what the wrapper had handed to the
+// pipeline, which is not the same set: the pipeline can receive a transaction
+// and then fail to accept it, and a cancelled context is the ordinary way that
+// happens. The readback then reported
+//
+//	the ledger accepted s:L:000000000000008c and does not hold it
+//
+// which is a claim of evidence loss in the one component whose reason to exist
+// is that its record can be trusted, produced by somebody pressing ^C.
+//
+// TWENTY ITERATIONS, because the first version of this test passed locally and
+// failed in CI. It was asserting a timing rather than a property: recording the
+// transaction after the hand-over narrowed the window without closing it. The
+// property now holds for every interleaving, so repeating it is a check on the
+// claim rather than a hope about the scheduler.
+func TestCancellationReturnsExactlyWhatTheLedgerHolds(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
 
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
-	}()
-	_, err := stream(ctx, src, newLedger(t), 10*time.Second)
-	if err != nil && strings.Contains(err.Error(), "does not hold it") {
-		t.Fatalf("an interrupt was reported as ledger corruption: %v", err)
+		var envs []evidence.Envelope
+		for n := 1; n <= 200; n++ {
+			envs = append(envs, envAt(uint64(n*10)))
+		}
+		src := &fakeSource{envs: envs}
+		led := newLedger(t)
+
+		go func() {
+			time.Sleep(time.Duration(i%5+1) * time.Millisecond)
+			cancel()
+		}()
+		got, err := stream(ctx, src, led, 10*time.Second, "s", "L")
+		if err != nil {
+			if strings.Contains(err.Error(), "does not hold it") {
+				t.Fatalf("iteration %d: an interrupt was reported as ledger corruption: %v", i, err)
+			}
+			t.Fatalf("iteration %d: %v", i, err)
+		}
+
+		// Every transaction returned is one the ledger actually holds.
+		for _, e := range got {
+			if _, ok, err := led.Get(context.Background(), e.LogicalID()); err != nil || !ok {
+				t.Fatalf("iteration %d: returned %s, which the ledger does not hold (ok=%v err=%v)",
+					i, e.LogicalID(), ok, err)
+			}
+		}
 	}
 }
 
-// wait() is what makes the window COMPLETE, which is a different property from
-// the mutex around it.
+// wait() stops the forwarding goroutine before stream returns.
 //
-// The mutex removes the data race; without it `-race` reports a read of
-// accepted against the forwarder's append. It does not make the window whole:
-// the pipeline can have accepted a transaction that the forwarder has not
-// recorded yet, and reading then produces an NDJSON window that is silently
-// short of a transaction the ledger holds — evidence dropped with nothing
-// surfaced, which is the one thing invariant 6 forbids.
-//
-// The mechanism is asserted here directly. What is NOT covered by a
-// deterministic test is the call site — that stream() actually calls wait()
-// before reading — because provoking the interleaving needs a seam between the
-// pipeline's accept and the forwarder's append that does not exist. Stated
-// rather than implied.
+// It no longer guards the window — that comes from the ledger now — but a
+// command that exits with a goroutine still holding the transport is its own
+// small defect, and this is the only thing that closes it.
 func TestWaitReturnsOnlyAfterTheForwarderHasStopped(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -282,10 +297,43 @@ func TestWaitReturnsOnlyAfterTheForwarderHasStopped(t *testing.T) {
 			"the window read after it can be short of a transaction the ledger holds")
 	}
 
-	before := len(s.window())
-	time.Sleep(50 * time.Millisecond)
-	if after := len(s.window()); after != before {
-		t.Errorf("the window grew from %d to %d after wait returned, so the forwarder "+
-			"was still live", before, after)
+}
+
+// TWO BEATS, ONE LEDGER: the second window is the second beat, not both.
+//
+// scripts/demo.sh passes the same -ledger to every beat, so the window boundary
+// is what keeps beat 2 from re-reporting beat 1's traffic. Get it wrong and the
+// demo's central claim inverts: beat 2 is supposed to be SILENT, and a window
+// carrying beat 1's deletions as well could raise a finding on ordinary work in
+// front of an audience.
+//
+// Every other test here uses a fresh ledger, where the start position is zero
+// and this boundary is never exercised.
+func TestASecondWindowOnTheSameLedgerCarriesOnlyTheSecondWindow(t *testing.T) {
+	led := newLedger(t)
+
+	first := &fakeSource{envs: []evidence.Envelope{envAt(10), envAt(20)}}
+	got1, err := stream(context.Background(), first, led, 120*time.Millisecond, "s", "L")
+	if err != nil {
+		t.Fatalf("first window: %v", err)
+	}
+	if len(got1) != 2 {
+		t.Fatalf("first window returned %d, want 2", len(got1))
+	}
+
+	second := &fakeSource{envs: []evidence.Envelope{envAt(30), envAt(40), envAt(50)}}
+	got2, err := stream(context.Background(), second, led, 120*time.Millisecond, "s", "L")
+	if err != nil {
+		t.Fatalf("second window: %v", err)
+	}
+	if len(got2) != 3 {
+		t.Fatalf("second window returned %d transactions, want 3 — it is carrying the first "+
+			"window's traffic as well, so a beat that should be silent is judged on somebody "+
+			"else's deletions", len(got2))
+	}
+	for _, e := range got2 {
+		if e.Commit.Ordinal <= 20 {
+			t.Errorf("the second window contains %s, which belongs to the first", e.Commit.Raw)
+		}
 	}
 }
