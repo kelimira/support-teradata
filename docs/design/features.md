@@ -84,9 +84,26 @@ would have been a finding about the contract rather than about the traffic.
 
 #### The batching assumption, verified against a real database
 
-Batch quantisation is the discriminator most of the corpus rests on, and until
-now the shape it reads was an assumption about what PostgreSQL emits. Measured
-(`scripts/probe-batching-shape.sql`):
+Batch quantisation was written as the discriminator most of the corpus rests on.
+**It rests on nothing: `internal/rules` records it and does not apply it**, and has
+not since #47 measured it describing whichever traffic dominates a window rather
+than the job. The check reports itself as `not applied` in every finding, with the
+reason, so the claim was already contradicted by the product's own output.
+
+What the corpus actually rests on, measured by ablation:
+
+| discriminator | applied? | removing it changes |
+|---|---|---|
+| proportion | yes | everything — it is the detector |
+| delete-then-refill | yes | **no verdict**: `ben-11`/`ben-12` go from `suppressed` to `undecidable`, which is a worse ANSWER but not a different one. Grading is 6/11/1 either way |
+| batch quantisation | **no** | nothing; it is recorded only |
+
+So detection today is proportion plus enrichment's gap check, and the two
+discriminators shipped beside them contribute explanation rather than decision.
+That is worth knowing before anybody adds a third.
+
+The shape quantisation reads was still worth measuring, and this is what
+PostgreSQL emits (`scripts/probe-batching-shape.sql`):
 
 ```text
 batched, top-level DO with COMMIT, 1000 rows, batch 100
