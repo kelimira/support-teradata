@@ -82,7 +82,10 @@ Each one is either unrecoverable if retrofitted, or was a defect in the prototyp
 - No Redis. Transport is a channel; window state is a map.
 - SQLite ledger, single file. Behind `LedgerRepository`.
 - Rules in YAML, never hardcoded in Go.
-- No UI. JSON plus a CLI report.
+- No UI of our own. JSON plus a CLI report -- and, for the demo, dbwatch's own
+  dashboard served unmodified by `cmd/quell-ui`. Borrowing a page is not the
+  same as building one, and the moment it needs a feature that page does not
+  have, that is a decision rather than a patch.
 
 Two rules keep it honest:
 
@@ -131,7 +134,7 @@ is the specific failure this section exists to prevent.
 | **Fault injection** | M3 | Kill points, recovery, no loss or logical duplication |
 | **Operational** | M3 | Slot retention, failover, large-transaction rollback, backpressure |
 | **Performance** | M3 | Throughput and detection latency under adversarial load |
-| **UI** | When a UI exists | Playwright, scripted, in CI |
+| **UI** | Now | Playwright, scripted, `make ui-test`. **Not in CI** -- the page is not vendored (#148) |
 
 ## Testing
 
@@ -196,20 +199,66 @@ does, at M3. Four rules:
 Targets come from the first design partner's actual write rate, not from a number
 we invented.
 
-### UI testing
+### UI testing, and the demo
 
-There is no UI yet, and there may not be one for a long time. When there is:
+There is a UI: `cmd/quell-ui` serves dbwatch's own dashboard, and it is what the
+demo puts in front of an audience. So this section is no longer conditional.
 
-- **Any user-visible surface must be driven in a real browser via Playwright before
-  it is called complete.** A passing build and green unit tests prove the code is
-  well-formed. They do not prove it renders, lays out, or responds.
-- Snapshot plus screenshot is the minimum. Click-through interaction is required
-  when the change touches behaviour.
-- Scripts live in this repo and run in CI. Ad-hoc manual clicking is not a test.
+**Any change to something the demo goes through must be verified in a browser
+before it is called done.** Not the pipeline alone, not the API alone — the board.
+"The demo path" is wider than it looks: the connector, the ledger, the features,
+the rules, the wording of a finding, `quell -json`, `quell-ui`, `scripts/demo.sh`.
+A change to any of them can leave every test green and the board wrong.
+
+```bash
+make demo-check     # demo-validate + ui-test
+```
+
+Those two halves catch different failures and neither substitutes for the other:
+
+| | drives | would catch | would miss |
+|---|---|---|---|
+| `demo-validate` | the real pipeline against a real database, both paths | a connector that stopped producing findings | a page polling the wrong host — the API is fine |
+| `ui-test` | a real browser, against posted fixtures | a board that renders "Disconnected" over an empty list | a demo that no longer produces the finding to post |
+
+**Neither one runs the demo end to end into the browser.** That is still a manual
+step, and it is the one that catches "the pipeline works, the page works, and the
+board is empty anyway":
+
+```bash
+go run ./cmd/quell-ui &
+bash scripts/demo.sh --auto --ui http://localhost:8000
+# then open http://localhost:8000 and LOOK at it
+```
+
+Look for what the audience sees, not what the JSON says: beat 2 is not raised as
+HIGH, beat 3 is, the incident opens on the recovery point, Signals shows the
+rejected benign patterns *with their reasons*, and the actor field is blank
+rather than backfilled.
+
+The rest of the rules:
+
+- **A real browser, via Playwright, before complete.** A passing build and green
+  unit tests prove the code is well-formed. They do not prove it renders, lays
+  out, or responds.
+- Snapshot plus screenshot is the minimum. Click-through is required when the
+  change touches behaviour.
+- Scripts live in this repo. Ad-hoc manual clicking is not a test — but it is
+  also not *nothing*, and for the end-to-end demo it is currently all we have.
+  Say which one you did.
 - **If it cannot be verified, clear the blocker before declaring done.** Auth-gated
   page, missing fixtures, sandbox restriction — resolve the verification path or
   say explicitly that it is blocked. *Verified* and *honestly blocked* are the only
   two valid end states.
+
+**The dashboard test does not run in CI, and for a long time it claimed to.** The
+page is dbwatch's file and is deliberately not vendored, so the nightly has no
+copy to drive a browser against. That job reported `Dashboard UI: success` on
+every run without ever starting a browser, because it gated its steps and a job
+whose steps all skip still completes green (#148). It is now gated at the *job*
+level, so it shows as **skipped** — grey, claiming nothing. Until the page is
+available to CI, `make demo-check` on this machine is the only real gate, which
+is exactly why the rule above is a rule and not a suggestion.
 
 **Slot-retention safety is the one that gets the product uninstalled if wrong.** A
 stuck replication slot retains write-ahead log until the customer's `pg_wal` volume

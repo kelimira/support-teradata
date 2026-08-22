@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test benign-check demo-validate
+.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test benign-check demo-validate demo-check
 
 help:
 	@echo "Quell - available targets"
@@ -18,6 +18,7 @@ help:
 	@echo "  demo-auto     the same demo without the pauses, for recording"
 	@echo "  demo-validate will the demo work? both paths, the board, and the failure modes"
 	@echo "  ui-test       drive the dashboard through a real browser (nightly, not in check)"
+	@echo "  demo-check    demo-validate + ui-test: run this after touching the demo path"
 	@echo "  benign-check  false positives on a live database, with a positive control"
 	@echo "  rules         M2 exit gate: findings on the malicious corpus, none on the benign"
 	@echo ""
@@ -96,20 +97,33 @@ demo-auto:
 demo-validate:
 	bash scripts/demo-validate.sh
 
-# Dashboard tests, through a real browser. Not part of `check`: it needs a
-# browser download, and the failure it exists to catch -- a dashboard that
-# renders perfectly while polling the wrong host -- is a nightly concern, not a
-# per-commit one. Needs dbwatch's demo/web_ui.html; set QUELL_UI_HTML if it is
-# not at the default path.
 # The evidence for the central claim: does Quell stay quiet on a real database
 # doing ordinary work? Drives ten benign jobs, grades every capture, and runs a
 # positive control so a zero cannot come from a check that could not fire.
 benign-check:
 	bash scripts/benign-check.sh
 
+# Dashboard tests, through a real browser. Not part of `check`: it needs a
+# browser download, and the failure it exists to catch -- a dashboard that
+# renders perfectly while polling the wrong host -- is a nightly concern, not a
+# per-commit one. Needs dbwatch's demo/web_ui.html; set QUELL_UI_HTML if it is
+# not at the default path.
+#
+# Hermetic: it posts fixtures. It proves the PAGE renders our findings. It does
+# NOT prove the demo still fills the board -- see demo-check.
 ui-test:
 	npm install --no-save playwright
 	npx playwright install chromium
 	node scripts/ui_test.js
+
+# Everything that must be true before the demo is shown to anyone, and the
+# thing to run after touching anything the demo goes through.
+#
+# The two halves catch different failures and neither substitutes for the other:
+# demo-validate drives the real pipeline against a real database and checks what
+# the API returns; ui-test drives a real browser and checks what a viewer SEES.
+# A connector change that stops the board filling passes ui-test. A page whose
+# API_URL points at the wrong host passes demo-validate.
+demo-check: demo-validate ui-test
 
 check: check-docs test test-race

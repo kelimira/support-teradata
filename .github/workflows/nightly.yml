@@ -17,8 +17,43 @@ permissions:
   contents: read
 
 jobs:
+  # Can the dashboard test run at all?
+  #
+  # This exists as a SEPARATE JOB so that the answer can gate the real job with
+  # `needs` + `if`, which renders it SKIPPED. That distinction is the whole
+  # point. The `secrets` context is not available in a job-level `if`, so a
+  # preflight job is the only way to reach it.
+  #
+  # The previous shape put the check inside the job and gated its steps. With
+  # the secret unset both real steps skipped and the job reported SUCCESS --
+  # "Dashboard UI: success" on every nightly since it was written, without a
+  # browser ever having been started (#148). The guard that would have caught
+  # it lived inside the step that was being skipped.
+  #
+  # A skipped job is grey and claims nothing. A green job claims the dashboard
+  # was verified. Only one of those is true when there is no dashboard.
+  ui-preflight:
+    name: Dashboard available?
+    runs-on: ubuntu-latest
+    outputs:
+      have: ${{ steps.probe.outputs.have }}
+    steps:
+      - name: Is there a dashboard to drive?
+        id: probe
+        env:
+          DBWATCH_UI_URL: ${{ secrets.DBWATCH_UI_URL }}
+        run: |
+          if [ -n "${DBWATCH_UI_URL}" ]; then
+            echo "have=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::DBWATCH_UI_URL is not set — the dashboard job will be SKIPPED, not passed."
+            echo "have=false" >> "$GITHUB_OUTPUT"
+          fi
+
   ui:
     name: Dashboard UI
+    needs: ui-preflight
+    if: needs.ui-preflight.outputs.have == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,28 +67,19 @@ jobs:
           node-version: '20'
 
       # The dashboard is dbwatch's file and is deliberately not vendored here.
-      # Without it the test cannot run, and it must say so rather than pass.
+      # Reaching into a sibling repository for it would be worse than not having
+      # it: a build-time dependency on somebody else's moving branch.
       - name: Fetch the dashboard
-        id: dashboard
-        run: |
-          if [ -n "${DBWATCH_UI_URL}" ]; then
-            curl -fsSL "${DBWATCH_UI_URL}" -o /tmp/web_ui.html
-            echo "have=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::DBWATCH_UI_URL is not set; the dashboard test cannot run."
-            echo "have=false" >> "$GITHUB_OUTPUT"
-          fi
         env:
           DBWATCH_UI_URL: ${{ secrets.DBWATCH_UI_URL }}
+        run: curl -fsSL "${DBWATCH_UI_URL}" -o /tmp/web_ui.html
 
       - name: Install Playwright
-        if: steps.dashboard.outputs.have == 'true'
         run: |
           npm install --no-save playwright
           npx playwright install --with-deps chromium
 
       - name: UI tests
-        if: steps.dashboard.outputs.have == 'true'
         env:
           QUELL_UI_HTML: /tmp/web_ui.html
         run: |
