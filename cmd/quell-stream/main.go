@@ -35,6 +35,7 @@ import (
 	"github.com/kelimira/quell/internal/pgoutput"
 	"github.com/kelimira/quell/internal/pipeline"
 	"github.com/kelimira/quell/internal/replication"
+	"github.com/kelimira/quell/internal/retention"
 	"github.com/kelimira/quell/internal/source"
 )
 
@@ -113,6 +114,7 @@ func main() {
 		}
 		fmt.Fprintf(os.Stderr, "streamed %d committed transaction(s), %d row change(s), decoded with pgoutput\n",
 			len(envelopes), changes)
+		reportRetention(ctx, *dsn, *slot)
 	}
 }
 
@@ -238,4 +240,48 @@ func (s *idleSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <
 func fail(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "quell-stream: "+format+"\n", args...)
 	os.Exit(1)
+}
+
+// reportRetention says what this slot is costing the database.
+//
+// internal/retention has existed, tested, with NO PRODUCTION CALLER -- its only
+// importer was its own live test. Meanwhile the hazard it measures is the one
+// that gets a tool uninstalled: an unconsumed slot holds write-ahead log on the
+// customer's primary, measured at 400 bytes to 315 MB across a single
+// 150,000-row insert-and-delete cycle (#104).
+//
+// IT REPORTS AND DOES NOT JUDGE. retention.Assess needs a byte budget, and what
+// that budget should be -- and what should happen at it -- is #88, an open
+// decision with a real cost on both sides. An observation needs no threshold:
+// "this slot is holding 41 MB, status reserved" is a fact, and a fact is what a
+// DBA watching a new tool actually wants.
+//
+// Failing to observe is not failing to stream. The evidence is already written
+// and acknowledged by the time this runs, so a broken observation must not turn
+// a successful capture into an error.
+func reportRetention(ctx context.Context, dsn, slot string) {
+	mon, err := retention.Connect(ctx, dsn)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "retention: could not look: %v\n", err)
+		return
+	}
+	defer mon.Close(context.Background())
+
+	obs, err := mon.Observe(ctx, slot)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "retention: could not look: %v\n", err)
+		return
+	}
+	if !obs.Exists {
+		fmt.Fprintf(os.Stderr, "retention: slot %s is gone\n", slot)
+		return
+	}
+
+	capped := "no cap set (max_slot_wal_keep_size = -1), so the server will never "
+	capped += "raise unreserved or lost by itself"
+	if obs.ServerCapped {
+		capped = "the server has a cap set"
+	}
+	fmt.Fprintf(os.Stderr, "retention: slot %s holds %s of write-ahead log, status %q; %s\n",
+		obs.Slot, retention.HumanBytes(obs.HeldBytes), obs.Status, capped)
 }

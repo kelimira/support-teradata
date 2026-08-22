@@ -145,11 +145,19 @@ verdict() {
   # the three-state contract intact. This used to run capture-stream.sh and
   # parse its text with quell-capture -- a command whose own doc comment says
   # "MEASUREMENT INSTRUMENT, NOT THE CONNECTOR".
+  # stderr to a file rather than into the awk pipeline: the connector also
+  # reports what its replication slot is costing the database, and piping
+  # everything into awk swallowed that line. "This is what I cost you" is the
+  # sentence a DBA watching a new tool wants, and an unconsumed slot filling
+  # pg_wal is the failure that gets one uninstalled.
   local txns
-  txns=$("$WORK/quell-stream" -dsn "$STREAM_DSN" -slot "$SLOT" -publication "$PUB" \
-           -source "demo" -ledger "$LEDGER" -out "$WORK/$label.ndjson" 2>&1 |
-         awk '/^streamed [0-9]+ committed/{print $2}')
+  "$WORK/quell-stream" -dsn "$STREAM_DSN" -slot "$SLOT" -publication "$PUB" \
+    -source "demo" -ledger "$LEDGER" -out "$WORK/$label.ndjson" 2> "$WORK/$label.stream.log"
+  txns=$(awk '/^streamed [0-9]+ committed/{print $2}' "$WORK/$label.stream.log")
   dim "  $txns transaction(s) observed"
+  local slotline
+  slotline=$(sed -n 's/^retention: //p' "$WORK/$label.stream.log" | head -1)
+  [ -n "$slotline" ] && dim "  slot: $slotline"
   echo
   # With --via, the evidence crosses the platform's event bus on its way to the
   # verdict, which is the topology a deployment actually has: an agent

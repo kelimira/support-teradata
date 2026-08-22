@@ -232,6 +232,12 @@ func Assess(o Observation, limitBytes uint64) Assessment {
 // The real algorithm, from src/backend/utils/adt/dbsize.c: stay in bytes below
 // 10*1024, then shift by 9 to keep one extra bit and round half-up on the way
 // down. It switches units at 10240, not 1024, and prints integers.
+// HumanBytes renders a byte count the way an operator reads one. Exported
+// because the number is for a person: a connector reporting what its slot costs
+// the database should not have to reimplement the formatting the assessment
+// already uses, or the same figure appears two ways in one product.
+func HumanBytes(n uint64) string { return humanBytes(n) }
+
 func humanBytes(n uint64) string {
 	const limit = 10 * 1024
 	const limit2 = limit * 2

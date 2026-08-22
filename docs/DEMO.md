@@ -102,6 +102,19 @@ end. It never creates a slot you did not watch it create: a slot holds
 write-ahead log on your primary, so leaving one behind is the failure mode that
 gets a tool uninstalled.
 
+Each beat also prints what the replication slot is holding:
+
+    slot: slot quell_demo_1234 holds 869 kB of write-ahead log, status "reserved";
+          no cap set (max_slot_wal_keep_size = -1) …
+
+Say it if a DBA is in the room, because it is the question they are actually
+asking:
+
+> *"That is what we cost you right now, and the tool tells you unprompted. A
+> replication slot nobody consumes holds write-ahead log on your primary — a
+> tool that can fill `pg_wal` takes down the database it was hired to protect,
+> and you should not have to go looking to find out."*
+
 **Beat 2.** Let it run, then:
 
 > *"Thousands of rows were just deleted. A retention purge, a table truncated and
