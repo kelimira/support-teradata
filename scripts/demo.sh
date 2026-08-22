@@ -40,6 +40,13 @@ U="${3:-replicator}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 WORK="$(mktemp -d)"
+
+# The durable evidence record, and it is a beat of the demo rather than
+# plumbing. docs/design/integration.md puts the ledger between the source and
+# the features: a finding computed from a buffer says "this is what I saw", and
+# one computed from the ledger says "this is what is on the record" -- which is
+# the sentence a recovery conversation actually needs.
+LEDGER="$WORK/evidence.ndjson"
 SLOT="quell_demo_$$"
 
 cd "$ROOT"
@@ -148,10 +155,10 @@ verdict() {
   fi
 
   if [ ${#read_from[@]} -gt 0 ]; then
-    "$WORK/quell" -source "demo" "${read_from[@]}" -sizes-counted -sizes "$before" -sizes-after "$after" \
+    "$WORK/quell" -source "demo" "${read_from[@]}" -ledger "$LEDGER" -sizes-counted -sizes "$before" -sizes-after "$after" \
       | tee "$WORK/$label.out"
   else
-    "$WORK/quell" -source "demo" -sizes-counted -sizes "$before" -sizes-after "$after" < "$WORK/$label.ndjson" \
+    "$WORK/quell" -source "demo" -ledger "$LEDGER" -sizes-counted -sizes "$before" -sizes-after "$after" < "$WORK/$label.ndjson" \
       | tee "$WORK/$label.out"
   fi
   local code="${PIPESTATUS[0]}"
@@ -352,6 +359,22 @@ printf '  ordinary work (purge · reload · backfill · live traffic)   %s\n' \
 share=$(grep -oE 'up to [0-9.]+% of a single relation' "$WORK/attack.out" 2>/dev/null | head -1)
 printf '  one destructive transaction                               %s\n' \
   "$([ "$attack_code" -eq 2 ] && printf 'FINDING, %s' "${share:-see above}" || printf "exit $attack_code")"
+echo
+
+# The record, as a beat. This is the sentence a recovery conversation needs:
+# not "the tool said so" but "here is what is on file, and you can read it
+# without the tool".
+if [ -s "$LEDGER" ]; then
+  printf '  %-58s %s\n' "durable evidence on the record" "$(wc -l < "$LEDGER" | tr -d ' ') transaction(s)"
+  dim "
+  That record is the file the verdict was computed from, not a log written
+  beside it. It is NDJSON, one committed transaction per line, fsynced before
+  the position behind it was released — so a restart resumes rather than
+  forgets, and an auditor with no copy of Quell can still read it:"
+  echo
+  head -c 200 "$LEDGER" | sed 's/^/    /'
+  printf '…\n'
+fi
 echo
 dim "  Table sizes were counted exactly before each window and supplied to Quell.
   Nothing in the tree samples them automatically yet, and the estimate a

@@ -26,6 +26,7 @@ import (
 	"github.com/kelimira/quell/internal/enrich"
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/features"
+	"github.com/kelimira/quell/internal/ledger"
 	"github.com/kelimira/quell/internal/rules"
 )
 
@@ -38,6 +39,8 @@ func main() {
 	busIdle := flag.Duration("bus-idle", 2*time.Second, "stop consuming once the bus has been quiet this long")
 	threshold := flag.Float64("proportion-threshold", rules.DefaultConfig().ProportionThreshold,
 		"proportion of a relation at or above which destruction is reported")
+	ledgerPath := flag.String("ledger", "",
+		"append accepted evidence to a durable ledger at this path, and judge what it holds")
 	counted := flag.Bool("sizes-counted", false,
 		"the sizes given to -sizes are exact counts, not estimates; without this a below-threshold all-clear is reported as undecidable")
 	flag.Parse()
@@ -51,6 +54,12 @@ func main() {
 	}
 	if err != nil {
 		fail("reading evidence: %v", err)
+	}
+	if *ledgerPath != "" {
+		envelopes, err = throughTheLedger(*ledgerPath, envelopes)
+		if err != nil {
+			fail("%v", err)
+		}
 	}
 	if len(envelopes) == 0 {
 		// Not an error to report as "nothing happened": a run over no evidence
@@ -210,4 +219,91 @@ func consumeBus(url, sourceID string, idle time.Duration) ([]evidence.Envelope, 
 	}
 
 	return got.Envelopes, nil
+}
+
+// throughTheLedger stores the evidence durably and returns what the ledger
+// holds, which is what the verdict is then computed from.
+//
+// READ BACK RATHER THAN PASSED THROUGH, and that is the whole point. A finding
+// computed from a buffer says "this is what I saw"; a finding computed from the
+// ledger says "this is what is on the record" -- and the record is a file
+// somebody can read months later without this program. For a product whose
+// claim is an auditable account of what was destroyed, those are different
+// sentences.
+//
+// It also makes the architecture diagram true. `docs/design/integration.md` §12
+// puts the ledger between the source and the features, and until now cmd/quell
+// went straight from evidence to features, so the durable record was a library
+// with no caller on the path anybody runs.
+//
+// Redelivered transactions collapse here rather than being counted twice: the
+// ledger is keyed on the logical id, so feeding the same capture twice produces
+// one verdict over one set of transactions.
+func throughTheLedger(path string, envelopes []evidence.Envelope) ([]evidence.Envelope, error) {
+	led, err := ledger.OpenFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer led.Close()
+
+	ctx := context.Background()
+
+	// Streams in the order they first appear, so the evidence comes back in the
+	// order it arrived rather than in map order.
+	type stream struct{ source, lineage string }
+	var order []stream
+	seen := map[stream]bool{}
+
+	// THE WINDOW, not the whole record.
+	//
+	// The ledger accumulates across runs -- that is what durable means -- so
+	// reading it back wholesale judges every window at once. Measured in the
+	// demo: beat 3 evaluated beat 2's 287 benign transactions together with the
+	// destructive one, called a reload an explanation for part of it, and
+	// dropped the finding from HIGH to MEDIUM. A verdict is about a window; the
+	// record is about everything.
+	//
+	// So the ledger is asked for these transactions specifically. Each envelope
+	// returned is still the one the ledger holds rather than the one in hand,
+	// which is the property worth having: the verdict is computed from what was
+	// durably stored, and a transaction the ledger somehow lost would go
+	// missing from the verdict rather than be quietly judged from memory.
+	window := map[string]bool{}
+
+	for _, e := range envelopes {
+		if _, err := led.Accept(ctx, e); err != nil {
+			return nil, fmt.Errorf("accepting %s: %w", e.LogicalID(), err)
+		}
+		window[e.LogicalID()] = true
+		k := stream{e.SourceID, e.Lineage}
+		if !seen[k] {
+			seen[k] = true
+			order = append(order, k)
+		}
+	}
+
+	var out []evidence.Envelope
+	for _, k := range order {
+		held, err := led.Since(ctx, k.source, k.lineage, evidence.Position{}, 0)
+		if err != nil {
+			return nil, fmt.Errorf("reading the ledger back: %w", err)
+		}
+		for _, e := range held {
+			if window[e.LogicalID()] {
+				out = append(out, e)
+			}
+		}
+	}
+
+	if len(out) != len(window) {
+		// The ledger accepted them and did not hand them all back. That is the
+		// failure this component exists to make impossible, so it is an error
+		// rather than a shorter verdict.
+		return nil, fmt.Errorf("the ledger accepted %d transaction(s) and returned %d; "+
+			"a verdict over the difference would be a measurement of what survived",
+			len(window), len(out))
+	}
+
+	fmt.Fprintf(os.Stderr, "ledger: %d transaction(s) on the record at %s\n", led.Len(), path)
+	return out, nil
 }

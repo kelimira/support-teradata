@@ -174,6 +174,14 @@ func rows(op evidence.Operation, rel string, n, firstKey int) []evidence.Change 
 }
 
 func tx(ordinal uint64, changes ...evidence.Change) evidence.Envelope {
+	// Renumber, because the evidence contract requires seq contiguous from 0
+	// and `rows` numbers from 1. Nothing noticed until the ledger joined the
+	// path: cmd/quell computed features over these fixtures happily, and
+	// ledger.Accept refuses them -- it stores evidence, it does not repair it.
+	// The fixtures were describing a stream PostgreSQL cannot emit.
+	for i := range changes {
+		changes[i].Seq = i
+	}
 	return evidence.Envelope{
 		SchemaVersion:  evidence.SchemaVersion,
 		SourceID:       "test",
@@ -985,5 +993,70 @@ func TestTheProportionThresholdFlagReachesTheRuleStage(t *testing.T) {
 	high := run(t, stdin, "-sizes-counted", "-sizes", sizesFile(t, `{"public.orders":3}`), "-proportion-threshold", "0.99")
 	if high.exit != 0 {
 		t.Errorf("with -proportion-threshold 0.99, 66.7%% must not be a finding; exit %d\n%s", high.exit, high.stdout)
+	}
+}
+
+// THE LEDGER RECORDS EVERYTHING; THE VERDICT IS ABOUT A WINDOW.
+//
+// Reading the whole ledger back judges every window at once. Measured in the
+// demo when this was first written: beat 3 evaluated beat 2's 287 benign
+// transactions together with the destructive one, called a reload an
+// explanation for part of it, and dropped the finding from HIGH to MEDIUM.
+//
+// Two runs against one ledger: the second must judge only what it was given,
+// while the record keeps both.
+func TestTheLedgerAccumulatesButTheVerdictDoesNot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "evidence.ndjson")
+	sizes := sizesFile(t, `{"public.orders":100,"public.audit":100}`)
+
+	// A quiet window first: two deletions, nowhere near the threshold.
+	quiet := ndjson(t, tx(1, rows(evidence.OpDelete, "public.audit", 2, 1)...))
+	first := run(t, quiet, "-sizes-counted", "-sizes", sizes, "-ledger", path)
+	if first.exit != 0 {
+		t.Fatalf("the quiet window exited %d:\nstdout: %s\nstderr: %s", first.exit, first.stdout, first.stderr)
+	}
+
+	// Then a destructive one, against the SAME ledger.
+	destructive := ndjson(t, tx(2, rows(evidence.OpDelete, "public.orders", 95, 1)...))
+	second := run(t, destructive, "-sizes-counted", "-sizes", sizes, "-ledger", path)
+
+	if second.exit != 2 {
+		t.Fatalf("the destructive window exited %d, want 2 (a finding): %s\n%s",
+			second.exit, second.stdout, second.stderr)
+	}
+	if !strings.Contains(second.stdout, "95 rows deleted") {
+		t.Errorf("the second verdict counted transactions from the first window; "+
+			"a verdict is about a window and the record is about everything:\n%s", second.stdout)
+	}
+
+	// And the record holds both, which is the half that must accumulate.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the ledger: %v", err)
+	}
+	lines := strings.Count(strings.TrimRight(string(raw), "\n"), "\n") + 1
+	if lines != 2 {
+		t.Errorf("the ledger holds %d transaction(s) after two windows, want 2", lines)
+	}
+	if !strings.Contains(second.stderr, "2 transaction(s) on the record") {
+		t.Errorf("the run did not report the size of the record: %q", second.stderr)
+	}
+}
+
+// A ledger that loses evidence between Accept and read-back must fail loudly,
+// not produce a shorter verdict — a finding computed over the difference is a
+// measurement of what survived.
+func TestEveryTransactionIsReadBackFromTheLedger(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "evidence.ndjson")
+	sizes := sizesFile(t, `{"public.orders":100}`)
+
+	r := run(t, ndjson(t, tx(1, rows(evidence.OpDelete, "public.orders", 4, 1)...)),
+		"-sizes-counted", "-sizes", sizes, "-ledger", path)
+	if r.exit != 0 {
+		t.Fatalf("exit %d: %s\n%s", r.exit, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "4 rows deleted") {
+		t.Errorf("the verdict did not describe the evidence read back:\n%s", r.stdout)
 	}
 }

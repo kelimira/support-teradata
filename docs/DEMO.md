@@ -116,6 +116,18 @@ Then click the incident on the dashboard, and open **Signals**:
 > *"Delete-then-refill was checked and rejected — the removed rows were not
 > replaced. The reasoning is on the record, not just the verdict."*
 
+**The summary.** The last line of the run is the one worth pausing on:
+
+> *"Every transaction the demo just watched is on a durable record — and that
+> record is the file the verdict was computed from, not a log written beside it.
+> One committed transaction per line, fsynced before the replication position
+> behind it was released. An auditor with no copy of Quell can read it with
+> `cat`."*
+
+That is the architecture working as drawn: `docs/design/integration.md` §12 puts
+the ledger between the source and the features, and the verdict is judged on
+what the ledger holds.
+
 ## If something goes wrong
 
 | symptom | cause | do this |
