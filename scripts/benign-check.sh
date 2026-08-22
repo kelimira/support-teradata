@@ -82,7 +82,12 @@ for mode in isolated stream; do
     # -sizes-counted: workload.sh counts exactly, so this harness may vouch for
     # its denominators. Without it a below-threshold result is reported as
     # undecidable (#103), and this measurement would stop meaning "silent".
-    "$WORK/quell" -source "benign-$name" -sizes-counted -sizes "$DIR/$mode/$name.before.json" \
+    # BEFORE and AFTER. workload.sh has always written the after-sample and
+    # nothing read it, so every grade here rested on a denominator with no
+    # second opinion. The pair is what catches destruction the stream could not
+    # witness -- and what stops a wrong denominator from passing as silence.
+    "$WORK/quell" -source "benign-$name" -sizes-counted \
+      -sizes "$DIR/$mode/$name.before.json" -sizes-after "$DIR/$mode/$name.after.json" \
       < "$nd" > "$WORK/out" 2>&1
     code=$?
     graded=$((graded + 1))

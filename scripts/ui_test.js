@@ -109,8 +109,14 @@ async function main() {
   check('says no incidents', /No incidents/i.test(emptyText),
     emptyText.slice(0, 120));
 
-  // --- ingest two real findings -------------------------------------------
-  for (const f of ['finding.json', 'below-threshold.json']) {
+  // --- ingest three real findings -----------------------------------------
+  //
+  // gap.json is a below-threshold verdict that ALSO carries an unexplained
+  // collapse: the stream saw 1000 deletions while the table went from 2000 rows
+  // to none, so 1000 rows left with no event to explain them. It is the shape
+  // that before+after sampling produces and a before-sample alone cannot, and
+  // the dashboard has to show it as more than an all-clear.
+  for (const f of ['finding.json', 'below-threshold.json', 'gap.json']) {
     const body = fs.readFileSync(path.join(ROOT, 'testdata/ui', f));
     const res = await fetch(`${base}/ingest`, { method: 'POST', body });
     if (!res.ok) { console.log(`ingest ${f} failed: ${res.status}`); process.exit(1); }
@@ -140,6 +146,28 @@ async function main() {
   check('its headline names the share', /95\.0% of a single relation/.test(text));
   check('the below-threshold one is not raised as HIGH',
     /below the 60% reporting threshold/.test(text));
+
+  // --- a gap must not read as an all-clear --------------------------------
+  //
+  // The verdict is "below threshold" and the severity is not INFO, because
+  // rows left that nothing accounts for. A viewer scanning the board has to be
+  // able to tell this apart from ordinary quiet.
+  // Read the per-row severity pills, NOT the page text.
+  //
+  // /MEDIUM/ over the body was the first version of this check and it was
+  // vacuous: the stat strip renders CRITICAL / HIGH / MEDIUM / OPEN / TOTAL as
+  // counter LABELS, so the word is on the page whether or not any incident is
+  // medium. Proven by mutation -- removing the gap-to-MEDIUM rule entirely left
+  // this check passing. The pill on the row is what a viewer actually reads,
+  // and it renders truncated ("MEDI"), which is itself why matching page text
+  // felt easier and was wrong.
+  const pills = await page.locator('.sev-pill').allInnerTexts();
+  check('the collapse is on the board as medium, not INFO',
+    pills.some(p => /^MED/i.test(p)),
+    `a below-threshold verdict with unexplained rows was drawn as an all-clear; pills: ${JSON.stringify(pills)}`);
+  check('and says rows left with nothing to explain them',
+    /no event to explain them/.test(text),
+    'the gap is the reason this is not silence, and it is not on screen');
 
   // --- the detail panel ----------------------------------------------------
   //

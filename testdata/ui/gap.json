@@ -1,0 +1,75 @@
+{
+    "finding_id": "16b547d91e4b6c29",
+    "ruleset_version": "1",
+    "feature_version": "1",
+    "source_id": "ui-fixture-gap",
+    "verdict": "below_threshold",
+    "severity": "none",
+    "tables": [
+        {
+            "relation": "app.orders",
+            "rows_deleted": 1000,
+            "truncated": false,
+            "table_size": 2000,
+            "size_known": true,
+            "proportion": 0.5,
+            "refilled": false,
+            "keys_numeric": true,
+            "keys_composite": false,
+            "extent_observed": false,
+            "key_shape_known": false,
+            "prefix_extent": 0,
+            "key_density": 0
+        }
+    ],
+    "relations": [
+        "app.orders"
+    ],
+    "relations_touched": [
+        "app.orders"
+    ],
+    "rows_deleted": 1000,
+    "relations_truncated": 0,
+    "proportion": 0.5,
+    "proportion_known": true,
+    "proportion_coverage": 1,
+    "gaps": [
+        {
+            "relation": "app.orders",
+            "unexplained_rows": 1000,
+            "reason": "2000 rows left with only 1000 accounted for by the stream; 1000 rows (50.0% of the relation) vanished with no event to explain them"
+        }
+    ],
+    "observed": {
+        "first_destructive": {
+            "transaction_ref": "900",
+            "commit_position": "0/2000",
+            "commit_time": "2026-08-21T00:00:00.000000Z"
+        },
+        "last_destructive": {
+            "transaction_ref": "900",
+            "commit_position": "0/2000",
+            "commit_time": "2026-08-21T00:00:00.000000Z"
+        },
+        "destructive_transactions": 1,
+        "evidence_ids": [
+            "repro:1:0000000000002000"
+        ]
+    },
+    "benign_patterns_checked": [
+        {
+            "name": "delete-then-refill",
+            "applied": true,
+            "suppresses": false,
+            "detail": "removed rows were replaced at a ratio of 0.00, too low to account for the removal"
+        },
+        {
+            "name": "batch-quantisation",
+            "applied": false,
+            "reason": "recorded, not applied: quantisation describes a job, and this window is not known to be one job (#47)",
+            "suppresses": false,
+            "detail": "modal transaction size 1000, 100% of destructive transactions at that size, 1 distinct sizes"
+        }
+    ],
+    "explanation": "1000 rows deleted, at most 50.0% of any one observed relation left unaccounted for, below the 60% reporting threshold. SEPARATELY, 1000 row(s) left [app.orders] with no event to explain them, so this percentage bounds only what the stream could see"
+}

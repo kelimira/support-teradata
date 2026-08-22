@@ -104,6 +104,24 @@ show_sizes() {
 # exit code: 0 silent, 2 finding, 3 undecidable.
 verdict() {
   local label="$1" before="$2"
+
+  # Sizes AFTER the window, taken before the slot is drained so nothing in the
+  # window is still arriving.
+  #
+  # A before-sample alone cannot tell a small deletion from a large one against
+  # a denominator that was wrong: 1000 rows removed from a table declared at
+  # 2000 is 50% and below the threshold, whether the table now holds 1000 rows
+  # or none (issue #103). The pair can. If 2000 became 0 while the stream
+  # carried 1000 deletions, 1000 rows left with nothing to explain them, and
+  # internal/enrich says so.
+  #
+  # It also covers what the stream structurally cannot see. PostgreSQL does not
+  # replicate DDL, so a dropped partition removes every row and produces ZERO
+  # events -- absence of evidence and evidence of absence are otherwise
+  # indistinguishable, and one of them is an attack.
+  local after="$WORK/$label.after.json"
+  sizes > "$after"
+
   bash "$HERE/capture-stream.sh" "$C" "$DB" "$U" "$SLOT" > "$WORK/$label.tsv"
   local txns
   txns=$("$WORK/quell-capture" -out "$WORK/$label.ndjson" < "$WORK/$label.tsv" 2>/dev/null |
@@ -130,10 +148,10 @@ verdict() {
   fi
 
   if [ ${#read_from[@]} -gt 0 ]; then
-    "$WORK/quell" -source "demo" "${read_from[@]}" -sizes-counted -sizes "$before" \
+    "$WORK/quell" -source "demo" "${read_from[@]}" -sizes-counted -sizes "$before" -sizes-after "$after" \
       | tee "$WORK/$label.out"
   else
-    "$WORK/quell" -source "demo" -sizes-counted -sizes "$before" < "$WORK/$label.ndjson" \
+    "$WORK/quell" -source "demo" -sizes-counted -sizes "$before" -sizes-after "$after" < "$WORK/$label.ndjson" \
       | tee "$WORK/$label.out"
   fi
   local code="${PIPESTATUS[0]}"
@@ -150,7 +168,7 @@ verdict() {
     # consumed off the stream, and a second read would find nothing. The two
     # runs agree because the finding is derived from the evidence, and the
     # evidence is the same either way -- proven byte for byte.
-    "$WORK/quell" -source "demo" -json -sizes-counted -sizes "$before" \
+    "$WORK/quell" -source "demo" -json -sizes-counted -sizes "$before" -sizes-after "$after" \
       < "$WORK/$label.ndjson" > "$WORK/$label.json" 2>/dev/null
     if curl -fsS -XPOST --data-binary @"$WORK/$label.json" "$UI/ingest" >/dev/null 2>&1; then
       dim "  posted to the dashboard at $UI"

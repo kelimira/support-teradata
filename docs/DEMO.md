@@ -147,9 +147,11 @@ Have the recording ready even if you intend to run it live.
 
 Worth knowing before someone asks.
 
-- **Table sizes are supplied, not sampled.** The demo counts them exactly before
-  each window. Nothing in the tree samples them automatically, and the estimate a
-  production deployment would use is unreliable (#103).
+- **Table sizes are counted exactly, not sampled.** The demo counts them before
+  *and after* each window, so a wrong denominator cannot pass as silence: if a
+  table went from 2000 rows to none while the stream carried 1000 deletions, the
+  missing 1000 are reported. `cmd/quell-sizes` is what a production deployment
+  would use instead, and its output is an estimate rather than a count (#103).
 - **Nothing here survives a restart.** The ledger is in memory (#102).
 - **There is no onset estimate.** The finding says where destruction was *seen*,
   never where it began — that is a deliberate refusal, not a gap in the demo.
