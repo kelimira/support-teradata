@@ -556,12 +556,36 @@ off, sorted map keys, and a fixed-width microsecond timestamp layout.
 instant would serialize two different ways. Byte-stable replay is the fitness
 function for the whole pipeline (§8.1), and it starts here.
 
-**One transaction per line, and the line limit is a memory bound.** An envelope
+**One transaction per line, and the line limit bounds THE READER.** An envelope
 is a whole committed transaction held as a single value, and decoded it costs
 several times its wire size. `DefaultMaxLineBytes` is 64 MiB, which holds roughly
 730,000 row-changes — measured at about 92 bytes per single-column-key deletion,
 so a 100,000 row deletion is 8.7 MiB. It is configurable, and exceeding it is an
 error naming the line and the limit, never a truncation.
+
+**It is not a bound on the live path, and this paragraph used to say it was.**
+`DefaultMaxLineBytes` lives in `evidence/codec.go` and bounds `ReadNDJSON`, which
+`replication`, `pipeline` and `pgoutput` reach **zero times**. Nothing caps an
+in-progress transaction decoded from a replication stream. Measured, with
+distinct values per row (`go test ./internal/pgoutput -bench TransactionMemory`):
+
+| row width | bytes per change | one 730,000-change transaction |
+|---|---|---|
+| id only | 721 | **502 MB** |
+| ~120 bytes | 833 | **580 MB** |
+| ~600 bytes | 1,345 | **937 MB** |
+
+So the figure the doc quoted was an order of magnitude low, for a code path it
+does not cover.
+
+**And the obvious fix is a trap worth naming.** A per-transaction change cap
+bounds the memory and blinds the product to its primary case: the largest
+transaction in the stream is the one a mass deletion produces, so a cap that
+refuses or truncates it loses exactly the evidence Quell exists to keep. Any
+bound here has to degrade toward *summarising* a huge transaction — keeping
+counts and per-relation totals while dropping per-row detail — rather than
+toward dropping it. That is a different piece of work from a limit check, and
+issue #107 carries it.
 
 Removing the bound would be worse than a low one: an unbounded reader turns a
 corrupt file with no newline into an out-of-memory crash rather than an error.
