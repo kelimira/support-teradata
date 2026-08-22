@@ -15,6 +15,8 @@ help:
 	@echo "  separation    feature table per scenario, and whether the risky pairs differ"
 	@echo "  boundary      how far each estimator misses the transaction where an attack began"
 	@echo "  demo          narrated demo: ordinary work is silent, one transaction is not"
+	@echo "  demo-auto     the same demo without the pauses, for recording"
+	@echo "  demo-validate will the demo work? both paths, the board, and the failure modes"
 	@echo "  ui-test       drive the dashboard through a real browser (nightly, not in check)"
 	@echo "  benign-check  false positives on a live database, with a positive control"
 	@echo "  rules         M2 exit gate: findings on the malicious corpus, none on the benign"

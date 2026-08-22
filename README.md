@@ -7,10 +7,13 @@ activity as it happens — what was destroyed, how much of it, and **the exact
 transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
-> **Status:** M1 met, M2 partly met, M3 mostly built. 20 packages, 24 corpus
-> scenarios and 7 commands exist, and the connector now streams from a live
-> PostgreSQL. The coverage gap the scope rests on is measured rather than assumed
-> (§1.1.1 of the design).
+> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 20 packages,
+> 24 corpus scenarios and 7 commands exist, and the connector streams from a live
+> PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,
+> and a slot-retention valve that fires: the first two hold — against a ledger
+> that now survives the process, which is what they were previously being
+> asserted without — and the valve is the one left. The coverage gap the scope
+> rests on is measured rather than assumed (§1.1.1 of the design).
 >
 > The central claim — that bulk deletion can be separated from routine database
 > work at an acceptable false-positive rate — has a **first answer, and it is
