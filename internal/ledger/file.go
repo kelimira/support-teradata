@@ -1,0 +1,374 @@
+package ledger
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+
+	"github.com/kelimira/quell/internal/evidence"
+)
+
+// File is a ledger that survives the process.
+//
+// # Why this exists
+//
+// The pipeline's founding rule is that a source may never acknowledge a
+// position whose evidence is not durably accepted. Until this existed the only
+// implementation was a map in memory, so the rule was enforced against a
+// promise nothing could keep: a run accepted ten transactions, told PostgreSQL
+// it could release the write-ahead log, and a restart found ONE. Nine
+// transactions and 450 deleted rows were gone permanently, and nothing reported
+// a loss (issue #102).
+//
+// # Why a file rather than SQLite
+//
+// The ledger needs durability and idempotency, not SQL. `Accept`, `Get`,
+// `Since` and `Accepted` are an append-only log with an index over it, and the
+// conformance suite already says exactly what they must do. Against that, the
+// cgo driver breaks the static cross-compilation single-binary distribution
+// rests on, and the pure-Go one is a very large transpiled dependency for a
+// project whose whole module list is two entries.
+//
+// There is a second reason, and it is the one that decides it. This file is the
+// EVIDENCE. A record somebody can read with `cat`, months later, on a machine
+// that has never heard of Quell, is a better artifact than a database file that
+// needs a matching library version to open. The format is the same NDJSON the
+// rest of the product speaks.
+//
+// # Durability
+//
+// Every accepted transaction is written and FSYNCED BEFORE Accept RETURNS.
+// That is the whole point: the caller acknowledges on the strength of this
+// return value, and an fsync deferred for throughput would put the defect back
+// exactly where it was. One transaction per fsync is slow -- a few milliseconds
+// each -- and that is a deliberate trade of throughput for the property the
+// component exists to provide.
+//
+// # Crash recovery
+//
+// A record is one line ending in a newline. A crash mid-write leaves a partial
+// line at the end of the file, which is TRUNCATED on open: everything after the
+// last newline is discarded, because a half-written transaction was never
+// acknowledged and must not be read as though it were.
+//
+// A complete line that does not parse is a different thing and is NOT
+// discarded. It means the file was corrupted rather than interrupted, and
+// silently dropping evidence is the defect this component exists to prevent, so
+// opening fails and says which line.
+type File struct {
+	mu   sync.Mutex
+	path string
+	f    *os.File
+	size int64
+
+	// byID locates a record without holding it. Keeping the envelopes in memory
+	// would make this a memory ledger that also writes to disk, and the reason
+	// to have it is that the evidence outlives the process.
+	byID map[string]record
+
+	streams map[streamKey]*fileStream
+
+	// syncs counts completed fsyncs, so a test can assert that one happened
+	// before Accept returned. It checks the CALL, not the hardware: no test
+	// running in a process can observe a missing fsync, because Close flushes
+	// to the operating system and a reopen in the same session reads the data
+	// back whether or not it ever reached a platter. Only losing power
+	// distinguishes them. This exists to catch the plausible regression --
+	// somebody moving the sync out of the hot path for throughput -- rather
+	// than to claim the property is proven.
+	syncs int
+}
+
+type record struct {
+	offset int64
+	length int
+}
+
+type fileStream struct {
+	entries  []fileEntry
+	accepted evidence.Position
+	hasAny   bool
+}
+
+type fileEntry struct {
+	ordinal   uint64
+	logicalID string
+}
+
+// OpenFile opens or creates a ledger at path, recovering whatever is already
+// there.
+func OpenFile(path string) (*File, error) {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("ledger directory %s: %w", dir, err)
+		}
+	}
+
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("opening ledger %s: %w", path, err)
+	}
+
+	l := &File{
+		path:    path,
+		f:       f,
+		byID:    map[string]record{},
+		streams: map[streamKey]*fileStream{},
+	}
+	if err := l.recover(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// Path is where this ledger is stored, so an operator can find the evidence.
+func (l *File) Path() string { return l.path }
+
+// recover reads the existing log, builds the index, and discards a trailing
+// partial record.
+func (l *File) recover() error {
+	if _, err := l.f.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewinding ledger: %w", err)
+	}
+
+	r := bufio.NewReaderSize(l.f, 1<<20)
+	var offset int64
+	line := 0
+
+	for {
+		buf, err := r.ReadBytes('\n')
+		if len(buf) > 0 && (err == nil || errors.Is(err, io.EOF)) {
+			if err != nil {
+				// No trailing newline: the process died mid-write. Everything
+				// from here on was never acknowledged.
+				break
+			}
+			line++
+			env, uerr := evidence.Unmarshal(bytes.TrimRight(buf, "\n"))
+			if uerr != nil {
+				// Complete but unreadable: corrupted, not interrupted. Refusing
+				// is the point -- a ledger that skips a record it cannot read
+				// is lossy in exactly the way this component exists to prevent.
+				return fmt.Errorf("ledger %s line %d is complete but does not parse, so the file is corrupt rather than truncated: %w",
+					l.path, line, uerr)
+			}
+			l.index(env, offset, len(buf))
+			offset += int64(len(buf))
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("reading ledger %s: %w", l.path, err)
+		}
+	}
+
+	// Discard anything after the last complete record.
+	if err := l.f.Truncate(offset); err != nil {
+		return fmt.Errorf("truncating a partial record from %s: %w", l.path, err)
+	}
+	if _, err := l.f.Seek(offset, io.SeekStart); err != nil {
+		return fmt.Errorf("seeking to the end of %s: %w", l.path, err)
+	}
+	l.size = offset
+	return nil
+}
+
+// index records one already-durable envelope. It does not write anything.
+func (l *File) index(e evidence.Envelope, offset int64, length int) {
+	id := e.LogicalID()
+	l.byID[id] = record{offset: offset, length: length}
+
+	key := streamKey{sourceID: e.SourceID, lineage: e.Lineage}
+	s := l.streams[key]
+	if s == nil {
+		s = &fileStream{}
+		l.streams[key] = s
+	}
+	s.insert(fileEntry{ordinal: e.Commit.Ordinal, logicalID: id})
+	if !s.hasAny || s.accepted.Ordinal < e.Commit.Ordinal {
+		s.accepted, s.hasAny = e.Commit, true
+	}
+}
+
+func (s *fileStream) insert(e fileEntry) {
+	i := sort.Search(len(s.entries), func(i int) bool { return s.entries[i].ordinal >= e.ordinal })
+	s.entries = append(s.entries, fileEntry{})
+	copy(s.entries[i+1:], s.entries[i:])
+	s.entries[i] = e
+}
+
+// Accept stores a transaction durably, or reports that it was already stored.
+func (l *File) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	// Everything fallible before anything is mutated: a rejected envelope must
+	// leave nothing behind, on disk least of all.
+	if err := e.Validate(); err != nil {
+		return false, fmt.Errorf("%w: %w", ErrInvalidEvidence, err)
+	}
+	canonical, err := evidence.Marshal(e)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", ErrInvalidEvidence, err)
+	}
+
+	id := e.LogicalID()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if stored, exists := l.byID[id]; exists {
+		have, err := l.readAt(stored)
+		if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(have, canonical) {
+			return false, fmt.Errorf("%w: %s", ErrConflictingEvidence, id)
+		}
+		return false, nil
+	}
+
+	line := append(append([]byte{}, canonical...), '\n')
+	n, err := l.f.WriteAt(line, l.size)
+	if err != nil {
+		// A short or failed write may have left bytes behind. Put the file back
+		// where it was, so the next open does not recover a record this call
+		// reported as not accepted.
+		if n > 0 {
+			_ = l.f.Truncate(l.size)
+		}
+		return false, fmt.Errorf("writing to ledger %s: %w", l.path, err)
+	}
+	// BEFORE returning, not after. The caller acknowledges a replication
+	// position on the strength of this return value.
+	if err := l.f.Sync(); err != nil {
+		_ = l.f.Truncate(l.size)
+		return false, fmt.Errorf("syncing ledger %s: %w", l.path, err)
+	}
+	l.syncs++
+
+	l.index(e, l.size, len(line))
+	l.size += int64(len(line))
+	return true, nil
+}
+
+// readAt returns the canonical bytes of one stored record, without its newline.
+func (l *File) readAt(r record) ([]byte, error) {
+	buf := make([]byte, r.length)
+	if _, err := l.f.ReadAt(buf, r.offset); err != nil {
+		return nil, fmt.Errorf("reading ledger %s at %d: %w", l.path, r.offset, err)
+	}
+	return bytes.TrimRight(buf, "\n"), nil
+}
+
+// Get retrieves accepted evidence by logical id.
+func (l *File) Get(ctx context.Context, logicalID string) (evidence.Envelope, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return evidence.Envelope{}, false, err
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	r, ok := l.byID[logicalID]
+	if !ok {
+		return evidence.Envelope{}, false, nil
+	}
+	buf, err := l.readAt(r)
+	if err != nil {
+		return evidence.Envelope{}, false, err
+	}
+	env, err := evidence.Unmarshal(buf)
+	if err != nil {
+		return evidence.Envelope{}, false, fmt.Errorf("ledger %s holds unreadable evidence for %s: %w", l.path, logicalID, err)
+	}
+	return env, true, nil
+}
+
+// Since returns accepted evidence in commit order, strictly after a position.
+func (l *File) Since(ctx context.Context, sourceID, lineage string, after evidence.Position, limit int) ([]evidence.Envelope, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	s := l.streams[streamKey{sourceID: sourceID, lineage: lineage}]
+	if s == nil {
+		return nil, nil
+	}
+
+	i := sort.Search(len(s.entries), func(i int) bool { return s.entries[i].ordinal > after.Ordinal })
+	var out []evidence.Envelope
+	for ; i < len(s.entries); i++ {
+		if limit > 0 && len(out) == limit {
+			break
+		}
+		buf, err := l.readAt(l.byID[s.entries[i].logicalID])
+		if err != nil {
+			return nil, err
+		}
+		env, err := evidence.Unmarshal(buf)
+		if err != nil {
+			return nil, fmt.Errorf("ledger %s holds unreadable evidence for %s: %w", l.path, s.entries[i].logicalID, err)
+		}
+		out = append(out, env)
+	}
+	return out, nil
+}
+
+// Accepted reports the highest durably accepted position for a lineage.
+func (l *File) Accepted(ctx context.Context, sourceID, lineage string) (evidence.Position, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return evidence.Position{}, false, err
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	s := l.streams[streamKey{sourceID: sourceID, lineage: lineage}]
+	if s == nil || !s.hasAny {
+		return evidence.Position{}, false, nil
+	}
+	return s.accepted, true, nil
+}
+
+// Len reports how many transactions are stored, for tests and for reporting.
+func (l *File) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.byID)
+}
+
+// Syncs reports how many times the log has been fsynced. See the field comment:
+// this is a check on the call, not on the disk.
+func (l *File) Syncs() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.syncs
+}
+
+// Close releases the file. Accepted evidence is already durable; there is
+// nothing to flush.
+func (l *File) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil {
+		return nil
+	}
+	err := l.f.Close()
+	l.f = nil
+	return err
+}

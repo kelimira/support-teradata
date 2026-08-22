@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -139,6 +140,61 @@ var _ source.Checkpointer = (*checkpointingSource)(nil)
 func TestFaultMatrix(t *testing.T) {
 	const total = 6
 
+	// Both ledgers, because the crash is only real for one of them.
+	//
+	// This matrix created ONE ledger and reused that object across the
+	// simulated crash. A durable ledger behaves that way, so the test was right
+	// FOR a durable ledger -- and could not observe that the only implementation
+	// was a map in memory. Measured against a live PostgreSQL: ten transactions
+	// accepted, the process restarted, ONE found, 450 deleted rows gone, and a
+	// clean verdict issued over the survivor (#102). The fake was more capable
+	// than the real thing, which is the shape of every blind gate in this
+	// project.
+	//
+	// The file ledger's restart REOPENS the file, so recovery crosses the same
+	// boundary a real restart does. The memory one cannot, and its restart is
+	// honestly labelled as the no-op it is rather than dressed up.
+	for _, impl := range []struct {
+		name string
+		open func(t *testing.T) (ledger.Ledger, func(*testing.T) ledger.Ledger)
+	}{
+		{
+			name: "memory (restart is a no-op; it cannot survive one)",
+			open: func(t *testing.T) (ledger.Ledger, func(*testing.T) ledger.Ledger) {
+				m := ledger.NewMemory()
+				return m, func(*testing.T) ledger.Ledger { return m }
+			},
+		},
+		{
+			name: "file (restart reopens, as a process restart does)",
+			open: func(t *testing.T) (ledger.Ledger, func(*testing.T) ledger.Ledger) {
+				path := filepath.Join(t.TempDir(), "quell.ndjson")
+				l, err := ledger.OpenFile(path)
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				t.Cleanup(func() { l.Close() })
+				return l, func(t *testing.T) ledger.Ledger {
+					if err := l.Close(); err != nil {
+						t.Fatalf("close before restart: %v", err)
+					}
+					reopened, err := ledger.OpenFile(path)
+					if err != nil {
+						t.Fatalf("reopen after the crash: %v", err)
+					}
+					t.Cleanup(func() { reopened.Close() })
+					return reopened
+				}
+			},
+		},
+	} {
+		t.Run(impl.name, func(t *testing.T) {
+			runFaultMatrix(t, total, impl.open)
+		})
+	}
+}
+
+func runFaultMatrix(t *testing.T, total int, open func(*testing.T) (ledger.Ledger, func(*testing.T) ledger.Ledger)) {
 	for _, tc := range []struct {
 		name string
 		// where the fault is placed, as a 1-based operation ordinal
@@ -167,7 +223,7 @@ func TestFaultMatrix(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			store := ledger.NewMemory()
+			store, restart := open(t)
 			envs := txns(t, total)
 
 			// --- the run that dies ---
@@ -240,6 +296,44 @@ func TestFaultMatrix(t *testing.T) {
 			// position and everything before it is gone. If the pipeline
 			// acknowledged further than the ledger stored, the gap is skipped
 			// here and never comes back.
+			// Everything from here on talks to the ledger a restarted process
+			// would find, which for the file implementation means a reopened
+			// file and for the memory one means the same map.
+			store = restart(t)
+
+			// WHAT SURVIVED THE RESTART, asserted before any recovery runs.
+			//
+			// Without this the matrix still cannot see a ledger that forgets:
+			// the replay-from-zero below re-accepts every transaction into an
+			// empty ledger, so the final state is complete whatever the restart
+			// lost. Proven by mutation -- a file ledger whose reopen recovered
+			// nothing passed the entire matrix until this assertion existed.
+			//
+			// The property is the one the whole pipeline rests on: evidence the
+			// ledger accepted before the crash is evidence it still holds after
+			// it, because a replication position was acknowledged on the
+			// strength of that acceptance and the write-ahead log behind it is
+			// gone.
+			afterRestart, err := store.Since(ctx, "fault-src", "1", evidence.Position{}, 1000)
+			if err != nil {
+				t.Fatalf("listing after the restart: %v", err)
+			}
+			if len(afterRestart) != len(atCrash) {
+				t.Errorf("%d transaction(s) were accepted before the crash and %d survived it; "+
+					"the ledger vouched for evidence it could not keep, and the write-ahead "+
+					"log behind it has already been released",
+					len(atCrash), len(afterRestart))
+			}
+			survived := map[string]bool{}
+			for _, e := range afterRestart {
+				survived[e.LogicalID()] = true
+			}
+			for _, e := range atCrash {
+				if !survived[e.LogicalID()] {
+					t.Errorf("%s was accepted before the crash and is absent after it", e.LogicalID())
+				}
+			}
+
 			replayed := pipeline.New(
 				&checkpointingSource{Source: fixture.New("fault-src", envs)}, store)
 			if err := replayed.Run(ctx); err != nil {

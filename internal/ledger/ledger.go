@@ -9,6 +9,16 @@
 // M2, which need no database at all; a persistent one arrives when restart
 // safety becomes load-bearing. Both run the same conformance suite, so the
 // second is judged against exactly the properties the first established.
+//
+// Both now exist. `NewMemory` and `OpenFile`, and `OpenFile` is the one a
+// process that ACKNOWLEDGES must use.
+//
+// That is not a style preference. Acknowledging tells PostgreSQL it may destroy
+// write-ahead log, and Memory cannot keep the promise the acknowledgement rests
+// on: measured against a live server, ten transactions accepted, the process
+// restarted, ONE found, 450 deleted rows gone, and a clean verdict issued over
+// the survivor (#102). Memory remains correct for replay and for tests, where
+// nothing is acknowledged and determinism is the point.
 package ledger
 
 import (

@@ -520,7 +520,9 @@ chosen with that in mind; 32 is.
 
 **What is not fixed: the acknowledgement is still early.** An entry is acked once
 handed to the reader, not once its evidence is durable. That is deliberate — there
-is nowhere durable to have put it. The ledger is in memory (#102), so an ack
+is nowhere durable to have put it in the path as wired. A durable ledger now
+exists (`ledger.OpenFile`, #102) and the live path must use it; until the
+consumer holds one, an ack
 waiting on durability would wait for something that does not exist. Tightening it
 is a follow-up to #102, not a thing to do before it.
 
@@ -557,8 +559,9 @@ Worth recording as observed fact rather than principle.
 Nobody arrived at this through carelessness. The safe ordering requires a
 durability confirmation to travel backwards against the flow of data, and every
 natural way to write the code acknowledges forwards. That is the argument for
-`internal/pipeline`'s invariant costing what it costs, and it is the reason the
-in-memory ledger is a defect rather than a simplification.
+`internal/pipeline`'s invariant costing what it costs, and it is the reason
+relying on the in-memory ledger was a defect rather than a simplification.
+`ledger.OpenFile` closed that one (#102); the two upstream rows remain.
 
 ## 12.7 Deferred, deliberately
 

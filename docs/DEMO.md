@@ -152,7 +152,11 @@ Worth knowing before someone asks.
   table went from 2000 rows to none while the stream carried 1000 deletions, the
   missing 1000 are reported. `cmd/quell-sizes` is what a production deployment
   would use instead, and its output is an estimate rather than a count (#103).
-- **Nothing here survives a restart.** The ledger is in memory (#102).
+- **The demo keeps no ledger at all.** It runs the decision stage over a capture
+  rather than a live acknowledging pipeline, so there is nothing to survive a
+  restart. A durable ledger now exists (`ledger.OpenFile`, #102) for the live
+  path that acknowledges positions; the demo does not use it because it never
+  acknowledges anything.
 - **There is no onset estimate.** The finding says where destruction was *seen*,
   never where it began — that is a deliberate refusal, not a gap in the demo.
 - **The dashboard is a demo surface.** It is dbwatch's own page with Quell
