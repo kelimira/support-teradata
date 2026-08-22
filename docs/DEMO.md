@@ -104,8 +104,9 @@ gets a tool uninstalled.
 
 Each beat also prints what the replication slot is holding:
 
-    slot: slot quell_demo_1234 holds 869 kB of write-ahead log, status "reserved";
-          no cap set (max_slot_wal_keep_size = -1) …
+    slot quell_demo_1234 holds 869 kB of write-ahead log, status "reserved";
+    no cap set (max_slot_wal_keep_size = -1), so no volume will make the
+    server raise unreserved or lost by itself
 
 Say it if a DBA is in the room, because it is the question they are actually
 asking:

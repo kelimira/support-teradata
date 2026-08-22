@@ -125,6 +125,15 @@ type Observation struct {
 	// lost, so its verdict cannot be relied on as the only ceiling. See Unguarded.
 	ServerCapped bool
 
+	// ServerCapUnknown says the server would not tell us. It is the third state
+	// that a bool cannot hold, and it is not the same as "not capped": one is a
+	// fact about the server, the other is a fact about our reading of it.
+	//
+	// It changes nothing about the grade -- an unknown cap is treated as no cap,
+	// which is the conservative direction, because assuming a ceiling that may
+	// not exist is how a slot goes unwatched. What it changes is what we SAY.
+	ServerCapUnknown bool
+
 	// RestartLSN is the position the server must retain from. It is NOT
 	// confirmed_flush_lsn, and the two differ: retention is measured from
 	// restart_lsn, so computing held bytes from the confirmed position
@@ -207,11 +216,22 @@ func Assess(o Observation, limitBytes uint64) Assessment {
 	// No local budget. That is only defensible when the SERVER has a ceiling --
 	// otherwise nothing in this system can ever raise an alarm for this slot.
 	if !o.ServerCapped {
+		// "never ... at any volume" is a claim about the max_slot_wal_keep_size
+		// mechanism specifically, and it is true of that one. PostgreSQL can
+		// still invalidate a slot for other reasons -- insufficient wal_level,
+		// a recovery conflict on a standby, and from 17 an idle slot timeout --
+		// so the sentence names the mechanism rather than promising silence.
+		how := "max_slot_wal_keep_size is unset on the server"
+		if o.ServerCapUnknown {
+			how = "the server would not report whether max_slot_wal_keep_size is set, " +
+				"which is treated as unset because assuming a ceiling that may not exist " +
+				"is how a slot goes unwatched"
+		}
 		return at(Unguarded,
-			"slot %q is holding %s and NOTHING can raise an alarm for it: no budget is "+
-				"configured here, and max_slot_wal_keep_size is unset on the server, so "+
-				"PostgreSQL will never report unreserved or lost at any volume. Set a budget "+
-				"or set max_slot_wal_keep_size", o.Slot, humanBytes(o.HeldBytes))
+			"slot %q is holding %s and NOTHING here can raise an alarm for it on volume: no "+
+				"budget is configured, and %s, so PostgreSQL will not report unreserved or "+
+				"lost however large this grows. Set a budget or set max_slot_wal_keep_size",
+			o.Slot, humanBytes(o.HeldBytes), how)
 	}
 
 	return at(Healthy,

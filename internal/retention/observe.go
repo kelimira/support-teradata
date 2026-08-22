@@ -119,11 +119,25 @@ func (m *Monitor) Observe(ctx context.Context, slot string) (Observation, error)
 	}
 
 	o := Observation{Slot: slot, Exists: true}
-	o.Active = len(row[0]) > 0 && row[0][0] == 't'
+	// nil is SQL NULL; a zero-length slice is an empty value. `len(x) > 0`
+	// cannot tell them apart, and this file spends several comments on the
+	// distinction elsewhere while two columns quietly threw it away.
+	//
+	// It matters most for row[5]. A NULL there means the server would not say
+	// whether max_slot_wal_keep_size is set, and reading that as "not capped"
+	// makes the connector print an unconditional claim it has no basis for --
+	// "no cap set (max_slot_wal_keep_size = -1), so the server will never raise
+	// unreserved or lost by itself". Unknown is not the same as uncapped, and
+	// the difference decides whether anything can raise an alarm for this slot
+	// at all.
+	isTrue := func(cell []byte) bool { return cell != nil && len(cell) > 0 && cell[0] == 't' }
+
+	o.Active = isTrue(row[0])
 	// Empty when the server returned NULL, which is reachable and is handled as
 	// its own case in Assess rather than falling through to healthy.
 	o.Status = string(row[3])
-	o.ServerCapped = len(row[5]) > 0 && row[5][0] == 't'
+	o.ServerCapped = isTrue(row[5])
+	o.ServerCapUnknown = row[5] == nil
 
 	// row[4] can be NULL for the same reason row[1] can: a slot reserving no
 	// write-ahead log has no restart position to subtract from, so the

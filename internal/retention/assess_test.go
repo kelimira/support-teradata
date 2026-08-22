@@ -32,6 +32,17 @@ func TestAssessLevels(t *testing.T) {
 		"unreserved beats a healthy byte count": {slot(1, "unreserved"), budget, AtRisk},
 		"lost beats unreserved":                 {slot(1, "lost"), budget, Lost},
 		"lost even with no budget":              {slot(0, "lost"), 0, Lost},
+
+		// THE PRECEDENCE CASES ABOVE DID NOT TEST PRECEDENCE. All three hold a
+		// single byte against a 1 GiB budget, so the budget branch never fires
+		// and the ORDER of the two branches is never exercised -- moving the
+		// budget check above the status switch changed no test result.
+		//
+		// These are the cases where both branches would fire and only one may
+		// win. Getting it wrong downgrades a data-loss alarm to a disk signal,
+		// which is exactly what the comment on that ordering says it prevents.
+		"lost while also over budget":       {slot(2 << 30, "lost"), budget, Lost},
+		"unreserved while also over budget": {slot(2 << 30, "unreserved"), budget, AtRisk},
 	} {
 		if got := Assess(tc.o, tc.limit).Level; got != tc.want {
 			t.Errorf("%s: level = %v, want %v", name, got, tc.want)
@@ -215,5 +226,72 @@ func TestANullStatusIsRecognisedRatherThanAssumed(t *testing.T) {
 	// so there is nothing for an alarm to be about.
 	if got := Assess(o, 0).Level; got != Healthy {
 		t.Errorf("a slot reserving no WAL assessed as %v with no budget, want healthy", got)
+	}
+}
+
+// A SERVER THAT CONTRADICTS ITSELF IS NOT AN ALL-CLEAR.
+//
+// A NULL wal_status means the slot reserves no write-ahead log. That is
+// genuinely safe -- but only when the rest of the row agrees. A server that
+// declines to state a status while the slot demonstrably holds a position is
+// contradicting itself, and the guard for it (`o.RestartLSN == 0`) could be
+// deleted without failing a single test: nothing drove a NULL status with a
+// non-zero position.
+func TestANullStatusIsOnlyHealthyWhenTheRestOfTheRowAgrees(t *testing.T) {
+	for name, tc := range map[string]struct {
+		o    Observation
+		want Level
+	}{
+		"reserving nothing, and says so": {
+			Observation{Slot: "q", Exists: true, Status: "", HeldBytes: 0, RestartLSN: 0, ServerCapped: true},
+			Healthy,
+		},
+		"no status, but holding a position": {
+			Observation{Slot: "q", Exists: true, Status: "", HeldBytes: 0, RestartLSN: 0x2B993E10, ServerCapped: true},
+			AtRisk,
+		},
+		"no status, but holding bytes": {
+			Observation{Slot: "q", Exists: true, Status: "", HeldBytes: 1 << 20, RestartLSN: 0, ServerCapped: true},
+			AtRisk,
+		},
+	} {
+		if got := Assess(tc.o, 1<<30).Level; got != tc.want {
+			t.Errorf("%s: level = %v, want %v — an unreadable status is not an all-clear",
+				name, got, tc.want)
+		}
+	}
+}
+
+// UNKNOWN IS NOT UNCAPPED.
+//
+// ServerCapped is a bool and the server has three answers: yes, no, and it
+// would not say. Reading the third as "no" is the conservative direction for
+// the GRADE and the wrong thing to SAY -- the connector prints
+// "max_slot_wal_keep_size = -1" as a statement of fact, and would print it
+// having been told nothing.
+func TestAnUnknownServerCapIsGradedAsUncappedAndSaidDifferently(t *testing.T) {
+	unknown := Observation{Slot: "q", Exists: true, Status: "reserved",
+		HeldBytes: 1 << 20, ServerCapped: false, ServerCapUnknown: true}
+	known := Observation{Slot: "q", Exists: true, Status: "reserved",
+		HeldBytes: 1 << 20, ServerCapped: false}
+
+	if got := Assess(unknown, 0).Level; got != Unguarded {
+		t.Errorf("unknown cap graded %v, want Unguarded: assuming a ceiling that may not "+
+			"exist is how a slot goes unwatched", got)
+	}
+	if got := Assess(known, 0).Level; got != Unguarded {
+		t.Errorf("uncapped graded %v, want Unguarded", got)
+	}
+
+	a, b := Assess(unknown, 0).Because, Assess(known, 0).Because
+	if a == b {
+		t.Error("the two say the same thing; one of them is a claim about the server and " +
+			"the other is a claim about our reading of it")
+	}
+	if !strings.Contains(a, "would not report") {
+		t.Errorf("the unknown case does not say the server declined to answer: %q", a)
+	}
+	if !strings.Contains(b, "is unset on the server") {
+		t.Errorf("the known case no longer states the fact it has: %q", b)
 	}
 }

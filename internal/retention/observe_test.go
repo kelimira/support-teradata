@@ -211,3 +211,59 @@ func TestNilMonitorCloseIsSafe(t *testing.T) {
 		t.Errorf("Close on a nil Monitor returned %v", err)
 	}
 }
+
+// NULL, TRUE AND FALSE ARE THREE ANSWERS, and this parser used `len(cell) > 0`
+// for the cap column, which can only tell two of them apart.
+//
+// The row helper has supported NULL from the beginning; nothing ever passed one
+// for this column, in either direction. So making a NULL cap read as CAPPED
+// changed no test result, while making the connector print
+//
+//	no cap set (max_slot_wal_keep_size = -1), so no volume will make the
+//	server raise unreserved or lost by itself
+//
+// as a statement of fact about a server that had told us nothing.
+func TestObserveDistinguishesAnUnknownServerCapFromAnUnsetOne(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cell        string
+		wantCapped  bool
+		wantUnknown bool
+	}{
+		"the server says it is capped":     {"t", true, false},
+		"the server says it is not capped": {"f", false, false},
+		"the server would not say":         {"\x00NULL", false, true},
+	} {
+		m := monitorReturning([][][]byte{
+			rowCapped("t", "0/1000", "0/1000", "reserved", "512", tc.cell),
+		}, nil)
+
+		o, err := m.Observe(context.Background(), "s")
+		if err != nil {
+			t.Fatalf("%s: Observe: %v", name, err)
+		}
+		if o.ServerCapped != tc.wantCapped {
+			t.Errorf("%s: ServerCapped = %v, want %v", name, o.ServerCapped, tc.wantCapped)
+		}
+		if o.ServerCapUnknown != tc.wantUnknown {
+			t.Errorf("%s: ServerCapUnknown = %v, want %v — unknown is not the same as "+
+				"uncapped, and only one of them is a fact about the server",
+				name, o.ServerCapUnknown, tc.wantUnknown)
+		}
+	}
+}
+
+// The same distinction for `active`, which used the same length test. It grades
+// nothing today, so this pins the parse rather than a consequence: a NULL must
+// not read as true.
+func TestObserveDoesNotReadANullActiveFlagAsActive(t *testing.T) {
+	m := monitorReturning([][][]byte{
+		rowCapped("\x00NULL", "0/1000", "0/1000", "reserved", "512", "f"),
+	}, nil)
+	o, err := m.Observe(context.Background(), "s")
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if o.Active {
+		t.Error("a NULL active flag read as active")
+	}
+}

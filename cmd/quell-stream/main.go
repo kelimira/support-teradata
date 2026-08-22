@@ -375,10 +375,25 @@ func reportRetention(ctx context.Context, dsn, slot string) {
 		return
 	}
 
-	capped := "no cap set (max_slot_wal_keep_size = -1), so the server will never "
-	capped += "raise unreserved or lost by itself"
-	if obs.ServerCapped {
+	// Three states, not two. "The server would not say" is not "there is no
+	// cap": one is a fact about the server, the other about our reading of it,
+	// and printing the second when we mean the first is an unconditional claim
+	// with nothing behind it.
+	//
+	// "will never raise ... by itself" was also wider than the evidence.
+	// PostgreSQL can invalidate a slot for reasons unrelated to volume --
+	// insufficient wal_level, a recovery conflict on a standby, an idle-slot
+	// timeout from 17 -- so this names the mechanism it can speak for.
+	var capped string
+	switch {
+	case obs.ServerCapped:
 		capped = "the server has a cap set"
+	case obs.ServerCapUnknown:
+		capped = "the server would not report whether max_slot_wal_keep_size is set, " +
+			"so treat this slot as having no volume ceiling"
+	default:
+		capped = "no cap set (max_slot_wal_keep_size = -1), so no volume will make the " +
+			"server raise unreserved or lost by itself"
 	}
 	fmt.Fprintf(os.Stderr, "retention: slot %s holds %s of write-ahead log, status %q; %s\n",
 		obs.Slot, retention.HumanBytes(obs.HeldBytes), obs.Status, capped)

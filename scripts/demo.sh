@@ -179,7 +179,9 @@ verdict() {
   dim "  $txns transaction(s) observed"
   local slotline
   slotline=$(sed -n 's/^retention: //p' "$WORK/$label.stream.log" | head -1)
-  [ -n "$slotline" ] && dim "  slot: $slotline"
+  # No "slot: " prefix -- the connector's own sentence already begins "slot X",
+  # and prefixing produced "slot: slot quell_demo_1234 holds ..." on screen.
+  [ -n "$slotline" ] && dim "  $slotline"
   echo
   # With --via, the evidence crosses the platform's event bus on its way to the
   # verdict, which is the topology a deployment actually has: an agent
