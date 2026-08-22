@@ -100,7 +100,7 @@ func TestTheSourceStreamsRecordedBytes(t *testing.T) {
 	s := pgoutput.NewSource("qw", "1", tr)
 
 	envs, err := drain(t, s)
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil && !errors.Is(err, source.ErrEndOfStream) {
 		t.Fatalf("streaming: %v", err)
 	}
 	if len(envs) != 5 {
@@ -230,7 +230,7 @@ func TestASchemaWithAUserDefinedTypeStreams(t *testing.T) {
 	s := pgoutput.NewSource("qw", "1", tr)
 
 	envs, err := drain(t, s)
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil && !errors.Is(err, source.ErrEndOfStream) {
 		t.Fatalf("streaming: %v", err)
 	}
 	if len(envs) == 0 {
@@ -277,3 +277,64 @@ func TestAnAssemblyFailureStopsTheStream(t *testing.T) {
 		t.Errorf("produced %d transactions before failing; none should complete", len(envs))
 	}
 }
+
+// THE END OF A STREAM IS NAMED, and the name is the point.
+//
+// PostgreSQL sends CopyDone on a graceful walsender shutdown AND on
+// pg_terminate_backend, so at the transport both arrive as io.EOF. Passing that
+// through meant a clean shutdown and a broken connection were the same value at
+// the pipeline's return, and the workaround was `errors.Is(err, io.EOF)` --
+// which also matches an io.EOF from any read in any dependency. That is the
+// shape an operator copies to the wrong altitude and swallows real failures
+// with (#105).
+func TestTheEndOfAStreamIsNamedNotABareEOF(t *testing.T) {
+	src := pgoutput.NewSource("s", "1", &replayTransport{})
+
+	_, errs := src.Envelopes(context.Background())
+	var got error
+	for err := range errs {
+		got = err
+	}
+
+	if got == nil {
+		t.Fatal("a stream that ended reported nothing; for a live source that is an " +
+			"outage and something has to reconnect")
+	}
+	if !errors.Is(got, source.ErrEndOfStream) {
+		t.Errorf("the end of the stream is not identifiable: %v", got)
+	}
+	// Still wraps the cause, so a reader can see what the transport said.
+	if !errors.Is(got, io.EOF) {
+		t.Errorf("the underlying cause was discarded: %v", got)
+	}
+}
+
+// A REAL failure must NOT be reported as the end of the stream, or a supervisor
+// that treats them differently would treat a broken connection as a tidy exit.
+func TestARealFailureIsNotTheEndOfTheStream(t *testing.T) {
+	boom := errors.New("connection reset by peer")
+	src := pgoutput.NewSource("s", "1", &failingTransport{err: boom})
+
+	_, errs := src.Envelopes(context.Background())
+	var got error
+	for err := range errs {
+		got = err
+	}
+
+	if got == nil {
+		t.Fatal("a failing transport reported nothing")
+	}
+	if errors.Is(got, source.ErrEndOfStream) {
+		t.Errorf("a read failure was reported as the end of the stream: %v", got)
+	}
+	if !errors.Is(got, boom) {
+		t.Errorf("the cause was lost: %v", got)
+	}
+}
+
+// failingTransport fails on the first read, the way a broken connection does.
+type failingTransport struct{ err error }
+
+func (f *failingTransport) Next(context.Context) ([]byte, error)  { return nil, f.err }
+func (f *failingTransport) Confirm(context.Context, uint64) error { return nil }
+func (f *failingTransport) Close() error                          { return nil }

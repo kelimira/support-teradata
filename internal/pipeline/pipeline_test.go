@@ -15,6 +15,7 @@ import (
 	"github.com/kelimira/quell/internal/ledger"
 	"github.com/kelimira/quell/internal/pgoutput"
 	"github.com/kelimira/quell/internal/pipeline"
+	"github.com/kelimira/quell/internal/source"
 )
 
 // event records what happened and in what order. The ORDER is the contract.
@@ -394,7 +395,7 @@ func TestTheRealSourceAcknowledgesOnlyWhatTheLedgerHolds(t *testing.T) {
 	led := ledger.NewMemory()
 
 	p := pipeline.New(src, led)
-	if err := p.Run(context.Background()); err != nil && !errors.Is(err, io.EOF) {
+	if err := p.Run(context.Background()); err != nil && !errors.Is(err, source.ErrEndOfStream) {
 		t.Fatalf("run: %v", err)
 	}
 

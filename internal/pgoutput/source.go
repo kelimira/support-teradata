@@ -2,10 +2,13 @@ package pgoutput
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/kelimira/quell/internal/evidence"
+	"github.com/kelimira/quell/internal/source"
 )
 
 // Transport is the live connection, behind an interface.
@@ -93,9 +96,21 @@ func (s *Source) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-cha
 		for {
 			raw, err := s.transport.Next(ctx)
 			if err != nil {
-				// Context cancellation and end-of-stream are ordinary exits, not
-				// failures; the caller distinguishes them from the error value.
+				// Context cancellation is an ordinary exit and says nothing.
+				//
+				// End-of-stream is named rather than passed through as a bare
+				// io.EOF: PostgreSQL sends CopyDone both on a graceful walsender
+				// shutdown and on pg_terminate_backend, so at this altitude the
+				// two are the same event and a caller matching io.EOF would also
+				// swallow a read failure from anywhere else (#105).
+				//
+				// Still an error, deliberately. For a live source a stream that
+				// ends is an outage and something has to reconnect; see
+				// source.ErrEndOfStream.
 				if ctx.Err() == nil {
+					if errors.Is(err, io.EOF) {
+						err = fmt.Errorf("%w: %w", source.ErrEndOfStream, err)
+					}
 					errs <- err
 				}
 				return

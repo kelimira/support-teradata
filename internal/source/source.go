@@ -12,6 +12,7 @@ package source
 
 import (
 	"context"
+	"errors"
 
 	"github.com/kelimira/quell/internal/evidence"
 )
@@ -34,6 +35,29 @@ type Source interface {
 	// once.
 	Close() error
 }
+
+// ErrEndOfStream means the source's stream ended: the server closed it, or the
+// recorded evidence ran out. It is not a failure and it is not nothing.
+//
+// PostgreSQL sends CopyDone on a graceful walsender shutdown AND on
+// pg_terminate_backend, so at the transport this arrived as a bare io.EOF and
+// travelled up indistinguishable from a real read failure. The pipeline wrapped
+// any non-nil error into its return value, so a clean shutdown and a broken
+// connection produced the same thing -- and the workaround in the tests was
+// `errors.Is(err, io.EOF)`, which is the shape an operator copies to the wrong
+// altitude and swallows real failures with (#105).
+//
+// A NAMED SENTINEL RATHER THAN io.EOF, because io.EOF can arrive from any read
+// in any dependency and matching on it says "something, somewhere, ended".
+//
+// IT IS DELIBERATELY STILL AN ERROR. For a live source the stream ending is an
+// OUTAGE -- the server restarted, the backend was terminated -- and something
+// has to reconnect. internal/supervisor reconnects on any error and stops on
+// nil, so classifying this as a clean end would make a server restart look like
+// "the data ran out" and stop monitoring, which is the defect #104 exists to
+// prevent. A fixture that runs out closes its channels without sending
+// anything, and that is what a clean end looks like.
+var ErrEndOfStream = errors.New("the source's stream ended")
 
 // Checkpointer is implemented by sources that can resume, and by those whose
 // progress must never run ahead of durable evidence.
