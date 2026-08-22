@@ -104,6 +104,7 @@ func Encode(env evidence.Envelope) []Event {
 			SchemaVersion:  env.SchemaVersion,
 			Lineage:        env.Lineage,
 			Key:            c.Key,
+			KeyIsWholeRow:  c.KeyIsWholeRow,
 			Warnings:       c.Warnings,
 		}
 		if last {

@@ -108,9 +108,29 @@ type Change struct {
 	Table       string             `json:"table"`
 	RelationOID uint32             `json:"relation_oid,omitempty"`
 	Key         map[string]*string `json:"key,omitempty"`
-	Old         map[string]*string `json:"old,omitempty"`
-	New         map[string]*string `json:"new,omitempty"`
-	Warnings    []Warning          `json:"warnings,omitempty"`
+
+	// KeyIsWholeRow says the "key" above is every column of the row, because
+	// the relation is set to REPLICA IDENTITY FULL.
+	//
+	// It is not a composite key and must not be read as one. FULL is the
+	// standard advice for a table with NO primary key, so PostgreSQL flags every
+	// column as identity and a decoder that only counts key columns concludes
+	// "composite" for a relation that has no key at all. Those are two different
+	// facts with two different consequences, and features.go says outright that
+	// the three key-shape states "must stay so".
+	//
+	// Reproduced live on a table with no primary key:
+	//
+	//	{"operation":"DELETE","key":{"kind":"k1","payload":"p1"},
+	//	                      "old":{"kind":"k1","payload":"p1"}}
+	//
+	// Read from the protocol's replica-identity byte, never inferred from the
+	// column count: a table whose primary key genuinely covers every column
+	// looks identical from the outside and is not the same thing.
+	KeyIsWholeRow bool               `json:"key_is_whole_row,omitempty"`
+	Old           map[string]*string `json:"old,omitempty"`
+	New           map[string]*string `json:"new,omitempty"`
+	Warnings      []Warning          `json:"warnings,omitempty"`
 }
 
 // Envelope is one committed transaction, whole and ordered.

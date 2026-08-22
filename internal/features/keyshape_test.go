@@ -225,3 +225,75 @@ func TestAnUnusableKeyRangeIsUnavailableRatherThanZero(t *testing.T) {
 		t.Errorf("the window reports coverage %v", s.KeyShapeCoverage)
 	}
 }
+
+// A relation identified by its whole row has NO key, and reading that as a
+// composite one is the confusion #106 records. The two license different
+// conclusions: a composite key is a deliberate choice of several columns, this
+// is the absence of any choice at all.
+func TestWholeRowIdentityIsNotACompositeKey(t *testing.T) {
+	kind, payload := "k1", "p1"
+	env := evidence.Envelope{
+		SchemaVersion: "1", SourceID: "s", SourceType: evidence.SourcePostgreSQL,
+		Lineage: "1", Commit: evidence.Position{Raw: "0/10", Ordinal: 16},
+		CommitTime: mustTime(t),
+		Changes: []evidence.Change{{
+			Seq: 0, Operation: evidence.OpDelete, Schema: "vfy", Table: "full_id",
+			KeyIsWholeRow: true,
+			Key:           map[string]*string{"kind": &kind, "payload": &payload},
+			Old:           map[string]*string{"kind": &kind, "payload": &payload},
+		}},
+	}
+
+	s := features.Compute([]evidence.Envelope{env}, map[string]int{"vfy.full_id": 100})
+	if len(s.Destroyed) != 1 {
+		t.Fatalf("expected one destroyed relation, got %d", len(s.Destroyed))
+	}
+	d := s.Destroyed[0]
+
+	if d.KeysComposite {
+		t.Error("a relation with no key of its own was reported as composite-keyed")
+	}
+	if !d.KeysUnkeyed {
+		t.Error("a whole-row identity was not reported as unkeyed, so the fact is not " +
+			"available to anything downstream")
+	}
+	if d.KeysNumeric {
+		t.Error("a whole-row identity was reported as numerically keyed")
+	}
+	if d.KeyShapeKnown {
+		t.Error("key shape was computed for a relation that has no key")
+	}
+}
+
+// The converse: a genuine two-column key is still composite, so the assertion
+// above is about whole-row identity rather than about column count.
+func TestATwoColumnKeyIsStillComposite(t *testing.T) {
+	a, b := "1", "tenant-7"
+	env := evidence.Envelope{
+		SchemaVersion: "1", SourceID: "s", SourceType: evidence.SourcePostgreSQL,
+		Lineage: "1", Commit: evidence.Position{Raw: "0/10", Ordinal: 16},
+		CommitTime: mustTime(t),
+		Changes: []evidence.Change{{
+			Seq: 0, Operation: evidence.OpDelete, Schema: "billing", Table: "tenant_usage",
+			Key: map[string]*string{"id": &a, "tenant_id": &b},
+		}},
+	}
+
+	s := features.Compute([]evidence.Envelope{env}, map[string]int{"billing.tenant_usage": 100})
+	d := s.Destroyed[0]
+	if !d.KeysComposite {
+		t.Error("a two-column key is composite and must still be reported as one")
+	}
+	if d.KeysUnkeyed {
+		t.Error("a composite key was reported as no key at all")
+	}
+}
+
+func mustTime(t *testing.T) evidence.Timestamp {
+	t.Helper()
+	ts, err := evidence.NewTimestampFromLayout("2026-08-21T00:00:00.000000Z")
+	if err != nil {
+		t.Fatalf("timestamp: %v", err)
+	}
+	return ts
+}

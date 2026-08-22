@@ -261,15 +261,16 @@ func assemble(events []Event, n int) (*evidence.Envelope, error) {
 	changes := make([]evidence.Change, n)
 	for i, ev := range ordered {
 		changes[i] = evidence.Change{
-			Seq:         i,
-			Operation:   evidence.Operation(ev.Operation),
-			Schema:      ev.Target.SchemaName,
-			Table:       ev.Target.TableName,
-			RelationOID: ev.RelationOID,
-			Key:         ev.Key,
-			Old:         ev.Change.Before,
-			New:         ev.Change.After,
-			Warnings:    ev.Warnings,
+			Seq:           i,
+			Operation:     evidence.Operation(ev.Operation),
+			Schema:        ev.Target.SchemaName,
+			Table:         ev.Target.TableName,
+			RelationOID:   ev.RelationOID,
+			Key:           ev.Key,
+			KeyIsWholeRow: ev.KeyIsWholeRow,
+			Old:           ev.Change.Before,
+			New:           ev.Change.After,
+			Warnings:      ev.Warnings,
 		}
 	}
 

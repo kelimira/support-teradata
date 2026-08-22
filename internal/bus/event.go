@@ -146,6 +146,13 @@ type Event struct {
 	// simply omits it.
 	RelationOID uint32 `json:"quell_relation_oid,omitempty"`
 
+	// KeyIsWholeRow says the key above is every column of the row, because the
+	// relation is REPLICA IDENTITY FULL. Carried because it is not a composite
+	// key and a consumer that read it as one would withhold key shape for the
+	// wrong reason (#106) -- and because a MySQL producer has the same
+	// distinction to make.
+	KeyIsWholeRow bool `json:"quell_key_is_whole_row,omitempty"`
+
 	// Key is the row's identity. Required for UPDATE and DELETE by the evidence
 	// contract, and the platform's event has nowhere to put it -- its `before`
 	// for a DELETE happens to hold the key columns under REPLICA IDENTITY

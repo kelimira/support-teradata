@@ -321,6 +321,38 @@ as a boolean that says outright it is presence rather than proportion and is
 it visible to whatever weighs it, instead of hiding it inside a number that looks
 stronger than it is.
 
+#### A relation with no key is not a relation with a composite one
+
+`REPLICA IDENTITY FULL` is the standard advice for a table with **no primary
+key**, and PostgreSQL then flags *every* column as identity. A decoder that
+counts key columns concludes "composite key" — for a relation that has no key at
+all. Reproduced live before it was fixed (#106):
+
+```json
+{"operation":"DELETE","schema":"vfy","table":"full_id",
+ "key":{"kind":"k1","payload":"p1"}, "old":{"kind":"k1","payload":"p1"}}
+```
+
+There are now four key-shape states, not three: numeric, composite,
+single-column-but-unordered, and **unkeyed**. A composite key is a deliberate
+choice of several columns; a whole-row identity is the absence of any choice,
+and they license different conclusions.
+
+It is read from **the protocol's replica-identity byte**, never from the column
+count, because a table whose primary key genuinely covers every column looks
+identical from the outside and is a different fact.
+
+No fixture in the repository could have caught this. The authored corpus holds
+35,203 single-column keys and 736 two-column keys, all named `id` or
+`tenant_id`, and **no FULL-identity relation at all** — the same shape as #98,
+one level down: the corpus cannot exhibit a case it does not contain.
+
+**The other half of #106 is a product decision and is still open.** With FULL,
+the durable ledger now records *every column of every deleted row*, on precisely
+the tables where FULL is the standard advice. That is customer data at rest, in
+volume, and it is not what "we store evidence of what was destroyed" implies to
+a reader. It needs an explicit answer rather than a default.
+
 #### Churn: what left had only just arrived
 
 Refill asks whether what left came back. **Churn asks whether what left had only

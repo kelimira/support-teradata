@@ -279,6 +279,15 @@ type RelationDestruction struct {
 	KeysNumeric   bool `json:"keys_numeric"`
 	KeysComposite bool `json:"keys_composite"`
 
+	// KeysUnkeyed is whether this relation has no key of its own and is
+	// identified by its whole row (REPLICA IDENTITY FULL). It is a FOURTH
+	// state, not a flavour of composite: a composite key is a deliberate choice
+	// of several columns, while this is the absence of any choice at all, and
+	// they license different conclusions. Before #106 the second was reported
+	// as the first, on the live path only, because the authored corpus contains
+	// no FULL-identity relation and could not exhibit the difference.
+	KeysUnkeyed bool `json:"keys_unkeyed,omitempty"`
+
 	// ExtentObserved is whether this relation's key space was seen through
 	// something other than a deletion. Prefix extent compares the highest
 	// deleted key against the highest key known for the relation, so when a job
@@ -389,6 +398,11 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	sawNonNumeric := map[string]bool{}
 	sawComposite := map[string]bool{}
 
+	// A relation whose identity is the whole row, because it has no key of its
+	// own. Held apart from sawComposite so the two cannot be confused, which is
+	// the entire content of #106.
+	sawUnkeyed := map[string]bool{}
+
 	var sizes []int
 	var changes int
 
@@ -474,6 +488,14 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 						maxKey[rel] = k
 					}
 				}
+			} else if c.KeyIsWholeRow {
+				// NOT composite. With REPLICA IDENTITY FULL every column is
+				// flagged as identity, which is the standard advice for a table
+				// with no primary key -- so counting key columns concludes
+				// "composite" for a relation that has no key at all. Two facts,
+				// two consequences, and this file says outright that the
+				// key-shape states "must stay so" (#106).
+				sawUnkeyed[rel] = true
 			} else if len(c.Key) > 1 {
 				sawComposite[rel] = true
 			} else if len(c.Key) > 0 {
@@ -532,7 +554,8 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		}
 
 		d.KeysComposite = sawComposite[rel]
-		d.KeysNumeric = sawNumeric[rel] && !sawNonNumeric[rel] && !sawComposite[rel]
+		d.KeysUnkeyed = sawUnkeyed[rel]
+		d.KeysNumeric = sawNumeric[rel] && !sawNonNumeric[rel] && !sawComposite[rel] && !sawUnkeyed[rel]
 		_, d.ExtentObserved = nonDeleteKeys[rel]
 		if d.RowsDeleted > 0 && d.KeysNumeric && d.ExtentObserved {
 			d.PrefixExtent, d.KeyDensity, d.KeyShapeKnown = relationKeyShape(

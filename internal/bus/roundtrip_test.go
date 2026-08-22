@@ -390,3 +390,36 @@ func TestEventWithNoTransactionIsRefused(t *testing.T) {
 		t.Fatalf("unhelpful error: %v", err)
 	}
 }
+
+// A whole-row identity must survive the bus, or a consumer reads a keyless
+// relation as composite-keyed (#106) -- and a MySQL producer has exactly the
+// same distinction to make, which is the whole reason the flag is on the wire
+// rather than inferred at either end.
+func TestWholeRowIdentitySurvivesTheWire(t *testing.T) {
+	kind, payload := "k1", "p1"
+	env := evidence.Envelope{
+		SchemaVersion: "1", SourceID: "full", SourceType: evidence.SourcePostgreSQL,
+		Lineage: "1", TransactionRef: "42",
+		Begin:      evidence.Position{Raw: "0/1000", Ordinal: 4096},
+		Commit:     evidence.Position{Raw: "0/2000", Ordinal: 8192},
+		CommitTime: mustTimestamp(t, "2026-08-21T00:00:00.000000Z"),
+		Changes: []evidence.Change{{
+			Seq: 0, Operation: evidence.OpDelete, Schema: "vfy", Table: "full_id",
+			KeyIsWholeRow: true,
+			Key:           map[string]*string{"kind": &kind, "payload": &payload},
+			Old:           map[string]*string{"kind": &kind, "payload": &payload},
+		}},
+	}
+	if err := env.Validate(); err != nil {
+		t.Fatalf("the constructed envelope is not valid: %v", err)
+	}
+
+	got := throughTheWire(t, env)
+	if got == nil {
+		t.Fatal("nothing came back")
+	}
+	if !got.Changes[0].KeyIsWholeRow {
+		t.Error("the whole-row identity was lost crossing the bus; the far end now " +
+			"reads a keyless relation as composite-keyed")
+	}
+}

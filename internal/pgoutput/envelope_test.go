@@ -627,3 +627,87 @@ func TestEveryChangeKindRefusesAMessageOutsideATransaction(t *testing.T) {
 		})
 	}
 }
+
+// REPLICA IDENTITY FULL IS NOT A COMPOSITE KEY.
+//
+// FULL is the standard advice for a table with NO primary key, and PostgreSQL
+// then flags every column as identity. A decoder that only counts key columns
+// concludes "composite key" for a relation that has no key at all -- two
+// different facts, licensing two different conclusions, and features.go says
+// outright that the key-shape states must stay distinct.
+//
+// Reproduced live on a table with no primary key before this existed (#106):
+//
+//	{"operation":"DELETE","key":{"kind":"k1","payload":"p1"},
+//	                      "old":{"kind":"k1","payload":"p1"}}
+//
+// Read from the protocol's replica-identity byte rather than counted, because a
+// table whose primary key genuinely covers every column looks identical from
+// the outside and is a different fact.
+func TestFullReplicaIdentityIsMarkedAsWholeRowNotComposite(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	s.Apply(pgoutput.Relation{
+		OID: 1, Namespace: "vfy", Name: "full_id",
+		ReplicaIdentity: 'f',
+		Columns: []pgoutput.Column{
+			{Key: true, Name: "kind"},
+			{Key: true, Name: "payload"},
+		},
+	})
+	s.Apply(pgoutput.Begin{XID: 7})
+	if _, err := s.Apply(pgoutput.Delete{RelationOID: 1, Old: pgoutput.Tuple{
+		Kind:   pgoutput.TupleOld,
+		Values: []pgoutput.ColumnValue{{Text: "k1"}, {Text: "p1"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	env, err := s.Apply(pgoutput.Commit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env == nil || len(env.Changes) != 1 {
+		t.Fatalf("expected one change, got %v", env)
+	}
+
+	c := env.Changes[0]
+	if !c.KeyIsWholeRow {
+		t.Error("a FULL-identity relation was not marked as identified by its whole row, " +
+			"so downstream cannot tell it from a composite key")
+	}
+	// The key is still carried: the row IS identifiable, and dropping it would
+	// fail the evidence contract's rule that a deletion must name its row.
+	if len(c.Key) != 2 {
+		t.Errorf("key is %v; the whole row is still the identity and must be recorded", c.Key)
+	}
+}
+
+// The converse, because otherwise the assertion above passes for anything: an
+// ordinary relation must NOT be marked as whole-row, or every table in the
+// corpus would claim to have no key.
+func TestAnOrdinaryRelationIsNotMarkedAsWholeRow(t *testing.T) {
+	for _, identity := range []byte{'d', 'i', 'n', 0} {
+		s := pgoutput.NewStream("s", "1")
+		s.Apply(pgoutput.Relation{
+			OID: 1, Namespace: "public", Name: "orders",
+			ReplicaIdentity: identity,
+			Columns: []pgoutput.Column{
+				{Key: true, Name: "id"},
+				{Name: "note"},
+			},
+		})
+		s.Apply(pgoutput.Begin{XID: 7})
+		if _, err := s.Apply(pgoutput.Delete{RelationOID: 1, Old: pgoutput.Tuple{
+			Kind:   pgoutput.TupleKey,
+			Values: []pgoutput.ColumnValue{{Text: "1"}, {Null: true}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		env, err := s.Apply(pgoutput.Commit{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env.Changes[0].KeyIsWholeRow {
+			t.Errorf("replica identity %q was read as whole-row", identity)
+		}
+	}
+}

@@ -180,6 +180,14 @@ func (s *Stream) describe(oid uint32, op evidence.Operation, old, new *Tuple, se
 		Schema:      rel.Namespace,
 		Table:       rel.Name,
 		RelationOID: oid,
+		// Read from the protocol's own byte rather than counted from the
+		// columns. With REPLICA IDENTITY FULL every column is flagged as
+		// identity, so counting them concludes "composite key" for a relation
+		// that has NO key -- which is why FULL is the standard advice for such
+		// a table in the first place. A table whose primary key genuinely
+		// covers every column looks identical from the outside and is a
+		// different fact.
+		KeyIsWholeRow: rel.ReplicaIdentity == replicaIdentityFull,
 	}
 
 	if old != nil {
@@ -336,3 +344,8 @@ func lsn(v uint64) string { return fmt.Sprintf("%X/%X", uint32(v>>32), uint32(v)
 func position(v uint64) evidence.Position {
 	return evidence.Position{Raw: lsn(v), Ordinal: v}
 }
+
+// replicaIdentityFull is PostgreSQL's 'f': every column forms the identity.
+// The others are 'd' (default, the primary key), 'n' (nothing) and 'i' (a
+// nominated unique index).
+const replicaIdentityFull = 'f'
