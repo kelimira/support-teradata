@@ -231,6 +231,23 @@ type RelationDestruction struct {
 	RowsDeleted int  `json:"rows_deleted"`
 	Truncated   bool `json:"truncated"`
 
+	// RowsChurned is how many of RowsDeleted removed a row THIS SAME WINDOW
+	// inserted, counted in order so the insert genuinely preceded the delete.
+	//
+	// It is the mirror of refill and a different question: refill asks whether
+	// what left came back, churn asks whether what left had only just arrived.
+	// A job cycling its own data answers the second and not the first, which is
+	// why no bar on refill can recognise one. Measured:
+	//
+	//	ben-14-test-data-reseed   684 of 912 -- a reseed cycling its own rows
+	//	mix-02-gradual-onset        0 of 383 -- an attack on rows that pre-existed
+	//
+	// It does NOT suppress anything. It is subtracted from the destruction a
+	// verdict is judged on, because destroying rows you created in the same
+	// breath is not destruction of stored data. Suppression would be a veto;
+	// this is arithmetic, and it needs no fitted threshold to work.
+	RowsChurned int `json:"rows_churned,omitempty"`
+
 	// TableSize is the denominator, and SizeKnown says whether there was one. A
 	// zero size with SizeKnown false is an unresolved denominator, not an empty
 	// table, and the two must never be collapsed: a stream carries no catalog, so
@@ -336,6 +353,26 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	// onto them.
 	keyColumns := map[string][]string{}
 
+	// CHURN: rows this window created and then removed itself.
+	//
+	// The mirror of refill, and a different question. Refill asks whether what
+	// left came back; churn asks whether what left had only just arrived. A
+	// test-data reseed answers the second and not the first, which is why no
+	// bar on refill can recognise one.
+	//
+	// Measured, walking each window in order:
+	//   ben-14-test-data-reseed   684 of 912 deletions remove rows this window
+	//                             inserted -- a job cycling its own data
+	//   mix-02-gradual-onset        0 of 383 -- an attack on rows that
+	//                             pre-existed the window
+	//
+	// insertedKeys is what the window has created SO FAR, so a delete only
+	// counts as churn when the insert genuinely preceded it. Order is the whole
+	// content of the measure: insert-then-delete is a job tidying up after
+	// itself, delete-then-insert is a reload, and the two are opposite claims.
+	insertedKeys := map[string]map[string]struct{}{}
+	churnedKeys := map[string]map[string]struct{}{}
+
 	// Key extremes, per relation, so extent is measured against the relation's
 	// own key space rather than a global one.
 	minKey := map[string]int64{}
@@ -376,10 +413,22 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 					if _, seen := keyColumns[rel]; !seen {
 						keyColumns[rel] = columnsOf(c.Key)
 					}
+					if _, created := insertedKeys[rel][id]; created {
+						if churnedKeys[rel] == nil {
+							churnedKeys[rel] = map[string]struct{}{}
+						}
+						churnedKeys[rel][id] = struct{}{}
+					}
 				}
 			case evidence.OpInsert:
 				s.Inserts++
 				insertedPerRelation[rel]++
+				if id, ok := insertIdentity(c, keyColumns[rel]); ok {
+					if insertedKeys[rel] == nil {
+						insertedKeys[rel] = map[string]struct{}{}
+					}
+					insertedKeys[rel][id] = struct{}{}
+				}
 				if destroyedYet[rel] {
 					insertedAfterDestruction[rel]++
 
@@ -477,6 +526,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		d := RelationDestruction{
 			Relation:    rel,
 			RowsDeleted: deletedPerRelation[rel],
+			RowsChurned: len(churnedKeys[rel]),
 			Truncated:   truncatedPerRelation[rel],
 			Refilled:    !unrefilledSet[rel],
 		}

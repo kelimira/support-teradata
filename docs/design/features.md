@@ -321,6 +321,43 @@ as a boolean that says outright it is presence rather than proportion and is
 it visible to whatever weighs it, instead of hiding it inside a number that looks
 stronger than it is.
 
+#### Churn: what left had only just arrived
+
+Refill asks whether what left came back. **Churn asks whether what left had only
+just arrived**, and they are opposite claims about the same rows.
+
+A job that inserts data and then deletes it — a test-data reseed cycling, a
+staging table being rebuilt — answers the second and not the first. No bar on
+refill can recognise one, because nothing it deleted ever returns. Measured,
+walking each window in order:
+
+| scenario | deleted | of those, created by this same window |
+|---|---|---|
+| `ben-14-test-data-reseed` | 912 | **684 — 75%** |
+| `mix-02-gradual-onset` | 383 | **0** |
+
+**It subtracts rather than suppresses**, and that is the whole design. A veto is
+all-or-nothing and needs a threshold to fire; subtraction needs neither and
+keeps the part that *is* destruction visible. A window that deletes 600 rows of
+which it inserted 500 is judged on 100, and a window that deletes 1,000 of which
+it inserted 50 is still judged on 950 — a wipe cannot hide behind a little churn
+beside it.
+
+Order is the entire content of the measure. Insert-then-delete is a job tidying
+up after itself; delete-then-insert is a reload. Counting rows read both as the
+same thing, which is exactly how #65 was defeated.
+
+**It does not rescue `ben-14`, and the reason is worth stating.** That scenario
+runs four reseed cycles, and the *first* deletes the original seed — rows that
+genuinely pre-existed the window. 25% of its deletions are stored data, and
+against its declared table size that is the whole table. So churn correctly
+reports 75% and correctly declines to excuse the rest.
+
+What `ben-14` would need is a different measure again: **the table was
+repopulated**, which is a claim about size recovered rather than about
+identities. `refill_after_truncate` is that claim for the truncate path and
+there is no equivalent for delete-then-reload-with-new-rows. Filed as #131.
+
 #### Tenant correlation: what it would have needed
 
 The earlier design listed tenant correlation as the discriminator separating a GDPR

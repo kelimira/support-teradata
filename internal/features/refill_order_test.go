@@ -144,3 +144,59 @@ func TestSameInstantCommitsOrderByOrdinalNotArrival(t *testing.T) {
 		t.Errorf("refill ratio is %v; the insert committed after the delete and should count as a reload", forward.RefillRatio)
 	}
 }
+
+// CHURN IS NOT REFILL, and the two answer opposite questions.
+//
+// Refill asks whether what left came back. Churn asks whether what left had
+// only just arrived. A job cycling its own data answers the second and not the
+// first, which is why no bar on refill can recognise one -- and why counting
+// rows read both as the same thing.
+func TestChurnCountsRowsTheWindowCreatedAndThenRemoved(t *testing.T) {
+	// Insert 100, then delete those same 100: a job tidying up after itself.
+	cycled := features.Compute([]evidence.Envelope{
+		tx(n(evidence.OpInsert, 100)...),
+		tx(n(evidence.OpDelete, 100)...),
+	}, map[string]int{"public.orders": 1000})
+
+	if len(cycled.Destroyed) != 1 {
+		t.Fatalf("expected one destroyed relation, got %d", len(cycled.Destroyed))
+	}
+	if got := cycled.Destroyed[0].RowsChurned; got != 100 {
+		t.Errorf("churn is %d, want 100: every deleted row was inserted by this window", got)
+	}
+	// And it is NOT refill: nothing that left came back.
+	if cycled.RefillRatio != 0 {
+		t.Errorf("refill ratio is %v; nothing that was deleted returned", cycled.RefillRatio)
+	}
+
+	// The mirror: delete 100 rows that pre-existed, then insert 100 different
+	// ones. Ordinary traffic beside a deletion, which is the shape #65 was
+	// defeated by.
+	attacked := features.Compute([]evidence.Envelope{
+		tx(n(evidence.OpDelete, 100)...),
+		tx(from(evidence.OpInsert, 500000, 100)...),
+	}, map[string]int{"public.orders": 1000})
+
+	if got := attacked.Destroyed[0].RowsChurned; got != 0 {
+		t.Errorf("churn is %d, want 0: this window destroyed rows it did not create", got)
+	}
+}
+
+// TestChurnRequiresTheInsertToComeFirst. "Created and then removed" is a claim
+// about order. A window that deletes a row and later inserts one with the same
+// key has RELOADED it, which is refill; reading that as churn would let a
+// reload be counted twice and, worse, let a deletion be discounted by an insert
+// that had not happened yet.
+func TestChurnRequiresTheInsertToComeFirst(t *testing.T) {
+	reloaded := features.Compute([]evidence.Envelope{
+		tx(n(evidence.OpDelete, 50)...),
+		tx(n(evidence.OpInsert, 50)...),
+	}, map[string]int{"public.orders": 1000})
+
+	if got := reloaded.Destroyed[0].RowsChurned; got != 0 {
+		t.Errorf("churn is %d, want 0: the inserts came after the deletions, which is a reload", got)
+	}
+	if reloaded.RefillRatio != 1 {
+		t.Errorf("refill ratio is %v, want 1: the same rows came back", reloaded.RefillRatio)
+	}
+}

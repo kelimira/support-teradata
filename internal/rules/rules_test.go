@@ -636,3 +636,72 @@ func TestNonCollapseDeltasAreNotReportedAsGaps(t *testing.T) {
 		t.Errorf("verdict is %q; a window with no collapses and no destruction is quiet", f.Verdict)
 	}
 }
+
+// THE VERDICT IS JUDGED ON WHAT THE WINDOW TOOK FROM THE TABLE, not on how many
+// rows it deleted.
+//
+// A job that inserts rows and then deletes them has destroyed nothing stored.
+// Counting those deletions against the table is how a test-data reseed reads as
+// a wipe -- and it is the same error as counting unrelated inserts as a reload,
+// one measure to the left (#65, #131).
+//
+// Without the subtraction this window is 60% and reportable; with it, 10% and
+// silent. Nothing else about the two cases differs.
+func TestChurnedRowsAreNotJudgedAsDestruction(t *testing.T) {
+	// 600 deletions, of which 500 removed rows this same window inserted.
+	s := features.Set{
+		Transactions: 12, Deletes: 600, Inserts: 500,
+		Relations:           []string{"public.orders"},
+		DestroyedRelations:  []string{"public.orders"},
+		UnrefilledRelations: []string{"public.orders"},
+		Destroyed: []features.RelationDestruction{{
+			Relation: "public.orders", RowsDeleted: 600, RowsChurned: 500,
+			TableSize: 1000, SizeKnown: true, Proportion: 0.6,
+		}},
+		Proportion: 0.6, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(s, counted())
+	if f.Verdict == rules.VerdictFinding {
+		t.Errorf("a window that deleted 500 rows it had just inserted was reported as "+
+			"destroying 60%% of the table: %s", f.Explanation)
+	}
+
+	// The same window without the churn IS reportable, which is what makes the
+	// assertion above about churn rather than about the threshold.
+	bare := s
+	bare.Destroyed = []features.RelationDestruction{{
+		Relation: "public.orders", RowsDeleted: 600, TableSize: 1000, SizeKnown: true, Proportion: 0.6,
+	}}
+	if g := rules.Evaluate(bare, counted()); g.Verdict != rules.VerdictFinding {
+		t.Errorf("600 stored rows of 1000 is 60%% and must be reported; got %q. "+
+			"Without this the test above passes for the wrong reason", g.Verdict)
+	}
+}
+
+// TestChurnDoesNotExcuseWhatItDidNotCreate. Subtraction, not suppression: the
+// rows a window did not create are still counted, so a wipe cannot hide behind
+// a little churn beside it.
+func TestChurnDoesNotExcuseWhatItDidNotCreate(t *testing.T) {
+	s := features.Set{
+		Transactions: 12, Deletes: 1000, Inserts: 50,
+		Relations:           []string{"public.orders"},
+		DestroyedRelations:  []string{"public.orders"},
+		UnrefilledRelations: []string{"public.orders"},
+		Destroyed: []features.RelationDestruction{{
+			// 950 of the 1000 deleted rows pre-existed this window.
+			Relation: "public.orders", RowsDeleted: 1000, RowsChurned: 50,
+			TableSize: 1000, SizeKnown: true, Proportion: 1,
+		}},
+		Proportion: 1, ProportionKnown: true, ProportionCoverage: 1,
+	}
+
+	f := rules.Evaluate(s, counted())
+	if f.Verdict != rules.VerdictFinding {
+		t.Errorf("a window that destroyed 950 stored rows of 1000 was not reported: %q — %s",
+			f.Verdict, f.Explanation)
+	}
+	if f.Severity != rules.SeverityHigh {
+		t.Errorf("severity is %q, want high: 95%% of a relation is gone", f.Severity)
+	}
+}

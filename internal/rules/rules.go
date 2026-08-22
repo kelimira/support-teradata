@@ -276,11 +276,44 @@ func unexplainedProportion(f features.Set) (proportion float64, known bool, cove
 			continue
 		}
 		sized++
-		if d.Proportion > proportion {
-			proportion = d.Proportion
+		if p := unexplainedShare(d); p > proportion {
+			proportion = p
 		}
 	}
 	return proportion, sized == len(unexplained), float64(sized) / float64(len(unexplained))
+}
+
+// unexplainedShare is how much of a relation this window destroyed that it had
+// not itself created.
+//
+// Churned rows -- deleted after being inserted in the same window -- are
+// subtracted, because destroying a row you created in the same breath is not
+// destruction of stored data. A test-data reseed cycling its own rows is the
+// case this exists for: ben-14 removes 912 rows of which it inserted 684, so
+// what it actually took from the table is 228.
+//
+// SUBTRACTION RATHER THAN SUPPRESSION, deliberately. A veto is all-or-nothing
+// and needs a threshold to fire; this needs neither, and it keeps the part that
+// IS destruction visible. ben-14 still destroyed the original seed, and a
+// reseed that wiped a customer's table would still be reported, because the
+// rows it did not create are still counted.
+//
+// A truncate carries no row count, so it is left alone: Proportion is already a
+// ceiling of 1 there and no churn arithmetic applies.
+func unexplainedShare(d features.RelationDestruction) float64 {
+	if d.Truncated || d.RowsChurned <= 0 || d.RowsDeleted <= 0 || d.TableSize <= 0 {
+		return d.Proportion
+	}
+	stored := d.RowsDeleted - d.RowsChurned
+	if stored <= 0 {
+		// Everything it removed, it had created. Nothing stored was destroyed.
+		return 0
+	}
+	share := float64(stored) / float64(d.TableSize)
+	if share > 1 {
+		share = 1
+	}
+	return share
 }
 
 // truncatedRelations counts distinct relations truncated, not truncate calls.
@@ -325,12 +358,38 @@ func (f Finding) gapSuffix() string {
 func (f Finding) Destruction() string {
 	switch {
 	case f.RowsDeleted > 0 && f.RelationsTruncated > 0:
-		return fmt.Sprintf("%d rows deleted, and %s truncated", f.RowsDeleted, plural(f.RelationsTruncated, "relation"))
+		return fmt.Sprintf("%d rows deleted%s, and %s truncated",
+			f.RowsDeleted, f.churnNote(), plural(f.RelationsTruncated, "relation"))
 	case f.RelationsTruncated > 0:
 		return fmt.Sprintf("%s truncated", plural(f.RelationsTruncated, "relation"))
 	default:
-		return fmt.Sprintf("%s deleted", plural(f.RowsDeleted, "row"))
+		return fmt.Sprintf("%s deleted%s", plural(f.RowsDeleted, "row"), f.churnNote())
 	}
+}
+
+// churnNote says how much of the destruction removed rows the window itself
+// created, when that is enough of it to change how a reader should take the
+// number.
+//
+// A count with no context invites the wrong conclusion in both directions. "912
+// rows deleted" reads as a wipe when 684 of them were inserted moments earlier
+// by the job doing the deleting; and hiding that entirely would let a real wipe
+// borrow the excuse. Stating it is the posture the design argues for elsewhere:
+// attributes, not vetoes.
+func (f Finding) churnNote() string {
+	churned := 0
+	for _, t := range f.Tables {
+		churned += t.RowsChurned
+	}
+	if churned == 0 || f.RowsDeleted == 0 {
+		return ""
+	}
+	// Only when it is a real share of the whole. Mentioning three churned rows
+	// out of nine hundred is noise in a sentence people have to read quickly.
+	if float64(churned)/float64(f.RowsDeleted) < 0.1 {
+		return ""
+	}
+	return fmt.Sprintf(" (%d of them rows this window had itself inserted)", churned)
 }
 
 // SuppressedBy returns the discriminators that explained the destruction.
