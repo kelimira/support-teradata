@@ -187,6 +187,13 @@ func TestAPartialRecordIsDiscardedNotRead(t *testing.T) {
 	}
 
 	// And the file is once more a clean sequence of records.
+	//
+	// Closed first, deliberately: a ledger holds an exclusive lock, so a second
+	// handle on one path is refused. That refusal is the point -- two handles
+	// overwrite each other's records and leave a file that never opens again.
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close before reopening: %v", err)
+	}
 	again, err := ledger.OpenFile(path)
 	if err != nil {
 		t.Fatalf("second reopen: %v", err)
@@ -297,5 +304,108 @@ func TestEveryAcceptSyncsBeforeReturning(t *testing.T) {
 	}
 	if l.Syncs() != before {
 		t.Errorf("a duplicate accept synced the log; it wrote nothing to sync")
+	}
+}
+
+// TestASecondHandleIsRefused is the defect the lock exists to stop, and it is
+// worth stating what it cost before there was one.
+//
+// Two handles keep separate ideas of the end of the file and both write with
+// WriteAt, so the second overwrites the first's records at the same offsets.
+// Measured on three transactions accepted across two handles:
+//
+//	a.Len=2 b.Len=1
+//	a.Accepted=300 b.Accepted=200   (both reported durable)
+//	file holds 1 line for 3 accepted transactions
+//	reopen fails: line 1 is complete but does not parse
+//
+// Every Accept returned success and fsynced. One spliced line survived. And the
+// next open -- the restart at which recovery is the whole point -- failed
+// permanently. Silent loss AND a bricked ledger, in the component built to make
+// both impossible.
+func TestASecondHandleIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "quell.ndjson")
+
+	first, err := ledger.OpenFile(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer first.Close()
+
+	second, err := ledger.OpenFile(path)
+	if err == nil {
+		second.Close()
+		t.Fatal("a second handle was allowed on one ledger; the two would overwrite " +
+			"each other's records and leave a file that never opens again")
+	}
+	if !strings.Contains(err.Error(), "already holds this ledger") {
+		t.Errorf("unhelpful refusal: %v", err)
+	}
+
+	// And the lock is released on close, or a restart could never take over.
+	if err := first.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	third, err := ledger.OpenFile(path)
+	if err != nil {
+		t.Fatalf("the lock outlived the handle that held it, so a restart cannot "+
+			"reopen its own ledger: %v", err)
+	}
+	third.Close()
+}
+
+// TestARecoveredDuplicateIsCountedOnce.
+//
+// Accept cannot store a logical id twice -- it checks first. RECOVERY can read
+// one from a file that holds the same record twice, which a restore, a
+// concatenation, or two handles overwriting each other all produce.
+//
+// Before this, index() overwrote the map and APPENDED to the stream, so Len()
+// said one and Since() returned two. Any deletion count taken from Since was
+// inflated, and Accept afterwards found the id present and reported "already
+// stored" -- so the duplicate was permanent and invisible.
+func TestARecoveredDuplicateIsCountedOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "quell.ndjson")
+	ctx := context.Background()
+
+	l, err := ledger.OpenFile(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := l.Accept(ctx, envelope(t, "rs", 100, 2)); err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	l.Close()
+
+	// The same record a second time, as a concatenation would leave it.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open to append: %v", err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	f.Close()
+
+	reopened, err := ledger.OpenFile(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	envs, err := reopened.Since(ctx, "rs", "1", evidence.Position{}, 0)
+	if err != nil {
+		t.Fatalf("since: %v", err)
+	}
+	if len(envs) != reopened.Len() {
+		t.Errorf("Len() says %d and Since() returns %d; every count taken from Since "+
+			"is inflated by the difference", reopened.Len(), len(envs))
+	}
+	if len(envs) != 1 {
+		t.Errorf("Since() returned %d copies of one transaction", len(envs))
 	}
 }

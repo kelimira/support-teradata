@@ -469,6 +469,27 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 				destroyedYet[rel] = true
 			}
 
+			// THE PROTOCOL FIRST, THE COLUMN COUNT SECOND.
+			//
+			// This branch used to sit after numericKey, so the relation's own
+			// replica-identity byte was consulted only when the count-and-parse
+			// heuristic had already failed. A FULL-identity relation whose row
+			// is one numeric column was therefore reported as NUMERICALLY
+			// KEYED, with a prefix extent and a key density computed over a
+			// "key space" that is the whole row -- and KeysUnkeyed false, so
+			// nothing downstream could tell.
+			//
+			// evidence.Change says the flag is "read from the protocol's
+			// replica-identity byte, never inferred from the column count", and
+			// ordering the branches the other way round made this file do
+			// exactly the inference it was told not to (#106). The landed tests
+			// used a two-column non-numeric FULL key, where numericKey fails for
+			// an unrelated reason, so they could not exhibit it.
+			if c.KeyIsWholeRow {
+				sawUnkeyed[rel] = true
+				continue
+			}
+
 			// Track the key space from every operation, so extent compares a
 			// deletion against keys the relation is known to reach — including
 			// keys only ever seen on inserts.
@@ -488,14 +509,6 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 						maxKey[rel] = k
 					}
 				}
-			} else if c.KeyIsWholeRow {
-				// NOT composite. With REPLICA IDENTITY FULL every column is
-				// flagged as identity, which is the standard advice for a table
-				// with no primary key -- so counting key columns concludes
-				// "composite" for a relation that has no key at all. Two facts,
-				// two consequences, and this file says outright that the
-				// key-shape states "must stay so" (#106).
-				sawUnkeyed[rel] = true
 			} else if len(c.Key) > 1 {
 				sawComposite[rel] = true
 			} else if len(c.Key) > 0 {

@@ -343,7 +343,7 @@ count, because a table whose primary key genuinely covers every column looks
 identical from the outside and is a different fact.
 
 No fixture in the repository could have caught this. The authored corpus holds
-35,203 single-column keys and 736 two-column keys, all named `id` or
+35,603 single-column keys and 736 two-column keys, all named `id` or
 `tenant_id`, and **no FULL-identity relation at all** — the same shape as #98,
 one level down: the corpus cannot exhibit a case it does not contain.
 

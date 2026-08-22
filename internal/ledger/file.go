@@ -116,6 +116,14 @@ func OpenFile(path string) (*File, error) {
 		return nil, fmt.Errorf("opening ledger %s: %w", path, err)
 	}
 
+	// Before reading a byte. Two handles on one path corrupt the log beyond
+	// recovery, so the second must fail at open rather than at the restart that
+	// discovers a spliced record.
+	if err := lockExclusive(f); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("opening ledger %s: %w", path, err)
+	}
+
 	l := &File{
 		path:    path,
 		f:       f,
@@ -184,9 +192,26 @@ func (l *File) recover() error {
 }
 
 // index records one already-durable envelope. It does not write anything.
+//
+// A logical id already present is REPLACED rather than appended, and the stream
+// entry is not duplicated. Accept cannot produce a duplicate -- it checks byID
+// first -- but RECOVERY can read one from a file that holds the same record
+// twice, which a restore, a concatenation, or the overwrite that two handles
+// used to cause all produce.
+//
+// Appending unconditionally made Len() and Since() disagree: the map held one
+// entry and the stream held two, so Since returned the same transaction twice
+// and every count derived from it was inflated. Accept afterwards found the id
+// present and reported "already stored", so the duplicate was never repaired.
 func (l *File) index(e evidence.Envelope, offset int64, length int) {
 	id := e.LogicalID()
+	_, seen := l.byID[id]
 	l.byID[id] = record{offset: offset, length: length}
+	if seen {
+		// The stream already names this transaction. Point it at the record
+		// that survived; adding a second entry would report it twice.
+		return
+	}
 
 	key := streamKey{sourceID: e.SourceID, lineage: e.Lineage}
 	s := l.streams[key]

@@ -297,3 +297,45 @@ func mustTime(t *testing.T) evidence.Timestamp {
 	}
 	return ts
 }
+
+// TestFullIdentityWithOneNumericColumnIsStillUnkeyed.
+//
+// The case the landed tests could not reach. Their FULL key was two
+// non-numeric columns, so numericKey failed for an unrelated reason and the
+// branch order never mattered. With ONE NUMERIC column the heuristic succeeds,
+// and until the protocol byte was consulted first this relation was reported as
+// numerically keyed -- with a prefix extent and a key density computed over a
+// "key space" that is the whole row, and KeysUnkeyed false so nothing
+// downstream could tell (#106).
+func TestFullIdentityWithOneNumericColumnIsStillUnkeyed(t *testing.T) {
+	var changes []evidence.Change
+	for i := 1; i <= 7; i++ {
+		v := fmt.Sprintf("%d", i)
+		changes = append(changes, evidence.Change{
+			Seq: i - 1, Operation: evidence.OpDelete, Schema: "vfy", Table: "counter",
+			KeyIsWholeRow: true,
+			Key:           map[string]*string{"n": &v},
+			Old:           map[string]*string{"n": &v},
+		})
+	}
+	env := evidence.Envelope{
+		SchemaVersion: "1", SourceID: "s", SourceType: evidence.SourcePostgreSQL,
+		Lineage: "1", Commit: evidence.Position{Raw: "0/10", Ordinal: 16},
+		CommitTime: mustTime(t), Changes: changes,
+	}
+
+	s := features.Compute([]evidence.Envelope{env}, map[string]int{"vfy.counter": 9})
+	d := s.Destroyed[0]
+
+	if !d.KeysUnkeyed {
+		t.Error("a FULL-identity relation with one numeric column was not reported as " +
+			"unkeyed; the column count decided instead of the protocol")
+	}
+	if d.KeysNumeric {
+		t.Error("a relation with no key was reported as numerically keyed")
+	}
+	if d.KeyShapeKnown {
+		t.Errorf("key shape was computed for a relation with no key: extent=%v density=%v",
+			d.PrefixExtent, d.KeyDensity)
+	}
+}

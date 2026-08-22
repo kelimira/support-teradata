@@ -218,9 +218,9 @@ nothing:
 
 | keyed on | transactions | rows |
 |---|---|---|
-| the transaction id alone | 300 of 1561 | 2810 of 35953 |
-| source + lineage + id | 1540 of 1561 | 35070 of 35953 |
-| source + lineage + **commit ordinal** | 1561 of 1561 | 35953 of 35953 |
+| the transaction id alone | 300 of 1561 | 2810 of 36353 |
+| source + lineage + id | 1540 of 1561 | 35470 of 36353 |
+| source + lineage + **commit ordinal** | 1561 of 1561 | 36353 of 36353 |
 
 In the first two, **no error was raised and `Pending()` read zero.** The middle
 row is the trap: adding the source and the lineage looks like the fix, and still
@@ -233,7 +233,7 @@ did not use the definition.
 
 Implemented in `internal/bus`, and measured against the whole recorded corpus:
 
-    1561 transactions, 35953 row changes survived encode -> JSON -> reassemble
+    1561 transactions, 36353 row changes survived encode -> JSON -> reassemble
 
 byte-identical after re-encoding, with the reassembled envelopes revalidated and
 no field held back. `begin` is carried although nothing in features, rules,
@@ -359,8 +359,8 @@ also reads.
 
 **What was true:** the platform rejected every single event.
 
-    accepted=0  rejected=35953
-      actor.username  string_type  x35953
+    accepted=0  rejected=36353
+      actor.username  string_type  x36353
 
 `Actor.username` is declared `str = "unknown"`, not `str | None`. Quell's actor is
 unobserved on every envelope in the corpus, so `"username": null` went out, and a
@@ -371,7 +371,7 @@ Fixed by separating the two directions (§12.5), and now checked by running real
 encoded events through the platform's own model rather than reasoning about it:
 
     12.5.2  the platform parsing Quell's own events
-        accepted 35953, rejected 0, of 35953 real encoded events
+        accepted 36353, rejected 0, of 36353 real encoded events
         additions the platform ignores: commit_ordinal, commit_position,
           commit_time, quell_begin_ordinal, quell_begin_position, quell_key,
           quell_lineage, quell_schema_version, tx_last, tx_seq

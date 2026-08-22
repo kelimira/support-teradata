@@ -32,6 +32,7 @@ Environment:
 """
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -159,6 +160,25 @@ def main(argv):
 
     backup = Path(tempfile.mkdtemp(prefix="mutate-"))
     survived, killed, typos = [], 0, []
+
+    # SIGTERM must run the restore, and by default it does not.
+    #
+    # Python raises KeyboardInterrupt on Ctrl-C, so `finally` runs and the
+    # mutation is put back. SIGTERM merely ends the process, so it does not --
+    # and SIGTERM is how a timeout, a CI cancellation and `kill` all arrive. A
+    # run killed that way LEAVES THE SOURCE TREE MUTATED, which is how a mutant
+    # gets committed by the next `git add -A`.
+    #
+    # Measured: a killed run left internal/pipeline/pipeline.go with its
+    # Checkpointer wiring deleted, and the next full test run reported the suite
+    # red for no visible reason -- the tree, not the code, was wrong.
+    #
+    # Raising SystemExit from the handler turns the signal into an ordinary
+    # unwind, so every `finally` below runs exactly as it does on Ctrl-C.
+    def terminated(signum, _frame):
+        raise SystemExit(f"mutate.py: terminated by signal {signum}; restoring the tree")
+
+    previous_sigterm = signal.signal(signal.SIGTERM, terminated)
     try:
         for m in mutations:
             target = ROOT / m["file"]
@@ -184,6 +204,7 @@ def main(argv):
             finally:
                 target.write_text(original, encoding="utf-8")
     finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
         shutil.rmtree(backup, ignore_errors=True)
 
     valid = killed + len(survived)

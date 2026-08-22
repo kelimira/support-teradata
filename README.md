@@ -17,13 +17,21 @@ work rather than in whichever backup happened to run last.
 >
 > The central claim — that bulk deletion can be separated from routine database
 > work at an acceptable false-positive rate — has a **first answer, and it is
-> encouraging rather than settled**: zero false positives across thirteen benign
-> scenarios, catching five of nine malicious ones. Both halves of that carry
-> caveats worth reading before quoting it (§6.8). The corpus is authored and the
+> encouraging rather than settled**: **six of nine malicious scenarios caught,
+> one false positive across thirteen benign ones**. Both halves carry caveats
+> worth reading before quoting them (§6.8). The corpus is authored and the
 > threshold is fitted to it, so the false-positive rate is a statement about this
-> corpus, not a prediction about production. The fifth-of-nine figure was six
-> until #59 made `mix-02`'s deletion physically possible and exposed a suppressor
-> that fires on ordinary traffic (#65).
+> corpus, not a prediction about production.
+>
+> The sixth detection and the one false positive arrived together in #65, and the
+> trade was taken deliberately: measuring refill by IDENTITY rather than by
+> counting rows recovered `mix-02`, a 95.8% destruction that ordinary insert
+> traffic had been suppressing, and cost `ben-14-test-data-reseed`, a test-data
+> reseed that the same row-counting coincidence had been excusing. The gained
+> detection is a customer's table being emptied; the lost one is a reseed. The
+> false positive is NAMED in `internal/rules/corpus_test.go` rather than counted,
+> so a second one cannot hide behind it, and #131 carries the measure that would
+> take it back.
 
 ## The claim
 
@@ -243,8 +251,8 @@ single tick would hide which one is missing.
 
 | Clause | Status |
 |---|---|
-| **None on the benign set** | **met** — 0 false positives across all 13 benign scenarios, 12 of which the gate grades (`ben-10` is not gradeable). `make rules` |
-| Findings on every malicious fixture | **5 of 9.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold; `mix-02` is **suppressed by a refill that refilled nothing** — 0 of its 383 deleted keys came back, and the discriminator counts rows rather than identities. `make rules` fails on it, deliberately (#65, §6.8) |
+| **None on the benign set** | **one exception, accepted** — 1 false positive (`ben-14-test-data-reseed`) across 13 benign scenarios, 12 of which the gate grades (`ben-10` is not gradeable). It is named in the gate rather than counted, so a second one fails the build. `make rules` |
+| Findings on every malicious fixture | **6 of 9.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold. `mix-02` is now caught: refill compares identities rather than counting rows, so 357 unrelated inserts no longer excuse 383 deletions that never came back (#65, §6.8) |
 | Boundary error within one transaction | **not met, and for a structural reason.** Several estimators hit error exactly 0 — the documented "+14 late" is a fact about one threshold value, not the family. But zero-spurious needs a threshold ≥ 2000 while nominating at all needs ≤ 539, so **no fixed threshold can pass at any tuning** (#61). The clause also rests on 2 scenarios, effectively 1 |
 
 The benign clause is the one that had to hold, and it does. The three missed
