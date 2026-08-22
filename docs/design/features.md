@@ -347,6 +347,19 @@ No fixture in the repository could have caught this. The authored corpus holds
 `tenant_id`, and **no FULL-identity relation at all** — the same shape as #98,
 one level down: the corpus cannot exhibit a case it does not contain.
 
+A null column under FULL is **part of the row, not a missing key**, and refusing
+it was a second defect found while fixing the first. Measured: a DELETE on a
+FULL relation with one null column produced an empty key, `Validate` rejected it
+as *"a deletion that cannot name its row"*, and `internal/pipeline` returns that
+as a terminal error — **one null on a keyless table stopped monitoring**, on a
+row that `WHERE kind = 'k1' AND payload IS NULL` names perfectly well. FULL is
+the advice for tables with no primary key, and a table keyed on nothing is
+exactly where nullable columns live.
+
+Under DEFAULT or an index the original reasoning still holds and a null key is
+still refused: a primary key and a replica-identity index are both NOT NULL, so
+a null there means something is wrong.
+
 **The other half of #106 is a product decision and is still open.** With FULL,
 the durable ledger now records *every column of every deleted row*, on precisely
 the tables where FULL is the standard advice. That is customer data at rest, in

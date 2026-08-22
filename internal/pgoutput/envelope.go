@@ -322,13 +322,28 @@ func keyOf(rel Relation, values map[string]*string) map[string]*string {
 			// and a partial key identifies the wrong row. Better none.
 			return nil
 		}
-		if v == nil {
+		if v == nil && rel.ReplicaIdentity != replicaIdentityFull {
 			// A key column that arrived as SQL NULL identifies nothing: WHERE id
 			// IS NULL is exactly as useless as no key at all. It was accepted,
 			// and because len(Key) was then 1 the contract's rule -- "a deletion
 			// that cannot name its row is not evidence" -- passed. For
 			// IDENTIFICATION, "is NULL" and "not captured" are the same fact,
 			// and only the second was disqualifying.
+			//
+			// UNDER FULL IDENTITY THAT REASONING INVERTS, and refusing there was
+			// a defect. With FULL the identity is the whole row, so a null is an
+			// ordinary part of it rather than a missing key: `WHERE kind = 'k1'
+			// AND payload IS NULL` names the row perfectly well, and a table
+			// keyed on nothing is exactly where nullable columns live. Under
+			// DEFAULT or an index a null cannot occur -- a primary key and a
+			// replica-identity index are both NOT NULL -- so a null there really
+			// does mean something is wrong.
+			//
+			// Measured before the fix: a DELETE on a FULL relation with one null
+			// column produced an empty key, Validate rejected it as "a deletion
+			// that cannot name its row", and internal/pipeline returns that as a
+			// terminal error. One null on a keyless table stopped monitoring, on
+			// a row that was entirely identifiable.
 			return nil
 		}
 		if out == nil {

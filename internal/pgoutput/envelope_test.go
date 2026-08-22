@@ -711,3 +711,88 @@ func TestAnOrdinaryRelationIsNotMarkedAsWholeRow(t *testing.T) {
 		}
 	}
 }
+
+// A NULL COLUMN UNDER FULL IDENTITY IS PART OF THE ROW, NOT A MISSING KEY.
+//
+// Measured before this was fixed: a DELETE on a FULL relation with one null
+// column produced an EMPTY key, evidence.Validate rejected it as "a deletion
+// that cannot name its row", and internal/pipeline returns that as a terminal
+// error. One null on a keyless table stopped monitoring -- on a row that was
+// entirely identifiable, since `WHERE kind = 'k1' AND payload IS NULL` names it
+// perfectly well.
+//
+// FULL is the standard advice for a table with no primary key, and a table
+// keyed on nothing is exactly where nullable columns live, so this is the
+// ordinary case rather than a corner of one.
+func TestANullColumnUnderFullIdentityStillNamesTheRow(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	s.Apply(pgoutput.Relation{
+		OID: 1, Namespace: "vfy", Name: "full_id",
+		ReplicaIdentity: 'f',
+		Columns: []pgoutput.Column{
+			{Key: true, Name: "kind"},
+			{Key: true, Name: "payload"},
+		},
+	})
+	s.Apply(pgoutput.Begin{XID: 7})
+	if _, err := s.Apply(pgoutput.Delete{RelationOID: 1, Old: pgoutput.Tuple{
+		Kind:   pgoutput.TupleOld,
+		Values: []pgoutput.ColumnValue{{Text: "k1"}, {Null: true}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	env, err := s.Apply(pgoutput.Commit{CommitLSN: 32, EndLSN: 32,
+		CommitTime: time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env == nil || len(env.Changes) != 1 {
+		t.Fatalf("expected one change, got %v", env)
+	}
+
+	c := env.Changes[0]
+	if len(c.Key) != 2 {
+		t.Fatalf("key is %v; under FULL identity the whole row is the key, nulls included", c.Key)
+	}
+	if v, present := c.Key["payload"]; !present {
+		t.Error("the null column was dropped from the key")
+	} else if v != nil {
+		t.Errorf("the null column came back as %q; it is SQL NULL and must stay so", *v)
+	}
+
+	// The consequence that matters: the transaction is evidence rather than an
+	// error that stops the pipeline.
+	if err := env.Validate(); err != nil {
+		t.Errorf("the envelope does not validate, so the pipeline would halt on it: %v", err)
+	}
+}
+
+// The converse, so the change above is about FULL rather than about nulls: a
+// null in a DEFAULT-identity key really does identify nothing, because a
+// primary key cannot be null and a null there means something is wrong.
+func TestANullKeyUnderDefaultIdentityIsStillRefused(t *testing.T) {
+	s := pgoutput.NewStream("s", "1")
+	s.Apply(pgoutput.Relation{
+		OID: 1, Namespace: "public", Name: "orders",
+		ReplicaIdentity: 'd',
+		Columns: []pgoutput.Column{
+			{Key: true, Name: "id"},
+			{Name: "note"},
+		},
+	})
+	s.Apply(pgoutput.Begin{XID: 7})
+	if _, err := s.Apply(pgoutput.Delete{RelationOID: 1, Old: pgoutput.Tuple{
+		Kind:   pgoutput.TupleKey,
+		Values: []pgoutput.ColumnValue{{Null: true}, {Null: true}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	env, err := s.Apply(pgoutput.Commit{CommitLSN: 32, EndLSN: 32,
+		CommitTime: time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(env.Changes[0].Key) != 0 {
+		t.Errorf("a null primary key was accepted as an identity: %v", env.Changes[0].Key)
+	}
+}
