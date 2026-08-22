@@ -102,9 +102,29 @@ file: internal/retention/assess.go
 ### ServerCapped is always true
 file: internal/retention/observe.go
 --- from
-	o.ServerCapped = len(row[5]) > 0 && row[5][0] == 't'
+	o.ServerCapped = isTrue(row[5])
 --- to
 	o.ServerCapped = true
+--- end
+
+### a NULL max_slot_wal_keep_size reads as capped
+#
+# The distinction a bool cannot hold. Reading "the server would not say" as
+# "capped" makes Unguarded unreachable for that server, so a slot nothing can
+# alarm on is graded healthy. The three-state read is what closes it.
+file: internal/retention/observe.go
+--- from
+	isTrue := func(cell []byte) bool { return cell != nil && len(cell) > 0 && cell[0] == 't' }
+--- to
+	isTrue := func(cell []byte) bool { return cell == nil || (len(cell) > 0 && cell[0] == 't') }
+--- end
+
+### the unknown-cap flag is never set
+file: internal/retention/observe.go
+--- from
+	o.ServerCapUnknown = row[5] == nil
+--- to
+	o.ServerCapUnknown = false
 --- end
 
 ### the budget is checked before the server's verdict
@@ -205,7 +225,7 @@ file: internal/retention/observe.go
 ### a temporary slot's holder reads as inactive
 file: internal/retention/observe.go
 --- from
-	o.Active = len(row[0]) > 0 && row[0][0] == 't'
+	o.Active = isTrue(row[0])
 --- to
 	o.Active = false
 --- end

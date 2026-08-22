@@ -159,7 +159,7 @@ def main(argv):
                             capture_output=True, text=True).stdout
 
     backup = Path(tempfile.mkdtemp(prefix="mutate-"))
-    survived, killed, typos = [], 0, []
+    survived, killed, typos, stale = [], 0, [], []
 
     # SIGTERM must run the restore, and by default it does not.
     #
@@ -186,8 +186,21 @@ def main(argv):
             shutil.copy2(target, backup / target.name)
 
             if m["frm"] not in original:
-                typos.append((m["name"], "pattern not found"))
-                print(f"  {m['name']:<52} PATTERN NOT FOUND")
+                # STALE, NOT A TYPO, and the difference decides the exit code.
+                #
+                # A mutant that does not compile is a badly written mutant: it
+                # never tested anything and nothing is lost. A mutant whose
+                # anchor no longer matches was testing something YESTERDAY and
+                # has silently stopped -- the code moved out from under it, and
+                # the corpus quietly covers less than its name says.
+                #
+                # That is not hypothetical. Rewriting two lines in observe.go
+                # dropped this corpus from 26 valid mutants to 24 and the run
+                # still reported "0 survived", which reads as complete. It was
+                # caught by noticing a count had changed, which is not a
+                # mechanism. Now it fails.
+                stale.append(m["name"])
+                print(f"  {m['name']:<52} ANCHOR NO LONGER MATCHES")
                 continue
 
             try:
@@ -209,9 +222,15 @@ def main(argv):
 
     valid = killed + len(survived)
     print(f"\n{killed} killed, {len(survived)} survived of {valid} valid mutants; "
-          f"{len(typos)} did not compile or match")
+          f"{len(typos)} did not compile; {len(stale)} anchors no longer match")
     for name in survived:
         print(f"  SURVIVED: {name}")
+    for name in stale:
+        print(f"  STALE: {name}")
+    if stale:
+        print("\nA stale anchor is COVERAGE THAT SILENTLY WENT AWAY. The code it "
+              "pinned has moved; re-point it or delete it deliberately, but do not "
+              "leave the corpus claiming to cover what it no longer touches.")
 
     after = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
                            capture_output=True, text=True).stdout
@@ -221,7 +240,7 @@ def main(argv):
             print(f"  {line}")
         return 1
 
-    return 1 if survived else 0
+    return 1 if (survived or stale) else 0
 
 
 if __name__ == "__main__":
