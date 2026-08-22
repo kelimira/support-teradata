@@ -1,6 +1,7 @@
 package ledger_test
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -176,6 +177,20 @@ func TestAPartialRecordIsDiscardedNotRead(t *testing.T) {
 
 	if n := reopened.Len(); n != 1 {
 		t.Fatalf("ledger holds %d records, want 1: the torn write was read as evidence", n)
+	}
+
+	// THE FILE, not just the count. Checking Len() alone let a recovery that
+	// never truncated pass: the ledger would ignore the torn tail in memory
+	// while leaving it on disk, so every external reader -- and the "readable
+	// with cat" promise is the whole reason this format was chosen -- would
+	// choke on it until some later write happened to cover it.
+	onDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if _, err := evidence.ReadNDJSON(bytes.NewReader(onDisk)); err != nil {
+		t.Errorf("the file still holds the torn record, so anything reading it as "+
+			"NDJSON fails: %v", err)
 	}
 
 	// Still writable, and the next record lands where the partial one was.

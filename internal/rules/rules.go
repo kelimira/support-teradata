@@ -195,7 +195,22 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00", RulesetVersion, FeatureVersion, sourceID, f.Verdict)
 	for _, t := range f.Tables {
-		fmt.Fprintf(h, "%s\x00%d\x00%t\x00%d\x00%t\x00", t.Relation, t.RowsDeleted, t.Truncated, t.TableSize, t.SizeKnown)
+		// RowsChurned is in the identity because it CHANGES THE VERDICT.
+		//
+		// Churn is subtracted from the destruction a finding is judged on, so
+		// two findings with identical relations, deletions and sizes can differ
+		// in the share they report and in the sentence they print. Measured
+		// when it was left out: 700 rows deleted with and without 100 of them
+		// churned produced the same id -- one saying "up to 70.0%", the other
+		// "700 rows deleted (100 of them rows this window had itself inserted),
+		// up to 60.0%".
+		//
+		// It is the same collision the gaps note below records, one field
+		// later: a new input to the verdict was added to the breakdown and not
+		// to the identity, so a consumer deduplicating on finding_id collapses
+		// the un-excused report into the excused one.
+		fmt.Fprintf(h, "%s\x00%d\x00%d\x00%t\x00%d\x00%t\x00",
+			t.Relation, t.RowsDeleted, t.RowsChurned, t.Truncated, t.TableSize, t.SizeKnown)
 	}
 
 	// Gaps are part of the identity, and leaving them out was a real collision.

@@ -180,10 +180,43 @@ jobs:
         with:
           go-version: stable
 
-      # Recorded corpora, so a mutant killed once stays killed. Several die only
-      # through a live test, so this job runs without a database and reports a
-      # smaller score than CI does — the runner says so itself.
+      # A DATABASE, because without one this job failed every single night.
+      #
+      # It used to run deliberately without one and report "a smaller score than
+      # CI does". But mutate.py exits non-zero on any survivor, and nine
+      # retention mutants can only die through a live test -- so the job asked
+      # for something impossible in its own environment and went red every
+      # night. Measured: 17 killed / 9 survived with no database, 26 killed / 0
+      # survived with one.
+      #
+      # A gate that always fails is the inverse of a gate that always passes,
+      # and no better: after enough red nights a real regression is
+      # indistinguishable from the standing failure.
+      - name: PostgreSQL with logical replication
+        run: |
+          docker run -d --name mutants-pg -p 5432:5432 \
+            -e POSTGRES_USER=quell -e POSTGRES_PASSWORD=quell -e POSTGRES_DB=quell \
+            postgres:15-alpine \
+            -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10
+          for _ in $(seq 1 60); do
+            if docker exec mutants-pg psql -U quell -d quell -tAc 'SHOW wal_level' 2>/dev/null \
+                 | grep -qx logical; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "${ready:-0}" != 1 ]; then
+            docker logs mutants-pg 2>&1 | tail -40
+            exit 1
+          fi
+
+      # Recorded corpora, so a mutant killed once stays killed.
       - name: Run the recorded corpora
+        env:
+          QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
+          # The alarm mutants die only through TestLiveSlotInvalidationIsReportedAsLost,
+          # which SKIPS without this because it changes a server-wide setting.
+          # The container is thrown away with the job, so it is honest here and
+          # would not be on a shared server.
+          QUELL_PG_DISPOSABLE: "1"
         run: |
           python3 scripts/mutate.py --self-test
           for corpus in scripts/mutants/*.txt; do

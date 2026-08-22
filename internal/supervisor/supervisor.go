@@ -44,7 +44,6 @@ package supervisor
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -173,7 +172,19 @@ func (s *Supervisor) once(ctx context.Context) error {
 	defer src.Close()
 
 	if err := pipeline.New(src, s.led).Run(ctx); err != nil {
-		if errors.Is(err, context.Canceled) {
+		// THE SUPERVISOR'S CONTEXT DECIDES, not the shape of the error.
+		//
+		// This asked `errors.Is(err, context.Canceled)`, so a source error that
+		// merely WRAPPED a cancellation ended the loop: Run returned nil after
+		// one attempt and the Observe event reported Err nil -- i.e. the caller
+		// was told the stream had ended by itself, which the package comment
+		// says must never happen for a live source. That is #104's outcome
+		// arriving through a different door, with no error anywhere to see.
+		//
+		// A cancellation that did not come from this supervisor's context is
+		// somebody else's cancellation, and for a live source it is an outage
+		// like any other.
+		if ctx.Err() != nil {
 			return nil
 		}
 		return err

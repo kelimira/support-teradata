@@ -705,3 +705,85 @@ func TestChurnDoesNotExcuseWhatItDidNotCreate(t *testing.T) {
 		t.Errorf("severity is %q, want high: 95%% of a relation is gone", f.Severity)
 	}
 }
+
+// TestChurnChangesTheFindingID.
+//
+// Churn is subtracted from the destruction a verdict is judged on, so two
+// findings with identical relations, deletions and sizes can report different
+// shares and print different sentences. If the id does not cover it, a consumer
+// deduplicating on finding_id collapses the un-excused report into the excused
+// one — the same collision the gaps note records, one field later.
+func TestChurnChangesTheFindingID(t *testing.T) {
+	base := features.Set{
+		Transactions: 7, Deletes: 700,
+		Relations:           []string{"public.orders"},
+		DestroyedRelations:  []string{"public.orders"},
+		UnrefilledRelations: []string{"public.orders"},
+		Proportion:          0.7, ProportionKnown: true, ProportionCoverage: 1,
+	}
+	plain, churned := base, base
+	plain.Destroyed = []features.RelationDestruction{{
+		Relation: "public.orders", RowsDeleted: 700, TableSize: 1000, SizeKnown: true, Proportion: 0.7,
+	}}
+	churned.Destroyed = []features.RelationDestruction{{
+		Relation: "public.orders", RowsDeleted: 700, RowsChurned: 100,
+		TableSize: 1000, SizeKnown: true, Proportion: 0.7,
+	}}
+
+	a := rules.Evaluate(plain, counted()).WithIdentity("s")
+	b := rules.Evaluate(churned, counted()).WithIdentity("s")
+
+	if a.Explanation == b.Explanation {
+		t.Fatalf("the two findings say the same thing, so this test cannot show a "+
+			"collision: %q", a.Explanation)
+	}
+	if a.FindingID == b.FindingID {
+		t.Errorf("two findings that say different things share one id %s:\n  %s\n  %s",
+			a.FindingID, a.Explanation, b.Explanation)
+	}
+}
+
+// The sentence the design argues for as "attributes, not vetoes" had no test at
+// all: churn could stop being mentioned and nothing would notice.
+//
+// A count with no context invites the wrong conclusion in both directions. "912
+// rows deleted" reads as a wipe when most of them were inserted moments earlier
+// by the job doing the deleting — and mentioning churn on three rows out of
+// nine hundred is noise in a sentence people read quickly.
+func TestTheFindingSaysWhenDestructionWasItsOwnData(t *testing.T) {
+	with := func(deleted, churned int) rules.Finding {
+		s := features.Set{
+			Transactions: 5, Deletes: deleted,
+			Relations:           []string{"public.orders"},
+			DestroyedRelations:  []string{"public.orders"},
+			UnrefilledRelations: []string{"public.orders"},
+			Destroyed: []features.RelationDestruction{{
+				Relation: "public.orders", RowsDeleted: deleted, RowsChurned: churned,
+				TableSize: 1000, SizeKnown: true,
+				Proportion: float64(deleted) / 1000,
+			}},
+			Proportion: float64(deleted) / 1000, ProportionKnown: true, ProportionCoverage: 1,
+		}
+		return rules.Evaluate(s, counted())
+	}
+
+	// A real share of the whole: say so.
+	loud := with(900, 700)
+	if !strings.Contains(loud.Explanation, "700 of them rows this window had itself inserted") {
+		t.Errorf("a window that deleted 700 rows it had just inserted did not say so:\n  %s",
+			loud.Explanation)
+	}
+
+	// A trace of it: do not clutter the sentence.
+	quiet := with(900, 3)
+	if strings.Contains(quiet.Explanation, "had itself inserted") {
+		t.Errorf("three churned rows out of nine hundred were mentioned; that is noise "+
+			"in a sentence people read quickly:\n  %s", quiet.Explanation)
+	}
+
+	// None at all: nothing to say.
+	none := with(900, 0)
+	if strings.Contains(none.Explanation, "had itself inserted") {
+		t.Errorf("churn was mentioned where there was none:\n  %s", none.Explanation)
+	}
+}

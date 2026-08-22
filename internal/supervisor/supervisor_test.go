@@ -3,6 +3,7 @@ package supervisor_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -300,3 +301,42 @@ func TestBackoffGrowsAndIsCapped(t *testing.T) {
 }
 
 func TestMain(m *testing.M) { os.Exit(m.Run()) }
+
+// TestAWrappedCancellationFromElsewhereIsAnOutage.
+//
+// The check used to be on the shape of the error, so a source failing with
+// something that merely WRAPPED context.Canceled ended the loop: Run returned
+// nil after one attempt and the caller was told the stream had ended by itself.
+// That is the defect this package exists to prevent, arriving through a
+// different door and reporting nothing.
+//
+// The supervisor's OWN context decides. A cancellation from anywhere else is
+// somebody else's, and for a live source it is an outage like any other.
+func TestAWrappedCancellationFromElsewhereIsAnOutage(t *testing.T) {
+	led := ledger.NewMemory()
+	// Not this supervisor's context: a source's own lifetime, a request scope,
+	// a library that wraps whatever it saw.
+	elsewhere := fmt.Errorf("receive: %w", context.Canceled)
+
+	attempts := 0
+	connect := func(context.Context) (source.Source, error) {
+		attempts++
+		return nil, elsewhere
+	}
+	s := supervisor.New(connect, led, supervisor.Options{
+		Backoff:     func(int) time.Duration { return time.Millisecond },
+		MaxAttempts: 3,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err := s.Run(ctx)
+
+	if attempts != 3 {
+		t.Errorf("attempted %d time(s), want 3: a cancellation from elsewhere ended "+
+			"monitoring while this supervisor's context was still alive", attempts)
+	}
+	if err == nil {
+		t.Error("the run reported success after giving up on a live source")
+	}
+}

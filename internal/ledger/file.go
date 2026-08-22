@@ -75,6 +75,12 @@ type File struct {
 
 	streams map[streamKey]*fileStream
 
+	// sync is what durability actually is here, held as a field so a test can
+	// make it fail. Nothing else could reach the rollback below: an fsync
+	// failure needs a full disk or failing hardware, and coverage showed the
+	// branch was never executed by any test in the suite.
+	sync func() error
+
 	// syncs counts completed fsyncs, so a test can assert that one happened
 	// before Accept returned. It checks the CALL, not the hardware: no test
 	// running in a process can observe a missing fsync, because Close flushes
@@ -127,6 +133,7 @@ func OpenFile(path string) (*File, error) {
 	l := &File{
 		path:    path,
 		f:       f,
+		sync:    f.Sync,
 		byID:    map[string]record{},
 		streams: map[streamKey]*fileStream{},
 	}
@@ -277,7 +284,7 @@ func (l *File) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
 	}
 	// BEFORE returning, not after. The caller acknowledges a replication
 	// position on the strength of this return value.
-	if err := l.f.Sync(); err != nil {
+	if err := l.sync(); err != nil {
 		_ = l.f.Truncate(l.size)
 		return false, fmt.Errorf("syncing ledger %s: %w", l.path, err)
 	}

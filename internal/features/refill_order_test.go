@@ -200,3 +200,59 @@ func TestChurnRequiresTheInsertToComeFirst(t *testing.T) {
 		t.Errorf("refill ratio is %v, want 1: the same rows came back", reloaded.RefillRatio)
 	}
 }
+
+// AN UPDATE DOES NOT CREATE A ROW, so a delete that follows one is not churn.
+//
+// Churn discounts destruction of rows the window created. If an update counted
+// as creation, update-then-delete — an ordinary application touching a row and
+// a purge removing it later — would excuse destruction of data that pre-existed
+// the window entirely. Nothing distinguished the two until this test.
+func TestAnUpdateIsNotCreation(t *testing.T) {
+	updated := features.Compute([]evidence.Envelope{
+		tx(n(evidence.OpUpdate, 40)...),
+		tx(n(evidence.OpDelete, 40)...),
+	}, map[string]int{"public.orders": 100})
+
+	if len(updated.Destroyed) != 1 {
+		t.Fatalf("expected one destroyed relation, got %d", len(updated.Destroyed))
+	}
+	if got := updated.Destroyed[0].RowsChurned; got != 0 {
+		t.Errorf("churn is %d, want 0: these rows were updated, not created, so their "+
+			"deletion destroys data that pre-existed the window", got)
+	}
+
+	// The control: the same shape with an INSERT is churn, so the assertion
+	// above is about updates rather than about order.
+	inserted := features.Compute([]evidence.Envelope{
+		tx(n(evidence.OpInsert, 40)...),
+		tx(n(evidence.OpDelete, 40)...),
+	}, map[string]int{"public.orders": 100})
+	if got := inserted.Destroyed[0].RowsChurned; got != 40 {
+		t.Errorf("churn is %d, want 40 for insert-then-delete", got)
+	}
+}
+
+// A relation seen BOTH ways in one window is not numerically keyed.
+//
+// Replica identity can change under a running stream (ALTER TABLE ... REPLICA
+// IDENTITY FULL), so one relation can arrive keyed and then unkeyed. Key shape
+// computed over the keyed half would describe a key space the relation no
+// longer has. `KeysNumeric` excludes any relation seen unkeyed at all, and
+// nothing exercised that until now.
+func TestARelationSeenUnkeyedIsNeverNumeric(t *testing.T) {
+	keyed := op(evidence.OpDelete, 5)
+	unkeyed := op(evidence.OpDelete, 6)
+	unkeyed.KeyIsWholeRow = true
+
+	s := features.Compute([]evidence.Envelope{tx(keyed, unkeyed)},
+		map[string]int{"public.orders": 100})
+
+	d := s.Destroyed[0]
+	if d.KeysNumeric {
+		t.Error("a relation seen with no key at all was reported as numerically keyed; " +
+			"key shape would describe a key space it no longer has")
+	}
+	if !d.KeysUnkeyed {
+		t.Error("the unkeyed half was not reported")
+	}
+}
