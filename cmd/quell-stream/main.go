@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -133,30 +134,58 @@ func main() {
 // holds. Hand-rolling that here would be reimplementing the one piece of this
 // system that has a fault matrix.
 func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time.Duration) ([]evidence.Envelope, error) {
+	// The derived context is cancelled by the idle timer, so it cannot be used
+	// to ask whether the CALLER gave up. Conflating the two is what made this
+	// function discard every pipeline error: `ctx.Err() == nil` was false on
+	// every normal exit, so the guard reduced to "report errors only if they
+	// happen before the idle timeout", and a failed acknowledgement after the
+	// timer was dropped in silence.
+	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// The wrapper must carry the acknowledgement through, or the slot never
-	// moves. Checked here rather than assumed: embedding a source.Source gives
-	// this type the Source methods and NOT Checkpointer, so the pipeline's type
-	// assertion quietly fails and nothing is ever acknowledged. Measured before
-	// this check existed -- every capture replayed the whole stream from the
-	// beginning, and the demo's beat 3 re-observed beat 2's 287 transactions.
+	// The source underneath must be able to acknowledge, or the slot never
+	// moves. This one is a real runtime question -- stream takes a
+	// source.Source, and a source that cannot checkpoint is a legitimate thing
+	// to hand it.
 	ack, ok := src.(source.Checkpointer)
 	if !ok {
 		return nil, fmt.Errorf("this source cannot acknowledge, so the replication slot " +
 			"would never advance and every capture would replay the whole stream")
 	}
 	watched := &idleSource{Source: src, ack: ack, idle: idle, cancel: cancel}
-	if err := pipeline.New(watched, led).Run(ctx); err != nil {
-		if !errors.Is(err, source.ErrEndOfStream) && ctx.Err() == nil {
-			return nil, fmt.Errorf("streaming: %w", err)
-		}
+
+	err := pipeline.New(watched, led).Run(ctx)
+	watched.wait(cancel) // no read of watched.accepted before the forwarder has stopped
+
+	switch {
+	case err == nil:
+
+	case errors.Is(err, source.ErrEndOfStream):
+		// SAY SO. internal/source is explicit that this is deliberately still
+		// an error, because for a live source a stream that ends is an outage
+		// -- the server restarted, the backend was terminated -- and treating
+		// it as a clean finish makes an outage look like "the data ran out".
+		// This command has to finish, so it is not fatal here; it is also not
+		// nothing, and a window that was cut short must not be reported as a
+		// complete one.
+		fmt.Fprintf(os.Stderr, "the replication stream ENDED before this window was quiet: %v\n", err)
+		fmt.Fprintf(os.Stderr, "  the server closed the connection (a restart, or pg_terminate_backend).\n")
+		fmt.Fprintf(os.Stderr, "  what follows is what arrived before that, not necessarily the whole window.\n")
+
+	case watched.stoppedOnIdle() && errors.Is(err, context.Canceled):
+		// Our own idle timer, which is how this command ends normally.
+
+	case parent.Err() != nil:
+		// The caller gave up -- ^C, or a deadline. Not our failure to report.
+
+	default:
+		return nil, fmt.Errorf("streaming: %w", err)
 	}
 
 	// This window, read back from the record it was accepted into.
 	var out []evidence.Envelope
-	for _, id := range watched.accepted {
+	for _, id := range watched.window() {
 		env, ok, err := led.Get(context.Background(), id)
 		if err != nil {
 			return nil, fmt.Errorf("reading the ledger back: %w", err)
@@ -182,7 +211,54 @@ type idleSource struct {
 	idle   time.Duration
 	cancel context.CancelFunc
 
+	mu       sync.Mutex
 	accepted []string
+	idled    bool
+	done     chan struct{}
+}
+
+// A BUILD FAILURE, not a check.
+//
+// The runtime assertion in stream() looks like it guards this and does not: it
+// asserts on the source being wrapped, which is always a *pgoutput.Source and
+// always a Checkpointer, so it cannot fail. The type whose interface set can
+// actually regress is this one -- embedding source.Source gives it the Source
+// methods and NOT Checkpointer, the pipeline's type assertion then fails
+// silently, nothing is ever acknowledged, and the slot never moves.
+//
+// That defect has already happened once: every capture replayed the whole
+// stream from the beginning, and the demo's beat 3 re-observed beat 2's 287
+// transactions and dropped its finding from HIGH to MEDIUM. Deleting
+// Acknowledge below now stops the build instead.
+var _ source.Checkpointer = (*idleSource)(nil)
+
+// wait stops the forwarding goroutine and blocks until it has returned.
+//
+// Nothing may read accepted before this. On the clean path the closed channel
+// orders the two, but EVERY early return from Run -- cancellation, an accept
+// failure, a refused acknowledgement -- leaves the forwarder live with no
+// ordering edge, which `-race` reports and which can otherwise produce a short
+// read of the very window the verdict is computed from.
+func (s *idleSource) wait(cancel context.CancelFunc) {
+	cancel()
+	s.mu.Lock()
+	done := s.done
+	s.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+func (s *idleSource) stoppedOnIdle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.idled
+}
+
+func (s *idleSource) window() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.accepted...)
 }
 
 // Acknowledge forwards to the source underneath, which is what advances the
@@ -196,7 +272,13 @@ func (s *idleSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <
 	in, errs := s.Source.Envelopes(ctx)
 	out := make(chan evidence.Envelope)
 
+	s.mu.Lock()
+	s.done = make(chan struct{})
+	done := s.done
+	s.mu.Unlock()
+
 	go func() {
+		defer close(done)
 		defer close(out)
 		timer := time.NewTimer(s.idle)
 		defer timer.Stop()
@@ -207,12 +289,19 @@ func (s *idleSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <
 				if !ok {
 					return
 				}
-				s.accepted = append(s.accepted, env.LogicalID())
 				select {
 				case out <- env:
 				case <-ctx.Done():
+					// NOT recorded. This transaction was never handed over, so
+					// claiming it was makes the readback below accuse the
+					// ledger of losing evidence it was never offered -- on an
+					// ordinary ^C, in the one component whose reason to exist
+					// is that its record can be trusted.
 					return
 				}
+				s.mu.Lock()
+				s.accepted = append(s.accepted, env.LogicalID())
+				s.mu.Unlock()
 				if !timer.Stop() {
 					select {
 					case <-timer.C:
@@ -224,7 +313,11 @@ func (s *idleSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <
 			case <-timer.C:
 				// Quiet long enough. Cancelling stops the transport too, so the
 				// connection is not left waiting on a server that has nothing
-				// to say.
+				// to say. Recorded, because the cancellation it causes is
+				// otherwise indistinguishable from a real failure.
+				s.mu.Lock()
+				s.idled = true
+				s.mu.Unlock()
 				s.cancel()
 				return
 

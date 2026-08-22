@@ -150,10 +150,32 @@ verdict() {
   # everything into awk swallowed that line. "This is what I cost you" is the
   # sentence a DBA watching a new tool wants, and an unconsumed slot filling
   # pg_wal is the failure that gets one uninstalled.
-  local txns
+  #
+  # AND ITS EXIT CODE IS CHECKED. Redirecting stderr to surface the retention
+  # line also made every connector failure invisible: this script runs with
+  # `set -uo pipefail` and no `-e`, so a failed stream left $txns empty, printed
+  # "  transaction(s) observed", and the beat then failed on a missing NDJSON
+  # file -- reporting an unexplained exit 1 with the actual reason sitting
+  # unread in a log nobody printed.
+  local txns rc
   "$WORK/quell-stream" -dsn "$STREAM_DSN" -slot "$SLOT" -publication "$PUB" \
     -source "demo" -ledger "$LEDGER" -out "$WORK/$label.ndjson" 2> "$WORK/$label.stream.log"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '\033[1;31m  the connector failed (exit %s). It said:\033[0m\n' "$rc"
+    sed 's/^/    /' "$WORK/$label.stream.log"
+    return "$rc"
+  fi
+
+  # A stream that reported no transactions is not a beat that ran. Silence here
+  # is the connector having produced nothing, not the database having been
+  # quiet -- the beats each commit their own traffic before this is called.
   txns=$(awk '/^streamed [0-9]+ committed/{print $2}' "$WORK/$label.stream.log")
+  if [ -z "$txns" ]; then
+    printf '\033[1;31m  the connector printed no transaction count. It said:\033[0m\n'
+    sed 's/^/    /' "$WORK/$label.stream.log"
+    return 1
+  fi
   dim "  $txns transaction(s) observed"
   local slotline
   slotline=$(sed -n 's/^retention: //p' "$WORK/$label.stream.log" | head -1)
