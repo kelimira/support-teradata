@@ -130,10 +130,10 @@ verdict() {
   fi
 
   if [ ${#read_from[@]} -gt 0 ]; then
-    "$WORK/quell" -source "demo" "${read_from[@]}" -sizes "$before" \
+    "$WORK/quell" -source "demo" "${read_from[@]}" -sizes-counted -sizes "$before" \
       | tee "$WORK/$label.out"
   else
-    "$WORK/quell" -source "demo" -sizes "$before" < "$WORK/$label.ndjson" \
+    "$WORK/quell" -source "demo" -sizes-counted -sizes "$before" < "$WORK/$label.ndjson" \
       | tee "$WORK/$label.out"
   fi
   local code="${PIPESTATUS[0]}"
@@ -150,7 +150,7 @@ verdict() {
     # consumed off the stream, and a second read would find nothing. The two
     # runs agree because the finding is derived from the evidence, and the
     # evidence is the same either way -- proven byte for byte.
-    "$WORK/quell" -source "demo" -json -sizes "$before" \
+    "$WORK/quell" -source "demo" -json -sizes-counted -sizes "$before" \
       < "$WORK/$label.ndjson" > "$WORK/$label.json" 2>/dev/null
     if curl -fsS -XPOST --data-binary @"$WORK/$label.json" "$UI/ingest" >/dev/null 2>&1; then
       dim "  posted to the dashboard at $UI"

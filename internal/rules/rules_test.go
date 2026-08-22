@@ -122,12 +122,31 @@ func TestAnUnknownProportionIsNotASmallOne(t *testing.T) {
 	}
 }
 
+// counted is DefaultConfig with the denominators vouched for.
+//
+// A below-threshold all-clear needs a table size somebody stands behind: an
+// estimate twice the truth halves every proportion, and a wiped table then
+// reports as silence (issue #103). These fixtures set their sizes by hand, so
+// vouching is honest here -- and saying it at each site keeps the default
+// fail-safe everywhere else.
+func counted() rules.Config {
+	cfg := rules.DefaultConfig()
+	cfg.SizesAreCounts = true
+	return cfg
+}
+
+// countedAt vouches for the denominators at a caller-chosen threshold.
+func countedAt(cfg rules.Config) rules.Config {
+	cfg.SizesAreCounts = true
+	return cfg
+}
+
 func TestASmallDeletionIsBelowThreshold(t *testing.T) {
 	small := destructive()
 	small.Proportion = 0.10
 	small.Destroyed[0].Proportion = 0.10
 
-	f := rules.Evaluate(small, rules.DefaultConfig())
+	f := rules.Evaluate(small, counted())
 	if f.Verdict != rules.VerdictBelowThreshold {
 		t.Errorf("verdict is %q, expected below_threshold", f.Verdict)
 	}
@@ -193,10 +212,10 @@ func TestTheThresholdIsConfigurable(t *testing.T) {
 	s.Proportion = 0.5
 	s.Destroyed[0].Proportion = 0.5
 
-	if f := rules.Evaluate(s, rules.DefaultConfig()); f.Verdict != rules.VerdictBelowThreshold {
+	if f := rules.Evaluate(s, counted()); f.Verdict != rules.VerdictBelowThreshold {
 		t.Fatalf("verdict is %q at the default threshold", f.Verdict)
 	}
-	if f := rules.Evaluate(s, rules.Config{ProportionThreshold: 0.4}); f.Verdict != rules.VerdictFinding {
+	if f := rules.Evaluate(s, rules.Config{ProportionThreshold: 0.4, SizesAreCounts: true}); f.Verdict != rules.VerdictFinding {
 		t.Errorf("verdict is %q at a 0.4 threshold, expected finding", f.Verdict)
 	}
 }
@@ -219,7 +238,7 @@ func TestAProportionExactlyAtTheThresholdIsAFinding(t *testing.T) {
 	just := destructive()
 	just.Proportion = cfg.ProportionThreshold - 0.0001
 	just.Destroyed[0].Proportion = cfg.ProportionThreshold - 0.0001
-	if f := rules.Evaluate(just, cfg); f.Verdict != rules.VerdictBelowThreshold {
+	if f := rules.Evaluate(just, countedAt(cfg)); f.Verdict != rules.VerdictBelowThreshold {
 		t.Errorf("proportion just below the threshold reported %q, expected below_threshold", f.Verdict)
 	}
 }
@@ -453,7 +472,7 @@ func TestTheVerdictIgnoresDestructionADiscriminatorExplained(t *testing.T) {
 		Proportion: 1.0, ProportionKnown: true, ProportionCoverage: 1,
 	}
 
-	f := rules.Evaluate(s, rules.DefaultConfig())
+	f := rules.Evaluate(s, counted())
 	if f.Verdict == rules.VerdictFinding {
 		t.Fatalf("a reload took its severity from the relation it had just explained: %s", f.Explanation)
 	}

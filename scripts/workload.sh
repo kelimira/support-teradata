@@ -117,19 +117,32 @@ background_sql() {
 
 slot_drop() { psql -c "SELECT pg_drop_replication_slot('$1') FROM pg_replication_slots WHERE slot_name='$1'" >/dev/null; }
 
-# Sample every table's live row count into the JSON object cmd/quell reads.
+# Sample every table's row count into the JSON object cmd/quell reads.
 #
-# n_live_tup, not count(*): an exact count is a full scan, which is an expensive
-# thing to trigger on a production database on a schedule, and proportion needs
-# to be right to within a few percent rather than exactly. ANALYZE first so the
-# estimate is fresh -- without it the sample can lag the workload badly enough to
-# report a table as larger than it is, which understates every proportion
-# computed from it.
+# EXACT COUNTS, not n_live_tup, and the reasoning changed. This used to argue
+# that an exact count is a full scan and proportion only needs a few percent --
+# true of a production sampler, and irrelevant here. THIS IS A TEST HARNESS
+# MEASURING THE DETECTOR, on a fixture-sized schema, and its denominator has to
+# be beyond question or every verdict it grades inherits the doubt.
+#
+# The estimate is not trustworthy at this scale. Measured on the demo database:
+# n_live_tup read 40,000 for a table holding 18,890, and on a 1,000-row table it
+# read 1,000 then 2,000 seconds later while pg_class.reltuples read 1,000
+# throughout. A denominator twice the truth halves every proportion, so a wiped
+# table lands below the reporting threshold and grades as silence (issue #103).
+#
+# scripts/demo.sh made this same switch for the same reason. This is the second
+# place the estimate was wrong enough to matter.
 sample_sizes() {
-  psql -c "ANALYZE" >/dev/null 2>&1
   psql -tAc "
-    SELECT '{' || string_agg(format('%s:%s', to_json(schemaname||'.'||relname), n_live_tup), ',') || '}'
-    FROM pg_stat_user_tables WHERE schemaname = 'qw'"
+    SELECT '{' || string_agg(format('%s:%s', to_json('qw.'||table_name), cnt), ',') || '}'
+    FROM (
+      SELECT table_name,
+             (xpath('/row/c/text()',
+               query_to_xml(format('SELECT count(*) AS c FROM qw.%I', table_name),
+                            false, true, '')))[1]::text::bigint AS cnt
+      FROM information_schema.tables WHERE table_schema = 'qw'
+    ) t"
 }
 
 capture_job() {

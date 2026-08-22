@@ -38,6 +38,8 @@ func main() {
 	busIdle := flag.Duration("bus-idle", 2*time.Second, "stop consuming once the bus has been quiet this long")
 	threshold := flag.Float64("proportion-threshold", rules.DefaultConfig().ProportionThreshold,
 		"proportion of a relation at or above which destruction is reported")
+	counted := flag.Bool("sizes-counted", false,
+		"the sizes given to -sizes are exact counts, not estimates; without this a below-threshold all-clear is reported as undecidable")
 	flag.Parse()
 
 	var envelopes []evidence.Envelope
@@ -68,7 +70,8 @@ func main() {
 			snapshot(sizes, 1), snapshot(readSizes(*afterPath), 2), removedPerRelation(envelopes, sizes)))
 	}
 
-	finding := rules.EvaluateWithEnrichment(f, collapses, rules.Config{ProportionThreshold: *threshold}).
+	finding := rules.EvaluateWithEnrichment(f, collapses,
+		rules.Config{ProportionThreshold: *threshold, SizesAreCounts: *counted}).
 		WithObserved(envelopes).
 		WithIdentity(*source)
 

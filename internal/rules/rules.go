@@ -380,6 +380,35 @@ func (f Finding) SuppressedBy() []string {
 // a Config field for that reason and not a constant anyone should defend.
 type Config struct {
 	ProportionThreshold float64
+
+	// SizesAreCounts says the caller vouches that the table sizes handed to
+	// this evaluation are exact counts rather than estimates.
+	//
+	// It gates ONE thing: whether a below-threshold all-clear may be reported.
+	// A finding needs no permission -- destruction is destruction whatever the
+	// denominator -- but SILENCE is a claim about a proportion, and a
+	// proportion is only as good as the number underneath it.
+	//
+	// Measured, and the reason this field exists: a 1000-row table emptied
+	// completely, with a denominator of 2000, reports "no finding -- below
+	// threshold" and exits 0. Sampling before the window is the documented
+	// usage and a stale-high estimate is what it produces, so this is not an
+	// operator mistake. Same table, seconds apart: n_live_tup read 1000, then
+	// 2000, while pg_class.reltuples read 1000 throughout. A denominator that
+	// is 2x high halves every proportion, and 50% sits below a 60% threshold.
+	//
+	// DEFAULTS TO FALSE, which is the safe direction. An unvouched denominator
+	// yields "undecidable", which is loud, rather than "below threshold",
+	// which is an all-clear. A caller that knows it counted says so; a caller
+	// that says nothing gets the answer that cannot hide a wiped table.
+	//
+	// This is the simple version, on purpose. The sharper question is whether
+	// the denominator's error could change THE VERDICT -- 4 rows of 2000 stays
+	// below any threshold even if the size is half that, while 1000 of 2000
+	// does not -- and that is a better rule with a parameter attached. It is
+	// deliberately deferred until noise shows the blunt version is too blunt.
+	// See issue #103.
+	SizesAreCounts bool
 }
 
 // DefaultConfig is the fitted starting point. See Config.
@@ -518,6 +547,13 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 		return out
 	}
 	if unexplained < cfg.ProportionThreshold {
+		// Silence needs a denominator somebody vouched for. See Config.
+		if !cfg.SizesAreCounts {
+			out.Verdict = VerdictUndecidable
+			out.Explanation = fmt.Sprintf("%s, at most %.1f%% of any one observed relation left unaccounted for — but the table sizes are estimates nobody vouched for, and an estimate twice the truth halves every proportion. Below a %.0f%% threshold, that is indistinguishable from a table that was emptied%s",
+				out.Destruction(), unexplained*100, cfg.ProportionThreshold*100, out.gapSuffix())
+			return out
+		}
 		out.Verdict = VerdictBelowThreshold
 		out.Explanation = fmt.Sprintf("%s, at most %.1f%% of any one observed relation left unaccounted for, below the %.0f%% reporting threshold%s",
 			out.Destruction(), unexplained*100, cfg.ProportionThreshold*100, out.gapSuffix())

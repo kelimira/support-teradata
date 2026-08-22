@@ -244,8 +244,8 @@ func TestExitStatusCarriesTheVerdict(t *testing.T) {
 	}{
 		{"a finding is 2", finding, []string{"-sizes", small}, 2, "FINDING"},
 		{"an undecidable verdict is 3", finding, nil, 3, "UNDECIDABLE"},
-		{"below threshold is 0", finding, []string{"-sizes", large}, 0, "below threshold"},
-		{"suppressed is 0", reload, []string{"-sizes", large}, 0, "explained"},
+		{"below threshold is 0", finding, []string{"-sizes-counted", "-sizes", large}, 0, "below threshold"},
+		{"suppressed is 0", reload, []string{"-sizes-counted", "-sizes", large}, 0, "explained"},
 		{"nothing destroyed is 0", ndjson(t, tx(1, change(1, evidence.OpInsert, "public.notes", 1))), nil, 0, "nothing destroyed"},
 		{"a failure to run is 1", "not json\n", nil, 1, ""},
 	}
@@ -302,12 +302,12 @@ func TestAGapForcesExitThreeWhateverTheDestructionVerdict(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			control := run(t, tc.stdin, "-sizes", before)
+			control := run(t, tc.stdin, "-sizes-counted", "-sizes", before)
 			if control.exit != 0 {
 				t.Fatalf("control exited %d, so the test below proves nothing:\n%s", control.exit, control.stdout)
 			}
 
-			r := run(t, tc.stdin, "-sizes", before, "-sizes-after", after)
+			r := run(t, tc.stdin, "-sizes-counted", "-sizes", before, "-sizes-after", after)
 			if r.exit != 3 {
 				t.Errorf("exit %d with a 1000-row silent collapse in the window, want 3\n%s", r.exit, r.stdout)
 			}
@@ -331,7 +331,7 @@ func TestAFindingWithAGapStillExitsTwo(t *testing.T) {
 	before := sizesFile(t, `{"public.orders":3,"public.archive":1000}`)
 	after := sizesFile(t, `{"public.orders":1,"public.archive":0}`)
 
-	r := run(t, deletes(2, "public.orders"), "-sizes", before, "-sizes-after", after)
+	r := run(t, deletes(2, "public.orders"), "-sizes-counted", "-sizes", before, "-sizes-after", after)
 	if r.exit != 2 {
 		t.Errorf("exit %d, want 2: a finding outranks the gap beside it\n%s", r.exit, r.stdout)
 	}
@@ -394,7 +394,7 @@ func TestReadSizesRefusesWhatCannotBeADenominator(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			path := sizesFile(t, tc.body)
-			r := run(t, deletes(2, "public.orders"), "-sizes", path)
+			r := run(t, deletes(2, "public.orders"), "-sizes-counted", "-sizes", path)
 			if r.exit != 1 {
 				t.Fatalf("exit %d, want 1\nstdout:\n%s", r.exit, r.stdout)
 			}
@@ -637,7 +637,7 @@ func TestSizesAfterWithoutSizesIsRefusedBeforeTheFileIsRead(t *testing.T) {
 // The converse: -sizes alone is a complete invocation. Otherwise the check above
 // could be satisfied by refusing both.
 func TestSizesAloneIsAccepted(t *testing.T) {
-	r := run(t, deletes(2, "public.orders"), "-sizes", sizesFile(t, `{"public.orders":100}`))
+	r := run(t, deletes(2, "public.orders"), "-sizes-counted", "-sizes", sizesFile(t, `{"public.orders":100}`))
 	if r.exit != 0 {
 		t.Errorf("exit %d, want 0\nstdout:\n%s\nstderr:\n%s", r.exit, r.stdout, r.stderr)
 	}
@@ -700,7 +700,7 @@ func TestJSONRoundTrips(t *testing.T) {
 func TestAMeasuredZeroIsDistinguishableFromAnAbsentDenominator(t *testing.T) {
 	// 2 rows of 100,000 is 0.00002, which rounds to zero at the three decimal
 	// places the feature set keeps. Measured, and known.
-	measured := run(t, deletes(2, "public.orders"), "-json", "-sizes", sizesFile(t, `{"public.orders":100000}`))
+	measured := run(t, deletes(2, "public.orders"), "-json", "-sizes-counted", "-sizes", sizesFile(t, `{"public.orders":100000}`))
 	// No -sizes at all: no denominator exists.
 	absent := run(t, deletes(2, "public.orders"), "-json")
 
@@ -962,17 +962,17 @@ func TestTheProportionThresholdFlagReachesTheRuleStage(t *testing.T) {
 	stdin := deletes(2, "public.orders")
 	sizes := sizesFile(t, `{"public.orders":100}`) // 2%
 
-	def := run(t, stdin, "-sizes", sizes)
+	def := run(t, stdin, "-sizes-counted", "-sizes", sizes)
 	if def.exit != 0 {
 		t.Fatalf("at the default threshold, 2%% should not be a finding; exit %d\n%s", def.exit, def.stdout)
 	}
 
-	low := run(t, stdin, "-sizes", sizes, "-proportion-threshold", "0.01")
+	low := run(t, stdin, "-sizes-counted", "-sizes", sizes, "-proportion-threshold", "0.01")
 	if low.exit != 2 {
 		t.Errorf("with -proportion-threshold 0.01, 2%% must be a finding; exit %d\n%s", low.exit, low.stdout)
 	}
 
-	high := run(t, stdin, "-sizes", sizesFile(t, `{"public.orders":3}`), "-proportion-threshold", "0.99")
+	high := run(t, stdin, "-sizes-counted", "-sizes", sizesFile(t, `{"public.orders":3}`), "-proportion-threshold", "0.99")
 	if high.exit != 0 {
 		t.Errorf("with -proportion-threshold 0.99, 66.7%% must not be a finding; exit %d\n%s", high.exit, high.stdout)
 	}

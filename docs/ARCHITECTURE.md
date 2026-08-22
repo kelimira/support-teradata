@@ -160,7 +160,7 @@ database host, which is what preserves the agentless story the product depends o
 
 | Side input | Source | Answers | Failure mode |
 |---|---|---|---|
-| **Table size** | `pg_class.reltuples` / `pg_stat_user_tables.n_live_tup` | *What proportion of this table was removed?* | Estimate goes stale; surface staleness on the finding, never silently trust it |
+| **Table size** | `pg_class.reltuples` — **not** `n_live_tup`, measured below | *What proportion of this table was removed?* | Estimate goes stale; an unvouched denominator may not produce an all-clear (§ below) |
 | **Attribution** | `pg_stat_activity.backend_xid` joined to the envelope's `xid` | *Who did it?* | Short transactions are missed. Report `unknown`, never guess |
 
 Proportion is the primary signal. **A row count without a denominator is not a
@@ -248,7 +248,7 @@ to describe.
 |---|---|---|
 | Source position | Durable checkpoint | **Never ahead of accepted evidence** |
 | Transaction evidence | Ledger | Append-oriented, idempotent, replayable |
-| Table estimates | Enrichment | Timestamped; staleness visible on the finding |
+| Table estimates | Enrichment | An all-clear requires a denominator the caller vouches for; otherwise undecidable |
 | Rolling window features | Window state | Deterministic and ordered, per source |
 | Detection policy | Ruleset | Versioned, and the version is stamped on every result |
 | Findings | Finding store | Traceable to evidence and to a ruleset version |
@@ -287,3 +287,54 @@ like the hard part and it is not.
 Detecting a large deletion is roughly forty lines. **Not firing on the fifty
 legitimate ones is the work.** `MVP-DESIGN.md` §3 and `design/features.md` §6.4 are the sections that
 matter most.
+
+### The denominator, and why silence needs one you can vouch for
+
+Every proportion in this system divides by a table size the change stream cannot
+supply, and that number is the quietest way the product can be wrong.
+
+Measured, on a 1000-row table emptied by one transaction:
+
+| denominator | verdict | exit |
+|---|---|---|
+| none | undecidable | 3 — loud |
+| **2000 (a stale-high estimate)** | **no finding — below threshold** | **0 — an all-clear** |
+| 1000 (exact) | finding, high | 2 |
+
+Sampling before the window is the documented usage and a stale-high estimate is
+what it produces, so that middle row is not operator error. **A denominator twice
+the truth halves every proportion, and 50% sits below a 60% threshold.**
+
+Two measurements decide the rest of the design:
+
+**`reltuples`, not `n_live_tup`.** Same table, one transaction removing all 1000
+rows:
+
+    state                        n_live_tup  reltuples  exact
+    after ANALYZE                      1000       1000   1000
+    after deleting ALL 1000               0       1000      0
+
+`n_live_tup` collapsing to zero is the mechanism behind *the more complete the
+attack, the less the system says*. `reltuples` still reports the pre-destruction
+size, which is what a denominator means here — its staleness is the property that
+saves it.
+
+**But the denominator is perishable.** Once autovacuum ANALYZEs the emptied table,
+`reltuples` reads 0 as well. There is a race between Quell noticing destruction
+and the database forgetting how big the table was, which is why a sampler must
+**retain** what it read rather than re-derive it at verdict time.
+
+**So: an all-clear requires a denominator the caller vouches for.** A *finding*
+needs no permission — destruction is destruction whatever the divisor — but
+silence is a claim about a proportion. Without `-sizes-counted`, a below-threshold
+result is reported as `undecidable`, which is loud, rather than as an all-clear.
+
+The blunt version is deliberate and its cost is measured: **15 of 20 benign
+captures** flip from silent to undecidable when unvouched, and every capture with
+live traffic beside the job flips, because real traffic always deletes something.
+That is affordable today because nothing samples automatically — every caller
+supplies exact counts and says so. **It stops being affordable the moment a
+sampler exists**, and that is the trigger to replace the blunt rule with the
+sharper one: not *is the denominator trustworthy* but *could its error change the
+verdict*. Four rows of 2000 stays below any threshold even if the size is half
+that; 1000 of 2000 does not. See issue #103.

@@ -79,7 +79,10 @@ for mode in isolated stream; do
            awk '/^captured [0-9]+ committed/{print $2}')
     [ -s "$nd" ] || { printf '%-9s %-38s %-6s %s\n' "$mode" "$name" 0 "EMPTY"; continue; }
 
-    "$WORK/quell" -source "benign-$name" -sizes "$DIR/$mode/$name.before.json" \
+    # -sizes-counted: workload.sh counts exactly, so this harness may vouch for
+    # its denominators. Without it a below-threshold result is reported as
+    # undecidable (#103), and this measurement would stop meaning "silent".
+    "$WORK/quell" -source "benign-$name" -sizes-counted -sizes "$DIR/$mode/$name.before.json" \
       < "$nd" > "$WORK/out" 2>&1
     code=$?
     graded=$((graded + 1))
@@ -128,7 +131,7 @@ SQL
 
 bash "$HERE/capture-stream.sh" "$C" "$DB" "$U" "$SLOT" > "$WORK/pc.tsv"
 "$WORK/quell-capture" -out "$WORK/pc.ndjson" < "$WORK/pc.tsv" >/dev/null 2>&1
-"$WORK/quell" -source positive-control -sizes "$WORK/pc.before.json" < "$WORK/pc.ndjson" \
+"$WORK/quell" -source positive-control -sizes-counted -sizes "$WORK/pc.before.json" < "$WORK/pc.ndjson" \
   > "$WORK/pc.out" 2>&1
 pc=$?
 
