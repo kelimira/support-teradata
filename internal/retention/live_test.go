@@ -41,6 +41,10 @@ func TestLiveRetentionObservation(t *testing.T) {
 		admin.Close(c)
 	})
 
+	// This test creates a replication slot, so it must not overlap the one that
+	// changes the server for everybody. See live_lock_test.go.
+	holdSlotShared(t, ctx, admin)
+
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000)
 	slot := "quell_ret_" + suffix
 	table := "quell_ret_t_" + suffix
@@ -379,6 +383,15 @@ func TestLiveSlotInvalidationIsReportedAsLost(t *testing.T) {
 		defer stop()
 		admin.Close(c)
 	})
+
+	// THIS IS THE TEST EVERYTHING ELSE IS BEING PROTECTED FROM.
+	//
+	// It sets max_slot_wal_keep_size server-wide and churns WAL until a slot is
+	// invalidated, which invalidates every slot behind the cap and terminates
+	// the walsender of any that are active — in any package, in any concurrent
+	// test. The exclusive lock waits for every slot-holding test to finish and
+	// keeps them out until this one is done. See live_lock_test.go.
+	holdSlotExclusive(t, ctx, admin)
 
 	exec := func(sql string) {
 		t.Helper()

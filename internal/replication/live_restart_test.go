@@ -59,6 +59,8 @@ func TestLiveEvidenceSurvivesARestartAndTheStreamContinues(t *testing.T) {
 		admin.Close(c)
 	})
 
+	holdSlotShared(t, ctx, admin)
+
 	suffix := fmt.Sprintf("%d_%d", time.Now().UnixNano(), atomic.AddUint64(&liveSuffix, 1))
 	table := "quell_restart_" + suffix
 	pub := "quell_restart_pub_" + suffix
@@ -349,6 +351,8 @@ func TestLiveARestartWithTheLedgerAheadOfTheSlotRecovers(t *testing.T) {
 		defer stop()
 		admin.Close(c)
 	})
+
+	holdSlotShared(t, ctx, admin)
 
 	suffix := fmt.Sprintf("%d_%d", time.Now().UnixNano(), atomic.AddUint64(&liveSuffix, 1))
 	table := "quell_crash_" + suffix

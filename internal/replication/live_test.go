@@ -72,6 +72,10 @@ func TestLiveReplicationRoundTrip(t *testing.T) {
 	// hunts exactly the kind of race this test just had -- fails on a duplicate
 	// table instead. The counter makes it unique within a process and the clock
 	// keeps it unique across them.
+	// This test opens a replication connection, so it must not overlap the one
+	// that changes the server for everybody. See live_lock_test.go.
+	holdSlotShared(t, ctx, admin)
+
 	suffix := fmt.Sprintf("%d_%d", time.Now().UnixNano(), atomic.AddUint64(&liveSuffix, 1))
 	table := "quell_live_" + suffix
 	pub := "quell_pub_" + suffix
