@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Record the demo: the terminal and the dashboard, side by side, in one file.
+#
+# docs/DEMO.md says to have a recorded backup and says to record both surfaces --
+# "the terminal carries the evidence and the browser carries the story". This
+# does that unattended, so the backup exists rather than being a task nobody got
+# to before the meeting.
+#
+#   bash scripts/record-demo.sh [out-dir] [container] [db] [user]
+#
+# Produces, in out-dir:
+#   demo.mp4         terminal | dashboard, composed
+#   dashboard.webm   the browser alone
+#   terminal.cast    the asciinema recording, replayable with `asciinema play`
+#
+# Needs: docker, node with playwright, asciinema, agg, ffmpeg.
+set -uo pipefail
+
+OUT="${1:-recordings}"
+C="${2:-postgres-source}"
+DB="${3:-testdb}"
+U="${4:-replicator}"
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+cd "$ROOT"
+
+# A PORT OF ITS OWN, and a server of its own.
+#
+# The first version reused whatever quell-ui was already running, which was
+# still holding the previous run's incidents -- so frame one of the recording
+# showed the finished board, and the beat that is supposed to arrive had already
+# arrived. A recording that opens on the answer cannot tell the story.
+PORT="${QUELL_RECORD_PORT:-8123}"
+UI="http://localhost:$PORT"
+
+need() { command -v "$1" >/dev/null 2>&1 || { echo "  $1 is required and not on PATH"; exit 1; }; }
+need docker; need node; need asciinema; need agg; need ffmpeg
+
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
+rm -f "$OUT"/dashboard.webm "$OUT"/terminal.cast "$OUT"/terminal.gif "$OUT"/demo.mp4
+
+UIPID=""
+cleanup() {
+  [ -n "$UIPID" ] && kill "$UIPID" 2>/dev/null
+  return 0
+}
+trap cleanup EXIT
+
+echo "recording the demo"
+echo
+
+# --- a dashboard nobody has posted to yet ------------------------------------
+go build -o "$OUT/.quell-ui" ./cmd/quell-ui || exit 1
+"$OUT/.quell-ui" -addr ":$PORT" > "$OUT/ui.log" 2>&1 &
+UIPID=$!
+
+for _ in $(seq 1 40); do
+  if curl -fsS -o /dev/null "$UI/incidents" 2>/dev/null; then break; fi
+  sleep 0.25
+done
+if ! curl -fsS -o /dev/null "$UI/incidents" 2>/dev/null; then
+  echo "  the dashboard never came up on $PORT"; sed 's/^/    /' "$OUT/ui.log"; exit 1
+fi
+
+# It must be EMPTY. Asserted rather than assumed, because a stale board is
+# exactly the failure this script was written to stop repeating.
+n=$(curl -fsS "$UI/incidents" | tr ',' '\n' | grep -c '"finding_id"' || true)
+if [ "${n:-0}" -ne 0 ]; then
+  echo "  the dashboard already holds $n incident(s); the recording would open on the answer"
+  exit 1
+fi
+echo "  dashboard up at $UI, board empty"
+
+# --- both halves at once ------------------------------------------------------
+# THE BROWSER STARTS FIRST, AND THE COMPOSITION HAS TO KNOW BY HOW MUCH.
+#
+# It needs a moment to launch and load the page before the demo starts posting,
+# or the first beat lands before anything is watching. That head start is also a
+# two-second offset between the two recordings, and composing them from a shared
+# zero puts the terminal two seconds AHEAD of the board -- the left pane
+# announcing a finding the right pane has not received yet, which is exactly the
+# impression a demo recording must not give. One constant, used twice.
+LEAD=2
+node scripts/record-dashboard.js "$UI" "$OUT" 2 > "$OUT/browser.log" 2>&1 &
+NODEPID=$!
+sleep "$LEAD"
+
+echo "  running the demo"
+# --window-size, because the recording defaults to 80x24 whatever terminal
+# started it, and the demo prints lines well past eighty columns -- the
+# retention sentence alone is 150. At the default they wrap mid-word and the
+# recording is a worse artifact than the live run it stands in for.
+asciinema rec "$OUT/terminal.cast" --overwrite --window-size 128x36 \
+  -c "bash scripts/demo.sh --auto --ui $UI $C $DB $U" > "$OUT/asciinema.log" 2>&1
+demo=$?
+
+wait "$NODEPID"; browser=$?
+sed 's/^/    /' "$OUT/browser.log"
+
+if [ "$demo" -ne 0 ]; then
+  echo "  the demo exited $demo — not composing a recording of a broken demo"
+  exit "$demo"
+fi
+if [ "$browser" -ne 0 ]; then
+  echo "  the dashboard recording failed — the terminal cast is still in $OUT"
+  exit "$browser"
+fi
+
+# --- compose ------------------------------------------------------------------
+echo "  composing"
+
+# The terminal is rendered at the cast's own size; agg picks a font size that
+# keeps it readable rather than scaling a small render up later.
+agg --font-size 18 --theme asciinema "$OUT/terminal.cast" "$OUT/terminal.gif" \
+  > "$OUT/agg.log" 2>&1 || { echo "  agg failed"; sed 's/^/    /' "$OUT/agg.log"; exit 1; }
+
+# PAD EACH PANE TO THE MEASURED DIFFERENCE, not by a fixed amount.
+#
+# The first version padded both by 600s and relied on -shortest to trim, which
+# does not do that: -shortest cuts at the shortest input AFTER filtering, and
+# both inputs were now 600s longer. The result was a ten-minute video of two
+# frozen frames. Measure, subtract, pad the shorter one only.
+durof() { ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$1" 2>/dev/null; }
+dt=$(python3 -c "print(float('$(durof "$OUT/terminal.gif")') + $LEAD)")
+dd=$(durof "$OUT/dashboard.webm")
+longest=$(python3 -c "print(max(float('${dt:-0}'), float('${dd:-0}')))")
+# padt is the tail pad only; the head pad is LEAD and is already in dt.
+padt=$(python3 -c "print(max(0.0, $longest - float('${dt:-0}')))")
+padd=$(python3 -c "print(max(0.0, $longest - float('${dd:-0}')))")
+echo "    terminal ${dt}s · dashboard ${dd}s · composing to ${longest}s"
+
+ffmpeg -v error -y \
+  -i "$OUT/terminal.gif" -i "$OUT/dashboard.webm" \
+  -filter_complex "\
+    [0:v]scale=-2:900,setsar=1,tpad=start_mode=clone:start_duration=${LEAD}:stop_mode=clone:stop_duration=${padt}[t]; \
+    [1:v]scale=-2:900,setsar=1,tpad=stop_mode=clone:stop_duration=${padd}[d]; \
+    [t][d]hstack=inputs=2,scale='min(2560,iw)':-2,fps=12[v]" \
+  -map "[v]" -c:v libx264 -pix_fmt yuv420p -crf 26 -preset medium \
+  "$OUT/demo.mp4" || { echo "  ffmpeg failed"; exit 1; }
+
+# A file that exists is not a recording. Ask what is in it.
+dur=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$OUT/demo.mp4" 2>/dev/null)
+dim=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$OUT/demo.mp4" 2>/dev/null)
+if [ -z "$dur" ] || [ "${dur%.*}" -lt 20 ] 2>/dev/null; then
+  echo "  the composed video is ${dur:-0}s, which is too short to be the demo"
+  exit 1
+fi
+
+echo
+printf '  %s  %s  %.0fs\n' "$OUT/demo.mp4" "$dim" "$dur"
+echo "  $OUT/dashboard.webm   the browser alone"
+echo "  $OUT/terminal.cast    replay with: asciinema play $OUT/terminal.cast"
+rm -f "$OUT/.quell-ui"

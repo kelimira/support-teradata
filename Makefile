@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test benign-check demo-validate demo-check
+.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test benign-check demo-validate demo-check record-demo
 
 help:
 	@echo "Quell - available targets"
@@ -19,6 +19,7 @@ help:
 	@echo "  demo-validate will the demo work? both paths, the board, and the failure modes"
 	@echo "  ui-test       drive the dashboard through a real browser (nightly, not in check)"
 	@echo "  demo-check    demo-validate + ui-test: run this after touching the demo path"
+	@echo "  record-demo   record the backup video: terminal and dashboard, side by side"
 	@echo "  benign-check  false positives on a live database, with a positive control"
 	@echo "  rules         M2 exit gate: findings on the malicious corpus, none on the benign"
 	@echo ""
@@ -115,6 +116,12 @@ ui-test:
 	npm install --no-save playwright
 	npx playwright install chromium
 	node scripts/ui_test.js
+
+# The recorded backup docs/DEMO.md tells you to have. Unattended, ~1 minute:
+# terminal and dashboard side by side, plus each on its own. Needs asciinema,
+# agg and ffmpeg alongside the usual demo prerequisites.
+record-demo:
+	bash scripts/record-demo.sh recordings
 
 # Everything that must be true before the demo is shown to anyone, and the
 # thing to run after touching anything the demo goes through.

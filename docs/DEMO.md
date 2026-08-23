@@ -16,6 +16,29 @@ the destruction is the answer to it.
 | 2 | retention purge, ETL truncate-and-reload, migration backfill, all with live OLTP beside them | **silent** |
 | 3 | one transaction removing 95% of a table | **finding**, with the relation, the share, the transaction and the recovery point |
 
+## What you need first
+
+The demo watches a real PostgreSQL through real logical replication, so there has
+to be one. This document assumed it, which made it unfollowable on a machine that
+did not already have the container:
+
+```bash
+docker run -d --name postgres-source -p 5435:5432 \
+  -e POSTGRES_USER=replicator -e POSTGRES_PASSWORD=password -e POSTGRES_DB=testdb \
+  postgres:15-alpine \
+  postgres -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10 \
+           -c wal_keep_size=512
+```
+
+`wal_level=logical` is the only setting that matters — the rest give the demo room
+to create its slot. Check it took:
+
+```bash
+docker exec postgres-source psql -U replicator -d testdb -tAc 'SHOW wal_level'   # logical
+```
+
+Also: Go, `node` with Playwright if you want the dashboard tests, and Docker.
+
 ## Before anyone is watching
 
 ```bash
@@ -26,7 +49,7 @@ That is the preflight. It runs the whole demo end to end **both ways** — direc
 and across the bus — checks the dashboard holds what the terminal said, and
 confirms the two paths produce the same verdict. It ends with either
 
-    13 passed, 0 failed
+    16 passed, 0 failed, 0 untested
     The demo is ready.
 
 or a list of what is broken and a non-zero exit.
@@ -166,12 +189,28 @@ the board.
 ## Recording a backup
 
 ```bash
-go run ./cmd/quell-ui &
-bash scripts/demo.sh --auto --ui http://localhost:8000
+bash scripts/record-demo.sh recordings
 ```
 
-`--auto` removes the pauses. Record both the terminal and the browser; the
-terminal carries the evidence and the browser carries the story.
+One command, unattended, about a minute. It produces:
+
+| file | what it is |
+|---|---|
+| `demo.mp4` | terminal and dashboard **side by side**, composed |
+| `dashboard.webm` | the browser alone, if you only want the board |
+| `terminal.cast` | replay at full fidelity with `asciinema play` |
+
+It starts a dashboard **of its own, on port 8123**, and refuses to record if that
+board is not empty — a recording that opens on the finished board cannot tell the
+story, and reusing whatever `quell-ui` happened to be running did exactly that.
+
+The browser recording is not a screen capture. It drives the page, waits for each
+beat to arrive rather than for a fixed number of seconds, and **clicks through to
+Signals** at the end, so the recording carries the talk track instead of a static
+list. It also refuses to write a video of a board that never filled.
+
+Have it before the meeting even if you intend to run live. The demo takes about
+twelve seconds; making the backup costs less than explaining why there isn't one.
 
 Have the recording ready even if you intend to run it live.
 
@@ -207,8 +246,9 @@ at the moment somebody asks the question out loud.
   deployment would have the connector publish directly rather than in two steps.
 - **It runs on one machine.** Docker, a PostgreSQL at `wal_level=logical`, and
   Redis if you want the bus half. There is no hosted instance to point anyone at.
-- **There is no recorded backup.** The section above says to have one; nobody has
-  made it. `--auto` exists precisely so it can be recorded without pauses.
+- **The recording is a backup, not the pitch.** `scripts/record-demo.sh` makes one
+  unattended, but a recording cannot answer a question from the room. Run it live
+  if you can.
 
 ### What was here and was false
 
