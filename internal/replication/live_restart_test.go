@@ -409,6 +409,11 @@ func TestLiveARestartWithTheLedgerAheadOfTheSlotRecovers(t *testing.T) {
 		t.Fatalf("run 1 saw %d duplicates on a fresh slot", dup1)
 	}
 
+	// Where the slot sits BEFORE run 2, because "it moved" is the assertion and
+	// a position can only be shown to have moved against an earlier one.
+	before := scalarString(t, ctx, admin, fmt.Sprintf(
+		"SELECT coalesce(confirmed_flush_lsn::text, '') FROM pg_replication_slots WHERE slot_name = '%s'", slot))
+
 	// Run 2 is an ordinary process meeting that state.
 	got2, dup2, held2 := runThroughPipeline(t, ctx, dsn, slot, pub, path, crashed, false)
 
@@ -430,20 +435,35 @@ func TestLiveARestartWithTheLedgerAheadOfTheSlotRecovers(t *testing.T) {
 			"second time, or evidence was lost", held2, crashed)
 	}
 
-	// AND THE SLOT MOVED. This is the assertion that fails without #153: the
-	// run dies on its first envelope, nothing is confirmed, and the slot sits
-	// where it was while pg_wal grows behind it.
-	confirmed := scalarString(t, ctx, admin, fmt.Sprintf(
+	// AND THE SLOT MOVED — against where it was, which is the only way a
+	// position can be shown to have moved.
+	//
+	// This asked whether confirmed_flush_lsn was "" or "0/0", and neither is
+	// reachable: pg_create_logical_replication_slot SETS confirmed_flush_lsn at
+	// creation, before anything has consumed a byte. Measured:
+	//
+	//	SELECT pg_create_logical_replication_slot('probe','pgoutput');
+	//	probe | 28/23042DF8 | 28/23042DC0     <- consumed nothing
+	//
+	// So the assertion the whole test is staked on could not fail. Proven by
+	// reverting #153's cap and letting the run reach this line: the slot sat at
+	// its creation position -- exactly the defect -- and the test PASSED.
+	// What was catching the regression was the helper's t.Fatalf on the
+	// pipeline error, which is a different claim in a different place.
+	after := scalarString(t, ctx, admin, fmt.Sprintf(
 		"SELECT coalesce(confirmed_flush_lsn::text, '') FROM pg_replication_slots WHERE slot_name = '%s'", slot))
-	if confirmed == "" || confirmed == "0/0" {
-		t.Fatalf("the slot's confirmed_flush_lsn is %q after a run that saw %d transactions: "+
-			"nothing was acknowledged, so the slot is pinned and every later run meets this "+
-			"same state (#153)", confirmed, dup2)
+	if after == "" {
+		t.Fatalf("the slot reports no confirmed_flush_lsn at all after run 2")
+	}
+	if after == before {
+		t.Fatalf("the slot's confirmed_flush_lsn is still %s after a run that saw %d "+
+			"transactions: nothing was acknowledged, so the slot is pinned and every later "+
+			"run meets this same state (#153)", after, dup2)
 	}
 
 	t.Logf("crash window measured: run 1 accepted %d and confirmed nothing; run 2 saw %d "+
-		"duplicates and %d new, ledger holds %d, slot confirmed at %s",
-		got1, dup2, got2, held2, confirmed)
+		"duplicates and %d new, ledger holds %d, slot moved %s -> %s",
+		got1, dup2, got2, held2, before, after)
 }
 
 func scalarString(t *testing.T, ctx context.Context, c *pgconn.PgConn, sql string) string {

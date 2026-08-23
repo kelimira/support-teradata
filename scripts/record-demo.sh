@@ -52,6 +52,22 @@ echo "recording the demo"
 echo
 
 # --- a dashboard nobody has posted to yet ------------------------------------
+#
+# THE PORT MUST BE FREE FIRST, and that is not fussiness.
+#
+# A quell-ui left listening on this port from an earlier run makes the one
+# started below die instantly on `bind: address already in use` -- and the OLD
+# one keeps answering. The readiness loop then succeeds, against a server
+# holding the previous run's incidents, and the recording opens on the finished
+# board. That is precisely the failure the empty-board check exists to prevent,
+# arriving through the check itself.
+if curl -fsS -o /dev/null --max-time 2 "$UI/incidents" 2>/dev/null; then
+  echo "  something is already answering on $PORT."
+  echo "  this script starts its own dashboard and cannot tell yours from one it left behind,"
+  echo "  so it will not record against it. Stop it, or set QUELL_RECORD_PORT."
+  exit 1
+fi
+
 go build -o "$OUT/.quell-ui" ./cmd/quell-ui || exit 1
 "$OUT/.quell-ui" -addr ":$PORT" > "$OUT/ui.log" 2>&1 &
 UIPID=$!
@@ -64,9 +80,20 @@ if ! curl -fsS -o /dev/null "$UI/incidents" 2>/dev/null; then
   echo "  the dashboard never came up on $PORT"; sed 's/^/    /' "$OUT/ui.log"; exit 1
 fi
 
-# It must be EMPTY. Asserted rather than assumed, because a stale board is
-# exactly the failure this script was written to stop repeating.
-n=$(curl -fsS "$UI/incidents" | tr ',' '\n' | grep -c '"finding_id"' || true)
+# And it must be OURS. If the process we started is gone, whatever is answering
+# is not the server whose board we just checked.
+if ! kill -0 "$UIPID" 2>/dev/null; then
+  echo "  the dashboard we started is not running, but something answered on $PORT:"
+  sed 's/^/    /' "$OUT/ui.log"
+  exit 1
+fi
+
+# It must be EMPTY. Counted on the key /incidents ACTUALLY RETURNS.
+#
+# This counted `"finding_id"`, which is the INGEST shape -- what you POST to
+# /ingest. The response carries `"id"` (cmd/quell-ui/main.go). So the count was
+# always zero and the guard could not fire, on a board holding anything at all.
+n=$(curl -fsS "$UI/incidents" | tr ',' '\n' | grep -c '"id"' || true)
 if [ "${n:-0}" -ne 0 ]; then
   echo "  the dashboard already holds $n incident(s); the recording would open on the answer"
   exit 1

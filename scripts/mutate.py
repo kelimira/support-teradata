@@ -40,6 +40,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# -timeout IS NOT OPTIONAL HERE, and this tool learned it the hard way twice.
+#
+# A mutation can remove a TERMINATION CONDITION -- an attempt limit, a loop
+# bound -- and such a mutant does not fail, it HANGS. Without an explicit
+# timeout the run stalls at Go's ten-minute default per package, or waits on
+# the subprocess timeout below, and either way the battery stops reporting
+# instead of recording a survivor.
+#
+# It happened during a hand-run battery on cmd/quell-stream: removing the
+# supervisor's attempt limit looped, the run was killed, and the mutation was
+# left on disk. The lesson went into a commit message and never into this file,
+# which is why a review found `go test` here still bare afterwards.
+#
+# Two minutes is comfortably above the suite's honest runtime and far below the
+# 600s subprocess timeout, so a hang is reported as a killed-by-timeout mutant
+# rather than as the tool falling over.
+GO_TEST = ["go", "test", "-count=1", "-timeout", "120s", "./..."]
+
 
 def parse(text):
     """Yield {name, file, frm, to} for each block. Raises on a malformed corpus."""
@@ -146,7 +164,7 @@ def main(argv):
     # killed, which is the vacuous-check failure applied to mutation testing --
     # and it happened during a review of this very package.
     print("baseline: ", end="", flush=True)
-    if run(["go", "test", "-count=1", "./..."]) != 0:
+    if run(GO_TEST) != 0:
         print("FAILED. The suite is red before any mutation; nothing below would mean anything.")
         return 1
     print("green\n")
@@ -208,7 +226,7 @@ def main(argv):
                 if run(["go", "build", "./..."]) != 0:
                     typos.append((m["name"], "did not compile"))
                     print(f"  {m['name']:<52} DID NOT COMPILE (a typo, not a mutant)")
-                elif run(["go", "test", "-count=1", "./..."]) == 0:
+                elif run(GO_TEST) == 0:
                     survived.append(m["name"])
                     print(f"  {m['name']:<52} SURVIVED")
                 else:

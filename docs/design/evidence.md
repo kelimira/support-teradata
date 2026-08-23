@@ -611,10 +611,12 @@ distinct values per row (`go test ./internal/pgoutput -bench TransactionMemory`)
 |---|---|---|
 | id only | 721 | **502 MiB** |
 | ~120 bytes | 833 | **580 MiB** |
-| ~600 bytes | 1,345 | **937 MiB** |
+| ~600 bytes | 1,345 | **936 MiB** |
 
 MiB, not MB: 721 × 730,000 is 526 MB and 502 MiB, and the column said MB while
-holding the second. A factor of 1.05 changes nothing about the conclusion and
+holding the second. The last row also said 937 and 1,345 × 730,000 is 936.37 —
+corrected after a review recomputed it, having been checked once and waved
+through on a value that had already been computed as 936.4. A factor of 1.05 changes nothing about the conclusion and
 this project has just spent a fix on a formatter that was one off at a unit
 boundary, so the label matches the number.
 

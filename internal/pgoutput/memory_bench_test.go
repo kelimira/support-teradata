@@ -65,7 +65,7 @@ func BenchmarkTransactionMemory(b *testing.B) {
 				runtime.ReadMemStats(&after)
 				held := after.HeapAlloc - before.HeapAlloc
 				b.ReportMetric(float64(held)/float64(changes), "bytes/change")
-				b.ReportMetric(float64(held)/(1<<20), "MB_held")
+				b.ReportMetric(float64(held)/(1<<20), "MiB_held")
 
 				// Committed after measuring, so the cost measured is the cost of
 				// holding the transaction open -- which is the unbounded part.

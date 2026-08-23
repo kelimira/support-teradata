@@ -2,7 +2,7 @@
 #
 # Every mutant here encodes a hazard that is real: most were found SURVIVING a
 # suite whose author believed it covered them, by an adversarial review. Keeping
-# them in the repository is what turns "26 of 26 killed" from a claim into a
+# them in the repository is what turns "all of them killed" from a claim into a
 # check -- and stops a mutant that was killed once from quietly coming back.
 #
 #   python3 scripts/mutate.py scripts/mutants/retention.txt
