@@ -22,7 +22,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -34,10 +33,10 @@ import (
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/ledger"
 	"github.com/kelimira/quell/internal/pgoutput"
-	"github.com/kelimira/quell/internal/pipeline"
 	"github.com/kelimira/quell/internal/replication"
 	"github.com/kelimira/quell/internal/retention"
 	"github.com/kelimira/quell/internal/source"
+	"github.com/kelimira/quell/internal/supervisor"
 )
 
 func main() {
@@ -48,6 +47,7 @@ func main() {
 	lineage := flag.String("lineage", "1", "lineage to stamp on the evidence")
 	out := flag.String("out", "-", `write NDJSON here; "-" means stdout`)
 	idle := flag.Duration("idle", 2*time.Second, "stop once the stream has been quiet this long")
+	attempts := flag.Int("attempts", 5, "give up after this many consecutive connection failures; 0 never gives up")
 	ledgerPath := flag.String("ledger", "",
 		"durable ledger to accept evidence into before acknowledging the replication position")
 	quiet := flag.Bool("quiet", false, "stream without reporting progress")
@@ -65,15 +65,23 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	conn, err := replication.Connect(ctx, replication.Options{
-		ConnString:  *dsn,
-		Slot:        *slot,
-		Publication: *publication,
-	})
-	if err != nil {
-		fail("connecting: %v", err)
+	// CONNECT PER ATTEMPT, not once.
+	//
+	// A reconnect exists precisely because the previous connection is
+	// unusable, so handing the supervisor a connection it is holding would
+	// make every retry fail the same way. This closure is called again for
+	// each attempt and must produce a fresh one.
+	connect := func(c context.Context) (source.Source, error) {
+		conn, err := replication.Connect(c, replication.Options{
+			ConnString:  *dsn,
+			Slot:        *slot,
+			Publication: *publication,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return pgoutput.NewSource(*sourceID, *lineage, conn), nil
 	}
-	defer conn.Close()
 
 	if *ledgerPath == "" {
 		fail("-ledger is required; a source may only acknowledge a position whose " +
@@ -85,7 +93,7 @@ func main() {
 	}
 	defer led.Close()
 
-	envelopes, err := stream(ctx, pgoutput.NewSource(*sourceID, *lineage, conn), led, *idle, *sourceID, *lineage)
+	envelopes, err := stream(ctx, connect, led, *idle, *sourceID, *lineage, *attempts)
 	if err != nil {
 		fail("%v", err)
 	}
@@ -133,7 +141,7 @@ func main() {
 // the pipeline's whole reason to exist: never past what the ledger durably
 // holds. Hand-rolling that here would be reimplementing the one piece of this
 // system that has a fault matrix.
-func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time.Duration, sourceID, lineage string) ([]evidence.Envelope, error) {
+func stream(ctx context.Context, connect supervisor.Connect, led ledger.Ledger, idle time.Duration, sourceID, lineage string, attempts int) ([]evidence.Envelope, error) {
 	// The derived context is cancelled by the idle timer, so it cannot be used
 	// to ask whether the CALLER gave up. Conflating the two is what made this
 	// function discard every pipeline error: `ctx.Err() == nil` was false on
@@ -154,43 +162,62 @@ func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time
 		return nil, fmt.Errorf("asking the ledger where this window starts: %w", err)
 	}
 
-	// The source underneath must be able to acknowledge, or the slot never
-	// moves. This one is a real runtime question -- stream takes a
-	// source.Source, and a source that cannot checkpoint is a legitimate thing
-	// to hand it.
-	ack, ok := src.(source.Checkpointer)
-	if !ok {
-		return nil, fmt.Errorf("this source cannot acknowledge, so the replication slot " +
-			"would never advance and every capture would replay the whole stream")
+	// SUPERVISED, so a database that restarts does not end monitoring.
+	//
+	// Measured before this: one `docker restart` produced
+	//
+	//	PIPELINE ERROR: source rs: receive: receive message failed: unexpected EOF
+	//
+	// and the process exited. Correctly loud, and terminal. Meanwhile the slot
+	// keeps its write-ahead log on the customer's primary -- one abandoned slot
+	// over a single 150,000-row insert-and-delete cycle went from 400 bytes to
+	// 315 MB -- so the product's own footprint starts consuming the disk of the
+	// database it was hired to protect (#104).
+	//
+	// internal/supervisor was built for this and had ZERO production callers;
+	// the only mention of it outside its own package was a comment. This is
+	// that wiring. Reconnecting is only safe because the ledger is durable: a
+	// reconnect resumes from the position the ledger vouches for, and against
+	// the old in-memory ledger it would have replayed into a store that had
+	// just forgotten everything.
+	var (
+		mu       sync.Mutex
+		watchers []*idleSource
+	)
+	sup := supervisor.New(func(c context.Context) (source.Source, error) {
+		src, err := connect(c)
+		if err != nil {
+			return nil, err
+		}
+		// The source underneath must be able to acknowledge, or the slot never
+		// moves. A real runtime question: connect returns a source.Source, and
+		// one that cannot checkpoint is a legitimate thing to hand back.
+		ack, ok := src.(source.Checkpointer)
+		if !ok {
+			src.Close()
+			return nil, fmt.Errorf("this source cannot acknowledge, so the replication slot " +
+				"would never advance and every capture would replay the whole stream")
+		}
+		w := &idleSource{Source: src, ack: ack, idle: idle, cancel: cancel}
+		mu.Lock()
+		watchers = append(watchers, w)
+		mu.Unlock()
+		return w, nil
+	}, led, supervisor.Options{
+		MaxAttempts: attempts,
+		Observe:     reportSupervision,
+	})
+
+	err = sup.Run(ctx)
+
+	mu.Lock()
+	for _, w := range watchers {
+		w.wait(cancel)
 	}
-	watched := &idleSource{Source: src, ack: ack, idle: idle, cancel: cancel}
+	mu.Unlock()
 
-	err = pipeline.New(watched, led).Run(ctx)
-	watched.wait(cancel) // stop the forwarder before returning
-
-	switch {
-	case err == nil:
-
-	case errors.Is(err, source.ErrEndOfStream):
-		// SAY SO. internal/source is explicit that this is deliberately still
-		// an error, because for a live source a stream that ends is an outage
-		// -- the server restarted, the backend was terminated -- and treating
-		// it as a clean finish makes an outage look like "the data ran out".
-		// This command has to finish, so it is not fatal here; it is also not
-		// nothing, and a window that was cut short must not be reported as a
-		// complete one.
-		fmt.Fprintf(os.Stderr, "the replication stream ENDED before this window was quiet: %v\n", err)
-		fmt.Fprintf(os.Stderr, "  the server closed the connection (a restart, or pg_terminate_backend).\n")
-		fmt.Fprintf(os.Stderr, "  what follows is what arrived before that, not necessarily the whole window.\n")
-
-	case watched.stoppedOnIdle() && errors.Is(err, context.Canceled):
-		// Our own idle timer, which is how this command ends normally.
-
-	case parent.Err() != nil:
-		// The caller gave up -- ^C, or a deadline. Not our failure to report.
-
-	default:
-		return nil, fmt.Errorf("streaming: %w", err)
+	if err != nil && parent.Err() == nil {
+		return nil, err
 	}
 
 	// This window, ASKED OF THE LEDGER rather than assembled from what passed
@@ -217,6 +244,32 @@ func stream(ctx context.Context, src source.Source, led ledger.Ledger, idle time
 		return nil, fmt.Errorf("reading this window back from the ledger: %w", err)
 	}
 	return out, nil
+}
+
+// reportSupervision says what the supervisor saw, on stderr.
+//
+// The supervisor reports and does not judge -- what counts as "degraded", and
+// what a retention valve does when a budget is crossed, are policy questions
+// left to the caller (#88). So is this: it states the facts and names the
+// consequence, and decides nothing.
+//
+// It matters that a reconnect is VISIBLE. A consumer that quietly reconnects in
+// a loop looks identical to one that is working, and the whole point of #104 is
+// that the previous behaviour -- dying, silently, while the slot kept growing
+// -- was invisible until somebody went looking.
+func reportSupervision(e supervisor.Event) {
+	switch {
+	case e.Err == nil:
+		return
+	case e.Backoff == 0:
+		fmt.Fprintf(os.Stderr, "the stream stopped after %s on attempt %d: %v\n",
+			e.Ran.Round(time.Millisecond), e.Attempt, e.Err)
+	default:
+		fmt.Fprintf(os.Stderr, "the stream stopped after %s on attempt %d: %v\n",
+			e.Ran.Round(time.Millisecond), e.Attempt, e.Err)
+		fmt.Fprintf(os.Stderr, "  reconnecting in %s. The replication slot keeps its "+
+			"write-ahead log for the whole gap, on the server's disk.\n", e.Backoff)
+	}
 }
 
 // idleSource ends the stream once it has been quiet.

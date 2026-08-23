@@ -7,11 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/ledger"
+	"github.com/kelimira/quell/internal/source"
+	"github.com/kelimira/quell/internal/supervisor"
 )
 
 // The connector had no tests at all, which is why the guard written to prevent
@@ -46,9 +49,15 @@ func (f *fakeSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <
 			}
 		}
 		if f.err != nil {
+			// A source that FAILS closes, rather than lingering. Modelling it
+			// as "send the error and then wait" made the idle timer win the
+			// race every time: the pipeline never saw the failure, the
+			// supervisor saw a cancelled context, and a test written to prove
+			// reconnection recorded exactly one connection.
 			errs <- f.err
+			return
 		}
-		// Then block until cancelled, like a live source that has gone quiet.
+		// Otherwise block until cancelled, like a live source that has gone quiet.
 		<-ctx.Done()
 	}()
 	return out, errs
@@ -104,11 +113,22 @@ func newLedger(t *testing.T) ledger.Ledger {
 	return led
 }
 
+// onceFrom hands the supervisor a source it already has.
+//
+// MaxAttempts is 1 at every call site here, so a failure is reported rather
+// than retried: these tests are about what stream does with one run, and a
+// supervisor that reconnected would replay the same fixture and change the
+// counts. Reconnection has its own test below, and a live one in
+// internal/replication.
+func onceFrom(src source.Source) supervisor.Connect {
+	return func(context.Context) (source.Source, error) { return src, nil }
+}
+
 // --- the happy path, so the assertions below have a control ------------------
 
 func TestStreamAcknowledgesWhatItAccepted(t *testing.T) {
 	src := &fakeSource{envs: []evidence.Envelope{envAt(10), envAt(20), envAt(30)}}
-	got, err := stream(context.Background(), src, newLedger(t), 150*time.Millisecond, "s", "L")
+	got, err := stream(context.Background(), onceFrom(src), newLedger(t), 150*time.Millisecond, "s", "L", 1)
 	if err != nil {
 		t.Fatalf("stream: %v", err)
 	}
@@ -133,7 +153,7 @@ func TestStreamAcknowledgesWhatItAccepted(t *testing.T) {
 // if the forwarding is ever broken some other way.
 func TestTheWrapperCarriesAcknowledgementThrough(t *testing.T) {
 	src := &fakeSource{envs: []evidence.Envelope{envAt(10)}}
-	if _, err := stream(context.Background(), src, newLedger(t), 150*time.Millisecond, "s", "L"); err != nil {
+	if _, err := stream(context.Background(), onceFrom(src), newLedger(t), 150*time.Millisecond, "s", "L", 1); err != nil {
 		t.Fatalf("stream: %v", err)
 	}
 	if len(src.acks()) == 0 {
@@ -144,7 +164,7 @@ func TestTheWrapperCarriesAcknowledgementThrough(t *testing.T) {
 
 // A source that genuinely cannot checkpoint is refused rather than run blind.
 func TestASourceThatCannotAcknowledgeIsRefused(t *testing.T) {
-	_, err := stream(context.Background(), plainSource{}, newLedger(t), 50*time.Millisecond, "s", "L")
+	_, err := stream(context.Background(), onceFrom(plainSource{}), newLedger(t), 50*time.Millisecond, "s", "L", 1)
 	if err == nil {
 		t.Fatal("a source that cannot acknowledge was accepted; the slot would never advance")
 	}
@@ -176,7 +196,7 @@ func TestAFailedAcknowledgementIsReportedNotSwallowed(t *testing.T) {
 		envs:   []evidence.Envelope{envAt(10)},
 		ackErr: errors.New("sending a standby status update: broken pipe"),
 	}
-	_, err := stream(context.Background(), src, newLedger(t), 100*time.Millisecond, "s", "L")
+	_, err := stream(context.Background(), onceFrom(src), newLedger(t), 100*time.Millisecond, "s", "L", 1)
 	if err == nil {
 		t.Fatal("a failed acknowledgement was reported as success: the slot did not advance, " +
 			"nothing said so, and the next window will re-observe this one")
@@ -191,7 +211,7 @@ func TestAFailedAcknowledgementIsReportedNotSwallowed(t *testing.T) {
 // obvious fix (report everything) breaks every ordinary run.
 func TestTheIdleTimeoutIsNotAnError(t *testing.T) {
 	src := &fakeSource{envs: []evidence.Envelope{envAt(10)}}
-	got, err := stream(context.Background(), src, newLedger(t), 100*time.Millisecond, "s", "L")
+	got, err := stream(context.Background(), onceFrom(src), newLedger(t), 100*time.Millisecond, "s", "L", 1)
 	if err != nil {
 		t.Fatalf("a quiet database was reported as a failure: %v", err)
 	}
@@ -210,7 +230,7 @@ func TestCallerCancellationIsNotReportedAsAStreamingFailure(t *testing.T) {
 		cancel()
 	}()
 	// An idle timeout long enough that cancellation wins the race.
-	if _, err := stream(ctx, src, newLedger(t), 10*time.Second, "s", "L"); err != nil {
+	if _, err := stream(ctx, onceFrom(src), newLedger(t), 10*time.Second, "s", "L", 1); err != nil {
 		t.Fatalf("^C was reported as a streaming failure: %v", err)
 	}
 }
@@ -247,7 +267,7 @@ func TestCancellationReturnsExactlyWhatTheLedgerHolds(t *testing.T) {
 			time.Sleep(time.Duration(i%5+1) * time.Millisecond)
 			cancel()
 		}()
-		got, err := stream(ctx, src, led, 10*time.Second, "s", "L")
+		got, err := stream(ctx, onceFrom(src), led, 10*time.Second, "s", "L", 1)
 		if err != nil {
 			if strings.Contains(err.Error(), "does not hold it") {
 				t.Fatalf("iteration %d: an interrupt was reported as ledger corruption: %v", i, err)
@@ -313,7 +333,7 @@ func TestASecondWindowOnTheSameLedgerCarriesOnlyTheSecondWindow(t *testing.T) {
 	led := newLedger(t)
 
 	first := &fakeSource{envs: []evidence.Envelope{envAt(10), envAt(20)}}
-	got1, err := stream(context.Background(), first, led, 120*time.Millisecond, "s", "L")
+	got1, err := stream(context.Background(), onceFrom(first), led, 120*time.Millisecond, "s", "L", 1)
 	if err != nil {
 		t.Fatalf("first window: %v", err)
 	}
@@ -322,7 +342,7 @@ func TestASecondWindowOnTheSameLedgerCarriesOnlyTheSecondWindow(t *testing.T) {
 	}
 
 	second := &fakeSource{envs: []evidence.Envelope{envAt(30), envAt(40), envAt(50)}}
-	got2, err := stream(context.Background(), second, led, 120*time.Millisecond, "s", "L")
+	got2, err := stream(context.Background(), onceFrom(second), led, 120*time.Millisecond, "s", "L", 1)
 	if err != nil {
 		t.Fatalf("second window: %v", err)
 	}
@@ -335,5 +355,83 @@ func TestASecondWindowOnTheSameLedgerCarriesOnlyTheSecondWindow(t *testing.T) {
 		if e.Commit.Ordinal <= 20 {
 			t.Errorf("the second window contains %s, which belongs to the first", e.Commit.Raw)
 		}
+	}
+}
+
+// A DATABASE THAT DROPS THE CONNECTION MUST NOT END MONITORING.
+//
+// Measured before this wiring existed: one `docker restart` produced
+//
+//	PIPELINE ERROR: source rs: receive: receive message failed: unexpected EOF
+//
+// and the process exited. Correctly loud, and terminal — a restart, a failover,
+// a pg_terminate_backend or a network blip ended detection until a human went
+// looking. Meanwhile the abandoned slot keeps its write-ahead log on the
+// customer's primary: one measured cycle took a slot from 400 bytes to 315 MB.
+//
+// internal/supervisor was built for exactly this and had zero production
+// callers (#104).
+func TestATransportFailureIsReconnectedRatherThanFatal(t *testing.T) {
+	var attempts int32
+
+	// The first connection dies mid-stream after one transaction. The second
+	// carries the rest.
+	connect := func(context.Context) (source.Source, error) {
+		switch atomic.AddInt32(&attempts, 1) {
+		case 1:
+			return &fakeSource{
+				envs: []evidence.Envelope{envAt(10)},
+				err:  errors.New("receive message failed: unexpected EOF"),
+			}, nil
+		default:
+			return &fakeSource{envs: []evidence.Envelope{envAt(10), envAt(20), envAt(30)}}, nil
+		}
+	}
+
+	led := newLedger(t)
+	got, err := stream(context.Background(), connect, led, 150*time.Millisecond, "s", "L", 5)
+	if err != nil {
+		t.Fatalf("a dropped connection was fatal: %v", err)
+	}
+	if n := atomic.LoadInt32(&attempts); n < 2 {
+		t.Fatalf("connected %d time(s); a stream that died was not retried, so one restart "+
+			"ends monitoring and the slot grows untouched", n)
+	}
+	if len(got) != 3 {
+		t.Fatalf("the window holds %d transactions, want 3 — the reconnect did not "+
+			"finish what the first attempt started", len(got))
+	}
+
+	// And the redelivered transaction is held once, not twice. A reconnect
+	// resumes from the position the ledger vouches for, so everything after it
+	// arrives again; that is recoverable only because the ledger recognises it.
+	seen := map[string]bool{}
+	for _, e := range got {
+		if seen[e.LogicalID()] {
+			t.Errorf("%s appears twice in one window", e.LogicalID())
+		}
+		seen[e.LogicalID()] = true
+	}
+}
+
+// Reconnecting for ever is not the answer for a command that has to finish.
+// A database that is simply down should be reported, not waited on.
+func TestAConnectionThatNeverSucceedsGivesUpAndSaysSo(t *testing.T) {
+	boom := errors.New("connection refused")
+	var attempts int32
+	connect := func(context.Context) (source.Source, error) {
+		atomic.AddInt32(&attempts, 1)
+		return nil, boom
+	}
+
+	_, err := stream(context.Background(), connect, newLedger(t), time.Second, "s", "L", 3)
+	if err == nil {
+		t.Fatal("a database that never answered was reported as a successful capture")
+	}
+	if !strings.Contains(err.Error(), "connection refused") {
+		t.Errorf("the reported error lost the cause: %v", err)
+	}
+	if n := atomic.LoadInt32(&attempts); n != 3 {
+		t.Errorf("connected %d time(s), expected 3 — the attempt limit is not being honoured", n)
 	}
 }

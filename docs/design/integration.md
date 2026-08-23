@@ -54,7 +54,7 @@ The diagram is not aspirational. `scripts/demo.sh` runs it, and
 
 | box | what runs it |
 |---|---|
-| CDC connector layer | `cmd/quell-stream` — `internal/replication` + `internal/pgoutput`, a publication and a `pgoutput` slot |
+| CDC connector layer | `cmd/quell-stream` — `internal/replication` + `internal/pgoutput`, a publication and a `pgoutput` slot, supervised by `internal/supervisor` so a restart reconnects instead of ending monitoring |
 | event bus | `internal/bus` — Redis Streams with `--via`, the file directly without it |
 | `internal/source/dbwatch` | the bus consumer, reassembling transactions from row events |
 | ledger | `internal/ledger.OpenFile` — appended and fsynced before any position is acknowledged |
