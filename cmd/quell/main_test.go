@@ -258,6 +258,27 @@ func TestExitStatusCarriesTheVerdict(t *testing.T) {
 		{"a finding is 2", finding, []string{"-sizes", small}, 2, "FINDING"},
 		{"an undecidable verdict is 3", finding, nil, 3, "UNDECIDABLE"},
 		{"below threshold is 0", finding, []string{"-sizes-counted", "-sizes", large}, 0, "below threshold"},
+
+		// THE SAME INPUT WITHOUT THE VOUCH IS NOT AN ALL-CLEAR (#103).
+		//
+		// This is the defect that outranked every other finding of its review,
+		// because it is the only one that is silent in the direction that
+		// matters. Measured then, through the real chain, on a transaction that
+		// deleted an ENTIRE 1000-row table:
+		//
+		//	denominator 1000   FINDING, up to 100.0% of a single relation
+		//	denominator 2000   no finding -- below threshold          exit 0
+		//
+		// And a denominator twice the truth is not operator error: `-sizes` is
+		// documented as "sampled BEFORE the window", and sampling before is
+		// exactly what produces a stale-high estimate. Following the
+		// instructions returned exit 0 for a customer's emptied table.
+		//
+		// So an estimate nobody vouched for may not produce an all-clear. It
+		// produces UNDECIDABLE, which is loud. The line above and this one are
+		// the same evidence and the same sizes, differing only in whether the
+		// operator claims the numbers are counts -- which is the whole point.
+		{"below threshold on an UNVOUCHED estimate is 3", finding, []string{"-sizes", large}, 3, "UNDECIDABLE"},
 		{"suppressed is 0", reload, []string{"-sizes-counted", "-sizes", large}, 0, "explained"},
 		{"nothing destroyed is 0", ndjson(t, tx(1, change(1, evidence.OpInsert, "public.notes", 1))), nil, 0, "nothing destroyed"},
 		{"a failure to run is 1", "not json\n", nil, 1, ""},
