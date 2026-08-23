@@ -318,13 +318,29 @@ func TestAWrappedCancellationFromElsewhereIsAnOutage(t *testing.T) {
 	// a library that wraps whatever it saw.
 	elsewhere := fmt.Errorf("receive: %w", context.Canceled)
 
+	// FROM THE SOURCE, NOT FROM connect. This is the whole test.
+	//
+	// It used to return `elsewhere` from connect — and once() returns a connect
+	// error before it ever reaches the guard being tested. So reverting the
+	// guard to match the error's SHAPE left this test green. A probe driving
+	// the same error from the source instead:
+	//
+	//	shipped: attempts=3  err="supervisor gave up after 3 attempt(s): ..."
+	//	mutant : attempts=1  err=<nil>   <- told the stream ended by itself
+	//
+	// The guard sits on the path a running stream fails on, so the test has to
+	// get a stream running and then fail it.
 	attempts := 0
 	connect := func(context.Context) (source.Source, error) {
 		attempts++
-		return nil, elsewhere
+		src := fixture.New("sup", envelopes(t, "sup", 1, 4))
+		return &failing{Source: src, after: 1, err: elsewhere}, nil
 	}
+
+	var events []supervisor.Event
 	s := supervisor.New(connect, led, supervisor.Options{
 		Backoff:     func(int) time.Duration { return time.Millisecond },
+		Observe:     func(e supervisor.Event) { events = append(events, e) },
 		MaxAttempts: 3,
 	})
 
@@ -338,5 +354,85 @@ func TestAWrappedCancellationFromElsewhereIsAnOutage(t *testing.T) {
 	}
 	if err == nil {
 		t.Error("the run reported success after giving up on a live source")
+	}
+
+	// AND NOBODY WAS TOLD THE STREAM ENDED BY ITSELF. An Event with a nil Err
+	// means exactly that, and the package comment says it must never happen for
+	// a live source. It is also the only observable difference on the mutant's
+	// first attempt, so without this the attempt count alone could be satisfied
+	// by a supervisor that reconnected for the wrong reason.
+	for i, e := range events {
+		if e.Err == nil {
+			t.Errorf("event %d reports Err nil, which tells the caller the stream ended "+
+				"by itself — it was cancelled by somebody else, which for a live source "+
+				"is an outage", i)
+		}
+	}
+}
+
+// THE CLAMP INSIDE THE SHIFT, WHICH THE RANGE 1..12 CANNOT SEE.
+//
+// DefaultBackoff is `time.Second << uint(min(attempt-1, 6))`. Without the min,
+// the shift runs off the end of an int64 and the duration goes NEGATIVE and
+// then to zero — a busy-loop reconnecting against a database that is down,
+// which is the opposite of a backoff and worse than no supervisor at all.
+//
+// TestBackoffGrowsAndIsCapped walks attempts 1..12, where the `> time.Minute`
+// clamp masks it: every value there is already pinned to a minute whether the
+// shift is sane or not. So the min was untested, and dropping it survived a
+// mutation run. Measured under that mutant: attempt 35 gave
+// -351909h41m29.709551616s and attempt 64 gave 0s.
+func TestBackoffStaysSaneFarPastTheCap(t *testing.T) {
+	for _, attempt := range []int{13, 32, 33, 34, 35, 63, 64, 65, 100, 1000} {
+		got := supervisor.DefaultBackoff(attempt)
+		if got <= 0 {
+			t.Errorf("attempt %d backs off for %v; a non-positive wait is a busy-loop "+
+				"against a database that is down", attempt, got)
+		}
+		if got != time.Minute {
+			t.Errorf("attempt %d backs off for %v, want the %v cap", attempt, got, time.Minute)
+		}
+	}
+}
+
+// A BACKOFF THAT IGNORES A CANCELLATION IS A SHUTDOWN THAT HANGS.
+//
+// Run waits between attempts with a select on time.After AND ctx.Done. Replace
+// it with a bare `<-time.After(wait)` and everything still passes, because the
+// one test that cancels sets MaxAttempts: 1 so the wait is never reached — its
+// own comment says so.
+//
+// The cost is not theoretical: DefaultBackoff caps at a minute, so ^C or a
+// SIGTERM would be ignored for up to sixty seconds while the process sits in a
+// sleep. Measured on the mutant with a five-second backoff: 5s to stop, against
+// 150ms shipped.
+func TestCancellingDuringTheBackoffStopsPromptly(t *testing.T) {
+	led := ledger.NewMemory()
+	connect := func(context.Context) (source.Source, error) {
+		return nil, errors.New("connection refused")
+	}
+
+	// Long enough that a wait which ignores cancellation is unmistakable, and
+	// short enough that this test cannot hang the suite if it regresses.
+	s := supervisor.New(connect, led, supervisor.Options{
+		Backoff: func(int) time.Duration { return 5 * time.Second },
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+	}()
+
+	started := time.Now()
+	if err := s.Run(ctx); err != nil {
+		t.Fatalf("a cancelled run is a clean stop: %v", err)
+	}
+	took := time.Since(started)
+
+	if took > 2*time.Second {
+		t.Errorf("took %v to stop after a cancellation, with a 5s backoff in progress: "+
+			"the wait between attempts is not watching the context, so a shutdown waits out "+
+			"the whole backoff — up to a minute at the default cap", took)
 	}
 }

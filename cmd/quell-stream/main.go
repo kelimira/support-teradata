@@ -97,12 +97,6 @@ func main() {
 	if err != nil {
 		fail("%v", err)
 	}
-	if len(envelopes) == 0 {
-		// The same rule the rest of the tree follows: an empty file looks like
-		// evidence and is not, and a verdict over nothing is not a verdict.
-		fail("the stream carried no committed transactions")
-	}
-
 	w := os.Stdout
 	if *out != "-" {
 		f, err := os.Create(*out)
@@ -243,6 +237,18 @@ func stream(ctx context.Context, connect supervisor.Connect, led ledger.Ledger, 
 	if err != nil {
 		return nil, fmt.Errorf("reading this window back from the ledger: %w", err)
 	}
+
+	// AN EMPTY WINDOW IS NOT A CAPTURE. The same rule the rest of the tree
+	// follows: an empty file looks like evidence and is not, and a verdict over
+	// nothing is not a verdict.
+	//
+	// This lived in main(), where nothing could reach it — so removing it
+	// survived a mutation run against the whole suite, and the connector would
+	// have written an empty NDJSON and exited 0. It belongs here, beside the
+	// only place a window is produced.
+	if len(out) == 0 {
+		return nil, fmt.Errorf("the stream carried no committed transactions")
+	}
 	return out, nil
 }
 
@@ -258,18 +264,30 @@ func stream(ctx context.Context, connect supervisor.Connect, led ledger.Ledger, 
 // that the previous behaviour -- dying, silently, while the slot kept growing
 // -- was invisible until somebody went looking.
 func reportSupervision(e supervisor.Event) {
-	switch {
-	case e.Err == nil:
-		return
-	case e.Backoff == 0:
-		fmt.Fprintf(os.Stderr, "the stream stopped after %s on attempt %d: %v\n",
-			e.Ran.Round(time.Millisecond), e.Attempt, e.Err)
-	default:
-		fmt.Fprintf(os.Stderr, "the stream stopped after %s on attempt %d: %v\n",
-			e.Ran.Round(time.Millisecond), e.Attempt, e.Err)
-		fmt.Fprintf(os.Stderr, "  reconnecting in %s. The replication slot keeps its "+
-			"write-ahead log for the whole gap, on the server's disk.\n", e.Backoff)
+	for _, line := range supervisionLines(e) {
+		fmt.Fprintln(os.Stderr, line)
 	}
+}
+
+// supervisionLines is what reportSupervision would print, as data.
+//
+// SPLIT OUT SO IT CAN BE TESTED. Making reportSupervision a no-op survived a
+// mutation run against the whole suite, live tests included: the live reconnect
+// test asserts that a reconnect HAPPENED and never that anything was said about
+// it. #104's own claim is that a reconnect must be visible -- "a consumer that
+// quietly reconnects in a loop looks identical to one that is working" -- and
+// nothing checked the visible half.
+func supervisionLines(e supervisor.Event) []string {
+	if e.Err == nil {
+		return nil
+	}
+	lines := []string{fmt.Sprintf("the stream stopped after %s on attempt %d: %v",
+		e.Ran.Round(time.Millisecond), e.Attempt, e.Err)}
+	if e.Backoff > 0 {
+		lines = append(lines, fmt.Sprintf("  reconnecting in %s. The replication slot keeps "+
+			"its write-ahead log for the whole gap, on the server's disk.", e.Backoff))
+	}
+	return lines
 }
 
 // idleSource ends the stream once it has been quiet.
@@ -423,9 +441,21 @@ func reportRetention(ctx context.Context, dsn, slot string) {
 		fmt.Fprintf(os.Stderr, "retention: could not look: %v\n", err)
 		return
 	}
+	fmt.Fprintln(os.Stderr, retentionLine(obs, slot))
+}
+
+// retentionLine is the sentence reportRetention prints, as data.
+//
+// SPLIT OUT SO IT CAN BE TESTED, and it needed testing: two mutations survived
+// the whole suite here. Collapsing the unknown-cap case restored the exact
+// claim #159 removed -- printing "max_slot_wal_keep_size = -1" as fact about a
+// server that would not say -- and dropping the not-exists case reported a
+// VANISHED slot as one holding 0 bytes with an empty status, which reads as
+// healthy. Neither is reachable from a test that needs a live server, which is
+// why neither had one.
+func retentionLine(obs retention.Observation, slot string) string {
 	if !obs.Exists {
-		fmt.Fprintf(os.Stderr, "retention: slot %s is gone\n", slot)
-		return
+		return fmt.Sprintf("retention: slot %s is gone", slot)
 	}
 
 	// Three states, not two. "The server would not say" is not "there is no
@@ -448,6 +478,6 @@ func reportRetention(ctx context.Context, dsn, slot string) {
 		capped = "no cap set (max_slot_wal_keep_size = -1), so no volume will make the " +
 			"server raise unreserved or lost by itself"
 	}
-	fmt.Fprintf(os.Stderr, "retention: slot %s holds %s of write-ahead log, status %q; %s\n",
+	return fmt.Sprintf("retention: slot %s holds %s of write-ahead log, status %q; %s",
 		obs.Slot, retention.HumanBytes(obs.HeldBytes), obs.Status, capped)
 }

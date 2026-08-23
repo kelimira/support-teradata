@@ -13,6 +13,7 @@ import (
 
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/ledger"
+	"github.com/kelimira/quell/internal/retention"
 	"github.com/kelimira/quell/internal/source"
 	"github.com/kelimira/quell/internal/supervisor"
 )
@@ -456,5 +457,126 @@ func TestAConnectionThatNeverSucceedsGivesUpAndSaysSo(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&attempts); n != 3 {
 		t.Errorf("connected %d time(s), expected 3 — the attempt limit is not being honoured", n)
+	}
+}
+
+// --- what the connector SAYS (#170) -----------------------------------------
+//
+// Five mutations survived the whole suite here, live tests included, because
+// nothing drove main() and neither reporter had a test. They are not cosmetic:
+// each one restores a sentence that is wrong about the customer's database.
+
+func TestTheRetentionLineDistinguishesTheThreeCapStates(t *testing.T) {
+	base := retention.Observation{
+		Slot: "s", Exists: true, Status: "reserved", HeldBytes: 1 << 20,
+	}
+
+	capped := base
+	capped.ServerCapped = true
+
+	unknown := base
+	unknown.ServerCapUnknown = true
+
+	uncapped := base
+
+	got := map[string]string{
+		"capped":   retentionLine(capped, "s"),
+		"unknown":  retentionLine(unknown, "s"),
+		"uncapped": retentionLine(uncapped, "s"),
+	}
+
+	// THE ONE THAT MATTERS. An unknown cap must not print the uncapped
+	// sentence, which asserts a value the server declined to give.
+	if strings.Contains(got["unknown"], "max_slot_wal_keep_size = -1") {
+		t.Errorf("an unknown cap prints the uncapped claim as fact:\n  %s", got["unknown"])
+	}
+	if !strings.Contains(got["unknown"], "would not report") {
+		t.Errorf("an unknown cap does not say the server declined to answer:\n  %s", got["unknown"])
+	}
+	if !strings.Contains(got["uncapped"], "max_slot_wal_keep_size = -1") {
+		t.Errorf("an uncapped server no longer states the fact it has:\n  %s", got["uncapped"])
+	}
+	if !strings.Contains(got["capped"], "has a cap set") {
+		t.Errorf("a capped server is not reported as capped:\n  %s", got["capped"])
+	}
+	for a := range got {
+		for b := range got {
+			if a < b && got[a] == got[b] {
+				t.Errorf("%q and %q print the same sentence; they are different facts", a, b)
+			}
+		}
+	}
+}
+
+// A VANISHED SLOT IS NOT A QUIET ONE.
+//
+// Dropping this case reports a slot that is GONE as one holding 0 bytes with an
+// empty status — which reads as healthy, on the one event that means monitoring
+// has stopped entirely.
+func TestAVanishedSlotIsReportedAsGone(t *testing.T) {
+	line := retentionLine(retention.Observation{Slot: "s", Exists: false}, "s")
+	if !strings.Contains(line, "is gone") {
+		t.Fatalf("a slot that does not exist is reported as %q", line)
+	}
+	if strings.Contains(line, "holds") {
+		t.Errorf("a vanished slot is described as holding something: %q", line)
+	}
+}
+
+// A RECONNECT MUST BE VISIBLE, which is #104's own claim.
+//
+// The live test asserts that a reconnect happened; nothing asserted that
+// anything was said about it, so making the reporter a no-op survived. A
+// consumer that quietly reconnects in a loop looks identical to one that is
+// working.
+func TestASupervisionEventIsReported(t *testing.T) {
+	lines := supervisionLines(supervisor.Event{
+		Attempt: 2,
+		Err:     errors.New("receive message failed: unexpected EOF"),
+		Ran:     1704 * time.Millisecond,
+		Backoff: 2 * time.Second,
+	})
+	if len(lines) == 0 {
+		t.Fatal("a failed attempt with a reconnect pending printed nothing at all")
+	}
+	joined := strings.Join(lines, "\n")
+	for _, want := range []string{"unexpected EOF", "attempt 2", "reconnecting in 2s", "write-ahead log"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the report does not mention %q:\n%s", want, joined)
+		}
+	}
+
+	// A clean end says nothing — that is not a failure and must not read as one.
+	if l := supervisionLines(supervisor.Event{Attempt: 1}); len(l) != 0 {
+		t.Errorf("a clean end printed %v", l)
+	}
+
+	// The final attempt has no backoff, so it must not promise a reconnect.
+	last := strings.Join(supervisionLines(supervisor.Event{
+		Attempt: 5, Err: errors.New("connection refused"), Ran: time.Second,
+	}), "\n")
+	if last == "" {
+		t.Fatal("the last attempt before giving up printed nothing")
+	}
+	if strings.Contains(last, "reconnecting") {
+		t.Errorf("an attempt with no backoff promises a reconnect that is not coming:\n%s", last)
+	}
+}
+
+// AN EMPTY WINDOW IS NOT A CAPTURE.
+//
+// The refusal lived in main(), where no test could reach it, so deleting it
+// survived a mutation run against the entire suite — and the connector would
+// have written an empty NDJSON file and exited 0. An empty file looks like
+// evidence and is not.
+func TestAWindowWithNoTransactionsIsRefused(t *testing.T) {
+	src := &fakeSource{} // connects, streams nothing, goes quiet
+	_, err := stream(context.Background(), onceFrom(src), newLedger(t), idleSoon, "s", "L", 1)
+	if err == nil {
+		t.Fatal("a window with no committed transactions was reported as a capture; " +
+			"the connector would write an empty file and exit 0")
+	}
+	if !strings.Contains(err.Error(), "no committed transactions") {
+		t.Errorf("refused for the wrong reason: %v", err)
 	}
 }
