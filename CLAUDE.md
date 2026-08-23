@@ -118,9 +118,16 @@ the bar, and "we can add tests later" has never once been followed by later.
 "Tests would be too hard here" means the design is wrong or the scope is.
 
 We are building a foundation for a product, not a demo. The prototype this replaces
-had 1,682 lines of test against 11,189 lines of code, with **zero** tests on capture,
+had 1,682 lines of test against 9,507 lines of non-test code, with **zero** tests on capture,
 transport, persistence or configuration — the exact layers that had to be right. That
 is the specific failure this section exists to prevent.
+
+Both figures re-measured 2026-08-23 with `wc -l` over the prototype tree. The
+line count said "11,189 lines of code" and 11,189 is test PLUS non-test — 9,507
+of it is non-test, which is the number the comparison wants. Quell is at 18,863
+test lines against 14,923 non-test, a ratio of 1.26 : 1 against the prototype's
+0.18 : 1. A figure quoted for a year is worth re-deriving before it is quoted
+again.
 
 ## Test layers
 
@@ -352,7 +359,7 @@ been observed to fail is an assumption.
 
 The Go prototype lives at `~/personal/greg/seqql/dbwatch-go` and is **reference, not
 foundation**. It proved the end-to-end path works and it earned the conversation.
-Its detection layer does not survive contact with evidence: of 25 detectors, three
+Its detection layer does not survive contact with evidence: of 24 detectors, three
 ever fired in the demo and two of those fire on ordinary database activity by
 construction.
 

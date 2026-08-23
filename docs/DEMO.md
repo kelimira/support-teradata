@@ -177,25 +177,47 @@ Have the recording ready even if you intend to run it live.
 
 ## What this demo does not show
 
-Worth knowing before someone asks.
+Worth knowing before someone asks, and worth keeping accurate: two entries here
+were **stale in the modest direction** — the demo did more than they admitted,
+and one of them contradicted the talk track four sections above it. A runbook
+that understates the product is still a runbook that is wrong, and it is wrong
+at the moment somebody asks the question out loud.
 
+- **No recovery-side comparison.** The strongest thing this demo could show is
+  a recovery scan reporting *clean* on the same event Quell flags — the database
+  intact, the files intact, nothing encrypted, and most of a table gone. That is
+  the blind spot the product exists for, and it is asserted here rather than
+  shown (#111). It needs to know how that scan is invoked and against what.
+- **There is no onset estimate.** The finding says where destruction was *seen*,
+  never where it began — a deliberate refusal, not a gap in the demo.
 - **Table sizes are counted exactly, not sampled.** The demo counts them before
   *and after* each window, so a wrong denominator cannot pass as silence: if a
   table went from 2000 rows to none while the stream carried 1000 deletions, the
   missing 1000 are reported. `cmd/quell-sizes` is what a production deployment
   would use instead, and its output is an estimate rather than a count (#103).
-- **The demo keeps no ledger at all.** It runs the decision stage over a capture
-  rather than a live acknowledging pipeline, so there is nothing to survive a
-  restart. A durable ledger now exists (`ledger.OpenFile`, #102) for the live
-  path that acknowledges positions; the demo does not use it because it never
-  acknowledges anything.
-- **There is no onset estimate.** The finding says where destruction was *seen*,
-  never where it began — that is a deliberate refusal, not a gap in the demo.
 - **The dashboard is a demo surface.** It is dbwatch's own page with Quell
   answering it directly. The *bus* half of the integration is real — `--via` puts
   the evidence through Redis exactly as a deployment would — but the platform
   emitting signals back into its own incident view is not built. See
   [`design/integration.md`](design/integration.md).
-- **Nothing publishes from a live database yet.** `quell-publish` reads recorded
-  evidence, so the demo captures first and publishes second. Joining
-  `internal/pgoutput` to it is small and not done.
+- **The bus publisher is a separate step, not the connector.** With `--via`, the
+  connector streams from the live database and writes this window's evidence,
+  and `quell-publish` then puts that on Redis. The evidence is live either way —
+  it was produced by a real transaction moments earlier in the same run — but a
+  deployment would have the connector publish directly rather than in two steps.
+- **It runs on one machine.** Docker, a PostgreSQL at `wal_level=logical`, and
+  Redis if you want the bus half. There is no hosted instance to point anyone at.
+- **There is no recorded backup.** The section above says to have one; nobody has
+  made it. `--auto` exists precisely so it can be recorded without pauses.
+
+### What was here and was false
+
+- *"The demo keeps no ledger at all."* It keeps one, and with `--via` it keeps
+  **two** — the connector's, because it acknowledges replication positions, and
+  the consumer's, because it judges. The talk track has been saying *"every
+  transaction the demo just watched is on a durable record"* while this line
+  said the opposite.
+- *"Nothing publishes from a live database yet."* The connector streams from a
+  live database through real logical replication — a publication and a `pgoutput`
+  slot, created in front of the audience and dropped at the end. Written when the
+  demo replayed a recorded capture, and left behind when that stopped being true.
