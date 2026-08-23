@@ -120,7 +120,7 @@ direct_code=$?
 [ "$direct_code" -eq 0 ] && ok "the demo completed" \
   || bad "the demo exited $direct_code" "$(tail -3 "$WORK/direct.log")"
 
-grep -q "Nothing raised" "$WORK/direct.log" \
+grep -qE "No finding\. Recorded, not raised\." "$WORK/direct.log" \
   && ok "ordinary work is silent — the beat the whole demo rests on" \
   || bad "beat 2 did not report silence" "$(grep -iE 'unexpected|finding' "$WORK/direct.log" | head -2)"
 
@@ -228,7 +228,7 @@ else
     && ok "the evidence genuinely went through the bus" \
     || bad "nothing said the bus was used; the run may have silently fallen back to the file"
 
-  grep -q "Nothing raised" "$WORK/via.log" \
+  grep -qE "No finding\. Recorded, not raised\." "$WORK/via.log" \
     && ok "ordinary work is still silent across the bus" \
     || bad "beat 2 spoke when read from the bus"
 
