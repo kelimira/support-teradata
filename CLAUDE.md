@@ -129,6 +129,14 @@ test lines against 14,923 non-test, a ratio of 1.26 : 1 against the prototype's
 0.18 : 1. A figure quoted for a year is worth re-deriving before it is quoted
 again.
 
+**And the detector count went the other way: 25 was right, and a re-count made
+it 24.** The grep was `^type [A-Za-z]+Detector struct`, which misses
+`ApplicationBehaviorProfiler` — a detector that is not named one. Three
+independent counts agree on 25, including the prototype's own
+`// Initialize all 25 detectors`. Re-deriving a figure is only worth anything if
+the derivation is checked too; a confident re-count is exactly as wrong as a
+stale quote, and harder to doubt.
+
 ## Test layers
 
 | Layer | From | Covers |
@@ -359,7 +367,7 @@ been observed to fail is an assumption.
 
 The Go prototype lives at `~/personal/greg/seqql/dbwatch-go` and is **reference, not
 foundation**. It proved the end-to-end path works and it earned the conversation.
-Its detection layer does not survive contact with evidence: of 24 detectors, three
+Its detection layer is INCONSISTENT rather than absent: of 25 detectors, three
 ever fired in the demo and two of those fire on ordinary database activity by
 construction.
 
