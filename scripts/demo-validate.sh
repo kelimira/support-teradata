@@ -166,9 +166,21 @@ else
     || bad "the runbook promises a rejected delete-then-refill signal the demo did not produce" \
            "$(printf '%s' "$sig" | head -c 200)"
 
-  printf '%s' "$sig" | grep -qE "not matched|not applicable" \
-    && ok "and says why it was rejected — reasoning on the record, not just a verdict" \
-    || bad "a discriminator is listed without saying why it did not apply"
+  # THE REASON, NOT THE VERDICT'S NAME.
+  #
+  # This grepped for "not matched|not applicable" -- which is the signal's
+  # TITLE. So it was satisfied by the verdict it was written to distinguish from
+  # the reasoning, and it passed on a dashboard that renders no reasoning at
+  # all: dbwatch's page draws `title || detail`, never both, and title is always
+  # set. The check asserted the talk track's sentence and could not fail.
+  #
+  # The record does carry it -- /signals returns "removed rows were replaced at
+  # a ratio of 0.00, too low to account for the removal" -- so the claim is true
+  # about the RECORD and false about that SCREEN. This checks the record, which
+  # is the half we own, and the talk track no longer points at the screen.
+  printf '%s' "$sig" | grep -qE "replaced at a ratio of|quantisation describes a job" \
+    && ok "and the record carries WHY it was rejected, not just the verdict" \
+    || bad "a discriminator is recorded without its reasoning"
 
   # Beat 3's closing line: "that last line is the recovery point."
   python3 -c "

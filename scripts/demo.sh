@@ -320,6 +320,29 @@ fi
 if [ -n "$UI" ]; then
   if curl -fsS -o /dev/null "$UI/incidents" 2>/dev/null; then
     dim "  dashboard reachable at $UI"
+
+    # AND THE PAGE ITSELF LOADS, not just the API.
+    #
+    # quell-ui serves dbwatch's web_ui.html from a path outside this repo, and
+    # answers /incidents whether or not it found the file -- so the check above
+    # passes while / returns 404 and the browser shows nothing. On any machine
+    # without that file the preflight said "the demo is ready" and the screen
+    # was blank.
+    if ! curl -fsS -o /dev/null -L "$UI/" 2>/dev/null; then
+      echo "  the dashboard API answers but the PAGE does not load at $UI/."
+      echo "  quell-ui serves dbwatch's demo/web_ui.html from outside this repo;"
+      echo "  pass its path with:  go run ./cmd/quell-ui -ui /path/to/web_ui.html"
+      exit 1
+    fi
+
+    # A board that already holds incidents opens the demo on somebody else's
+    # answer. The recorder refuses outright; here it is a warning, because a
+    # rehearsal's leftovers are a judgement call and the run is still valid.
+    held=$(curl -fsS "$UI/incidents" 2>/dev/null | tr ',' '\n' | grep -c '"id"' || true)
+    if [ "${held:-0}" -gt 0 ]; then
+      printf '\033[1;33m  the dashboard already holds %s incident(s) from an earlier run\033[0m\n' "$held"
+      dim "    restart terminal 1 to clear it — the board keeps everything posted to it"
+    fi
   else
     echo "  dashboard at $UI is not answering."
     echo "  start it with:  go run ./cmd/quell-ui"
@@ -335,7 +358,8 @@ beat "1 · A database with work in it"
 psql < "$HERE/workload.sql" >/dev/null 2>&1
 show_sizes
 dim "
-  An ordinary application schema: orders, invoices, sessions, a cart. Quell is
+  An ordinary application schema: an event log, invoices and their lines,
+  sessions, a cart. Quell is
   about to watch every committed transaction on it, through the same logical
   replication a read replica uses. Nothing is installed on the database."
 
@@ -396,7 +420,7 @@ echo
 if [ "$benign_code" -eq 0 ]; then
   printf '\033[1;32m  Nothing raised.\033[0m\n'
   dim "
-  Thousands of rows were deleted in that window — a retention purge, a table
+  Over three thousand rows left that database — a retention purge, a table
   truncated and reloaded, a backfill, and continuous application traffic. Every
   one of them is a large deletion. None of them is an incident, and Quell said
   so."
@@ -472,7 +496,7 @@ fi
 echo
 dim "  Table sizes were counted exactly before each window and supplied to Quell.
   Nothing in the tree samples them automatically yet, and the estimate a
-  production deployment would use is unreliable — see issue #103."
+  production deployment would use is an estimate, not a count."
 rule
 
 [ "$benign_code" -eq 0 ] && [ "$attack_code" -eq 2 ] && exit 0

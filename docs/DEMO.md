@@ -13,7 +13,7 @@ the destruction is the answer to it.
 | beat | what happens | what Quell says |
 |---|---|---|
 | 1 | a database with realistic volume | — |
-| 2 | retention purge, ETL truncate-and-reload, migration backfill, all with live OLTP beside them | **silent** |
+| 2 | retention purge, ETL truncate-and-reload, migration backfill, all with live OLTP beside them | **no finding** — recorded as `INFO`, not raised |
 | 3 | one transaction removing 95% of a table | **finding**, with the relation, the share, the transaction and the recovery point |
 
 ## What you need first
@@ -80,6 +80,16 @@ docker run -d -p 6379:6379 redis:7-alpine   # the bus half needs one
 
 Two terminals.
 
+**Restart terminal 1 immediately before the live run, and make the terminal at
+least 140 columns wide.** Both matter more than they look:
+
+- The dashboard keeps everything posted to it. A rehearsal at nine leaves two
+  incidents on the board, and the two o'clock run **adds to them** — the room
+  opens on a 95% destruction finding from a run nobody saw. `scripts/record-demo.sh`
+  guards this for the recording and nothing guards it here.
+- The retention sentence is 187 characters. Below ~140 columns it wraps
+  mid-word, and it is the line the runbook tells you to read to a DBA.
+
 ```bash
 # terminal 1 — the dashboard
 go run ./cmd/quell-ui
@@ -96,7 +106,9 @@ pauses, which is what you want when recording.
 
 `--via <redis-url>` sends the evidence across the platform's event bus on its way
 to the verdict, which is the topology a real deployment has: an agent publishes,
-Quell consumes, and **Quell never learns which database produced it**.
+Quell consumes, and **Quell never learns which engine produced it** — which is
+the claim that matters, because it is what makes the same picture work for a
+MySQL customer. It does know the source *name*: `source demo` is on screen.
 
 ```bash
 docker run -d -p 6379:6379 redis:7-alpine
@@ -117,8 +129,15 @@ demo.
 **Beat 1.** *"An ordinary application schema. Quell watches every committed
 transaction through the same logical replication a read replica uses — a
 publication and a `pgoutput` slot, which is exactly what you would create for a
-read replica. Nothing is installed on the database, and it cannot slow anything
-down or block a write."*
+read replica. Nothing is installed on the database, and it is out of the write
+path — it cannot block or slow a commit. What it does cost you is write-ahead log
+retention, and the tool tells you that number unprompted."*
+
+That last clause is load-bearing. The unqualified version — *"it cannot slow
+anything down"* — is contradicted four paragraphs later by the retention line,
+which exists precisely because a slot nobody consumes **can** take a database
+down. Say the narrower thing and it sets up the retention beat instead of arming
+a DBA against you.
 
 The demo creates the publication and slot in front of you, and drops them at the
 end — including when you interrupt it mid-stream. It never creates a slot you did
@@ -155,9 +174,24 @@ asking:
 
 **Beat 2.** Let it run, then:
 
-> *"Thousands of rows were just deleted. A retention purge, a table truncated and
-> reloaded, a backfill, and continuous application traffic. Every one of those is
-> a large deletion. None of them is an incident, and nothing was raised."*
+> *"Over three thousand rows just left that database — twelve hundred to a
+> retention purge, a two-thousand-row table truncated and reloaded, plus
+> continuous application traffic. Every one of those is a large deletion. None of
+> them is an incident."*
+
+**Do not say "nothing was raised".** A card lands on the board during this beat,
+marked `INFO` and `OPEN`, titled *"1380 rows deleted, and 1 relation truncated …
+below the 60% reporting threshold"*. It is correct, and it is on the hero
+surface, so have a line for it:
+
+> *"It is on the board as INFO, not as an incident — recorded for the evidence
+> trail. Silence here is a record, not an absence: every bulk deletion gets a
+> record and only some get a finding."*
+
+The terminal says `1380 rows deleted` because that is the count of row-delete
+events; the truncated table's 2,000 rows go as a `TRUNCATE`, which carries no row
+count in the replication stream at all. Worth knowing before somebody asks why
+the two numbers differ.
 
 This is the beat that matters. If someone is going to object, it is here, and the
 answer is on screen.
@@ -165,13 +199,34 @@ answer is on screen.
 **Beat 3.** After the finding appears:
 
 > *"One transaction. Not an anomaly score — what was destroyed, how much of the
-> table, which transaction, at which position, and which benign explanations were
-> considered and rejected. That last line is the recovery point."*
+> table, which transaction, and at which position. That position is the recovery
+> point: restore to immediately before it."*
 
-Then click the incident on the dashboard, and open **Signals**:
+Point at the `first …` line of the destruction block, which carries the commit
+and its LSN. **Not the last line on screen** — this said "that last line is the
+recovery point" and the last line is `posted to the dashboard at …`, with the
+position six lines above it.
 
-> *"Delete-then-refill was checked and rejected — the removed rows were not
-> replaced. The reasoning is on the record, not just the verdict."*
+The terminal prints the reasoning in full, under **benign patterns checked**:
+
+    delete-then-refill   not matched      removed rows were replaced at a ratio
+                                          of 0.00, too low to account for the removal
+
+> *"Delete-then-refill was checked and rejected, with the number that decided
+> it. The reasoning is on the record, not just the verdict."*
+
+Then click the incident on the dashboard and open **Signals**, which shows the
+same discriminators as attributes of the incident:
+
+> *"And it travels with the incident — every discriminator that was considered,
+> and how it came out."*
+
+**Say the reasoning line at the terminal, not at Signals.** dbwatch's page draws
+each signal as `title || detail` — never both — so the list shows
+`delete-then-refill: not matched` and not the sentence explaining it. The record
+carries the reason (`/signals` returns it, and `demo-validate` checks for it);
+that page does not render it. Claiming otherwise while pointing at three
+verdicts is the kind of thing an engineer in the room notices.
 
 **The summary.** The last line of the run is the one worth pausing on:
 
@@ -193,6 +248,9 @@ what the ledger holds.
 | `dashboard at … is not answering` | `quell-ui` is not running | start terminal 1, or drop `--ui` and run terminal-only |
 | `the bus at … is not answering` | no Redis | `docker run -d -p 6379:6379 redis:7-alpine`, or drop `--via` |
 | beat 3 says *consumed N events and completed no transaction* | the stream was read from partway through by an earlier run | the events of a half-read transaction are already acknowledged and will not come back; publish the beat again to a fresh stream, or drop `--via` |
+| board already shows incidents before you start | a previous run posted them; the dashboard keeps everything | restart terminal 1. There is no other way to clear it |
+| the retention line wraps mid-word | terminal narrower than ~140 columns | resize before you start; the sentence is 187 characters |
+| dashboard is blank but the preflight passed | `quell-ui` cannot find dbwatch's `web_ui.html` | the preflight only checks `/incidents`, which answers without the page. Pass `-ui <path>` |
 | `wal_level is 'replica'` | wrong database | check `docker ps`; the demo needs `postgres-source` |
 | beat 2 raises a finding | **stop and say so** | this is the one outcome worth interrupting for. It is the failure the beat exists to rule out, and pretending otherwise in front of this audience would be worse than the failure |
 
@@ -223,10 +281,10 @@ beat to arrive rather than for a fixed number of seconds, and **clicks through t
 Signals** at the end, so the recording carries the talk track instead of a static
 list. It also refuses to write a video of a board that never filled.
 
-Have it before the meeting even if you intend to run live. The demo takes about
-twelve seconds; making the backup costs less than explaining why there isn't one.
-
-Have the recording ready even if you intend to run it live.
+Make it before the meeting even if you intend to run live: the demo itself takes
+about twelve seconds, and the backup costs less than explaining why there isn't
+one. Needs `asciinema`, `agg` and `ffmpeg` on top of the prerequisites above —
+`agg` is a `cargo install` and is the one most likely to be missing.
 
 ## What this demo does not show
 
