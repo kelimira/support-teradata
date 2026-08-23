@@ -121,9 +121,23 @@ read replica. Nothing is installed on the database, and it cannot slow anything
 down or block a write."*
 
 The demo creates the publication and slot in front of you, and drops them at the
-end. It never creates a slot you did not watch it create: a slot holds
-write-ahead log on your primary, so leaving one behind is the failure mode that
-gets a tool uninstalled.
+end — including when you interrupt it mid-stream. It never creates a slot you did
+not watch it create: a slot holds write-ahead log on your primary, so leaving one
+behind is the failure mode that gets a tool uninstalled.
+
+**And the preflight tells you what was already there.** If the database is
+carrying inactive slots from anything else, they are listed with what each one
+holds, before the demo adds its own:
+
+    4 inactive replication slot(s) already on this database:
+      dbwatch_slot_1 (6627 MB)
+      pgo (5956 MB)
+      ...
+
+Reported, never dropped — they belong to somebody. If a DBA is in the room this
+is worth pausing on, because it is the hazard itself, live, on the machine in
+front of you. And a tool that talks about slot retention while not noticing four
+leaked slots under its feet would not deserve to be believed.
 
 Each beat also prints what the replication slot is holding:
 

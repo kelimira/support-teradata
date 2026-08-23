@@ -273,6 +273,28 @@ STREAM_DSN="postgres://$U:${pw:-postgres}@127.0.0.1:$port/$DB?sslmode=disable"
 dim "  connector will stream from 127.0.0.1:$port"
 dim "  $C · $DB · wal_level=$wal"
 
+# WHAT IS ALREADY ON THIS DATABASE, before we add anything to it.
+#
+# The talk track promises the demo "never creates a slot you did not watch it
+# create", because a slot holds write-ahead log on the primary and leaving one
+# behind is the failure mode that gets a tool uninstalled. That promise is about
+# OUR slot. It says nothing about what is already there -- and on the machine
+# this was written on, four abandoned slots from earlier experiments were
+# holding 6.5 GB of pg_wal between them.
+#
+# So say so. It is the product's own central hazard, sitting on the database the
+# demo is about to run against, and a tool that talks about slot retention while
+# not noticing four leaked slots under its feet is not credible. Reported, never
+# dropped: these belong to somebody, and deciding that for them is exactly the
+# behaviour a DBA is watching for.
+existing=$(psqlt -c "SELECT slot_name || ' (' || pg_size_pretty(pg_current_wal_lsn() - restart_lsn) || ')' FROM pg_replication_slots WHERE NOT active ORDER BY pg_current_wal_lsn() - restart_lsn DESC" 2>/dev/null)
+if [ -n "$existing" ]; then
+  n=$(printf '%s\n' "$existing" | grep -c .)
+  printf '\033[1;33m  %s inactive replication slot(s) already on this database:\033[0m\n' "$n"
+  printf '%s\n' "$existing" | sed 's/^/    /'
+  dim "    not ours and not dropped — but this is the retention hazard, live, before we start"
+fi
+
 # Prebuilt, deliberately: `go run` returns its own exit code rather than the
 # program's, which turns a finding into an indistinguishable error.
 go build -o "$WORK/quell" ./cmd/quell || exit 1
