@@ -124,11 +124,34 @@ func onceFrom(src source.Source) supervisor.Connect {
 	return func(context.Context) (source.Source, error) { return src, nil }
 }
 
+// HOW LONG THE IDLE TIMEOUT IS, IN EACH TEST, IS LOAD-BEARING.
+//
+// stream ends either because something failed or because the database went
+// quiet, and the idle timer decides the second. When a test's SUBJECT is a
+// failure, the timer is irrelevant and must be long enough never to intervene:
+// a timer that fires first cancels the context, and a cancelled context is a
+// clean stop, so the failure under test is reported as success.
+//
+// That is not hypothetical. `TestAFailedAcknowledgementIsReportedNotSwallowed`
+// ran at 100ms and passed here 50 times, including under -race, then failed in
+// CI — where -race plus a slower disk let the timer beat the ledger's fsync.
+//
+//	a failed acknowledgement was reported as success: the slot did not advance,
+//	nothing said so, and the next window will re-observe this one
+//
+// So: failure-terminated tests use idleNever, and tests whose subject IS the
+// timer use idleSoon — long enough that the work always finishes first, since
+// the timer firing early would truncate the window instead.
+const (
+	idleNever = 10 * time.Second
+	idleSoon  = time.Second
+)
+
 // --- the happy path, so the assertions below have a control ------------------
 
 func TestStreamAcknowledgesWhatItAccepted(t *testing.T) {
 	src := &fakeSource{envs: []evidence.Envelope{envAt(10), envAt(20), envAt(30)}}
-	got, err := stream(context.Background(), onceFrom(src), newLedger(t), 150*time.Millisecond, "s", "L", 1)
+	got, err := stream(context.Background(), onceFrom(src), newLedger(t), idleSoon, "s", "L", 1)
 	if err != nil {
 		t.Fatalf("stream: %v", err)
 	}
@@ -153,7 +176,7 @@ func TestStreamAcknowledgesWhatItAccepted(t *testing.T) {
 // if the forwarding is ever broken some other way.
 func TestTheWrapperCarriesAcknowledgementThrough(t *testing.T) {
 	src := &fakeSource{envs: []evidence.Envelope{envAt(10)}}
-	if _, err := stream(context.Background(), onceFrom(src), newLedger(t), 150*time.Millisecond, "s", "L", 1); err != nil {
+	if _, err := stream(context.Background(), onceFrom(src), newLedger(t), idleSoon, "s", "L", 1); err != nil {
 		t.Fatalf("stream: %v", err)
 	}
 	if len(src.acks()) == 0 {
@@ -164,7 +187,7 @@ func TestTheWrapperCarriesAcknowledgementThrough(t *testing.T) {
 
 // A source that genuinely cannot checkpoint is refused rather than run blind.
 func TestASourceThatCannotAcknowledgeIsRefused(t *testing.T) {
-	_, err := stream(context.Background(), onceFrom(plainSource{}), newLedger(t), 50*time.Millisecond, "s", "L", 1)
+	_, err := stream(context.Background(), onceFrom(plainSource{}), newLedger(t), idleNever, "s", "L", 1)
 	if err == nil {
 		t.Fatal("a source that cannot acknowledge was accepted; the slot would never advance")
 	}
@@ -196,7 +219,7 @@ func TestAFailedAcknowledgementIsReportedNotSwallowed(t *testing.T) {
 		envs:   []evidence.Envelope{envAt(10)},
 		ackErr: errors.New("sending a standby status update: broken pipe"),
 	}
-	_, err := stream(context.Background(), onceFrom(src), newLedger(t), 100*time.Millisecond, "s", "L", 1)
+	_, err := stream(context.Background(), onceFrom(src), newLedger(t), idleNever, "s", "L", 1)
 	if err == nil {
 		t.Fatal("a failed acknowledgement was reported as success: the slot did not advance, " +
 			"nothing said so, and the next window will re-observe this one")
@@ -211,7 +234,7 @@ func TestAFailedAcknowledgementIsReportedNotSwallowed(t *testing.T) {
 // obvious fix (report everything) breaks every ordinary run.
 func TestTheIdleTimeoutIsNotAnError(t *testing.T) {
 	src := &fakeSource{envs: []evidence.Envelope{envAt(10)}}
-	got, err := stream(context.Background(), onceFrom(src), newLedger(t), 100*time.Millisecond, "s", "L", 1)
+	got, err := stream(context.Background(), onceFrom(src), newLedger(t), idleSoon, "s", "L", 1)
 	if err != nil {
 		t.Fatalf("a quiet database was reported as a failure: %v", err)
 	}
@@ -333,7 +356,7 @@ func TestASecondWindowOnTheSameLedgerCarriesOnlyTheSecondWindow(t *testing.T) {
 	led := newLedger(t)
 
 	first := &fakeSource{envs: []evidence.Envelope{envAt(10), envAt(20)}}
-	got1, err := stream(context.Background(), onceFrom(first), led, 120*time.Millisecond, "s", "L", 1)
+	got1, err := stream(context.Background(), onceFrom(first), led, idleSoon, "s", "L", 1)
 	if err != nil {
 		t.Fatalf("first window: %v", err)
 	}
@@ -342,7 +365,7 @@ func TestASecondWindowOnTheSameLedgerCarriesOnlyTheSecondWindow(t *testing.T) {
 	}
 
 	second := &fakeSource{envs: []evidence.Envelope{envAt(30), envAt(40), envAt(50)}}
-	got2, err := stream(context.Background(), onceFrom(second), led, 120*time.Millisecond, "s", "L", 1)
+	got2, err := stream(context.Background(), onceFrom(second), led, idleSoon, "s", "L", 1)
 	if err != nil {
 		t.Fatalf("second window: %v", err)
 	}
@@ -389,7 +412,7 @@ func TestATransportFailureIsReconnectedRatherThanFatal(t *testing.T) {
 	}
 
 	led := newLedger(t)
-	got, err := stream(context.Background(), connect, led, 150*time.Millisecond, "s", "L", 5)
+	got, err := stream(context.Background(), connect, led, idleSoon, "s", "L", 5)
 	if err != nil {
 		t.Fatalf("a dropped connection was fatal: %v", err)
 	}
@@ -424,7 +447,7 @@ func TestAConnectionThatNeverSucceedsGivesUpAndSaysSo(t *testing.T) {
 		return nil, boom
 	}
 
-	_, err := stream(context.Background(), connect, newLedger(t), time.Second, "s", "L", 3)
+	_, err := stream(context.Background(), connect, newLedger(t), idleNever, "s", "L", 3)
 	if err == nil {
 		t.Fatal("a database that never answered was reported as a successful capture")
 	}

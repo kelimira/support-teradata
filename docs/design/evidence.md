@@ -609,9 +609,21 @@ distinct values per row (`go test ./internal/pgoutput -bench TransactionMemory`)
 
 | row width | bytes per change | one 730,000-change transaction |
 |---|---|---|
-| id only | 721 | **502 MB** |
-| ~120 bytes | 833 | **580 MB** |
-| ~600 bytes | 1,345 | **937 MB** |
+| id only | 721 | **502 MiB** |
+| ~120 bytes | 833 | **580 MiB** |
+| ~600 bytes | 1,345 | **937 MiB** |
+
+MiB, not MB: 721 × 730,000 is 526 MB and 502 MiB, and the column said MB while
+holding the second. A factor of 1.05 changes nothing about the conclusion and
+this project has just spent a fix on a formatter that was one off at a unit
+boundary, so the label matches the number.
+
+The per-change figures reproduce (`go test ./internal/pgoutput -bench
+TransactionMemory`) and the property they rest on — that each row holds its own
+value rather than pointing at a shared one — is now a test rather than a
+comment. Seeded with the original bug, all three widths report 704.9
+bytes/change to the decimal, which is what the comment had recorded and nothing
+had checked.
 
 So the figure the doc quoted was an order of magnitude low, for a code path it
 does not cover.

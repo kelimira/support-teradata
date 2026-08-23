@@ -58,13 +58,7 @@ func BenchmarkTransactionMemory(b *testing.B) {
 				})
 				s.Apply(pgoutput.Begin{XID: 7})
 				for i := 0; i < changes; i++ {
-					s.Apply(pgoutput.Delete{RelationOID: 1, Old: pgoutput.Tuple{
-						Kind: pgoutput.TupleOld,
-						Values: []pgoutput.ColumnValue{
-							{Text: fmt.Sprintf("%d", i)},
-							{Text: fmt.Sprintf("%s%d", prefix, i)},
-						},
-					}})
+					s.Apply(pgoutput.Delete{RelationOID: 1, Old: benchRow(prefix, i)})
 				}
 
 				runtime.GC()
@@ -79,5 +73,53 @@ func BenchmarkTransactionMemory(b *testing.B) {
 					CommitTime: time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC)})
 			}
 		})
+	}
+}
+
+// benchRow builds one row of the synthetic transaction.
+//
+// EXTRACTED SO A TEST CAN DRIVE THE REAL ONE. The property below -- that each
+// row holds its own value rather than pointing at a shared one -- is what the
+// whole measurement rests on, and a test that rebuilt the row itself would be
+// checking its own copy of the rule. That mistake let a mutation survive
+// elsewhere in this repository, in a cap that a seed helper reimplemented.
+func benchRow(prefix string, i int) pgoutput.Tuple {
+	return pgoutput.Tuple{
+		Kind: pgoutput.TupleOld,
+		Values: []pgoutput.ColumnValue{
+			{Text: fmt.Sprintf("%d", i)},
+			{Text: fmt.Sprintf("%s%d", prefix, i)},
+		},
+	}
+}
+
+// THE BUG THIS BENCHMARK ONCE HAD, as a test rather than a comment.
+//
+// The padding was a single shared string, so 200,000 rows pointed at one
+// backing array, the padding cost nothing, and all three widths reported
+// 704.9 bytes/change to the decimal. The numbers in
+// docs/design/evidence.md §6.1 -- 502, 580 and 937 MiB for a 730,000-change
+// transaction -- rest on that being fixed, and nothing checked it.
+//
+// Asserted on the CAUSE rather than on resident memory, deliberately. A memory
+// assertion in a unit test is a flaky assertion; distinctness is exact, and it
+// is the property the fix actually established.
+func TestBenchmarkRowsDoNotShareOneValue(t *testing.T) {
+	pad := make([]byte, 600)
+	for i := range pad {
+		pad[i] = 'x'
+	}
+	prefix := string(pad)
+
+	first, second := benchRow(prefix, 0), benchRow(prefix, 1)
+	a, b := first.Values[1].Text, second.Values[1].Text
+	if a == b {
+		t.Fatalf("every row holds the same %d-byte value, so the padding costs nothing "+
+			"beyond the first row and the benchmark measures map and slice overhead three "+
+			"times over. The memory figures in docs/design/evidence.md depend on this.", len(a))
+	}
+	if len(a) <= len(pad) || len(b) <= len(pad) {
+		t.Errorf("a padded row is %d and %d bytes against %d bytes of padding; the width "+
+			"is not reaching the value", len(a), len(b), len(pad))
 	}
 }
