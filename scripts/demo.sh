@@ -432,7 +432,12 @@ benign_code=$?
 
 echo
 if [ "$benign_code" -eq 0 ]; then
-  printf '\033[1;32m  Nothing raised.\033[0m\n'
+  # NOT "Nothing raised." docs/DEMO.md tells the presenter, in bold, not to say
+  # that sentence -- because an INFO card DOES land on the board during this
+  # beat, and a room that sees it while hearing "nothing was raised" has caught
+  # the demo contradicting itself. The script was saying the forbidden line out
+  # loud, on screen, four lines above the runbook's correction.
+  printf '\033[1;32m  No finding. Recorded, not raised.\033[0m\n'
   dim "
   Over three thousand rows left that database — a retention purge, a table
   truncated and reloaded, a backfill, and continuous application traffic. Every

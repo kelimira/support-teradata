@@ -212,7 +212,7 @@ jobs:
       # CI does". But mutate.py exits non-zero on any survivor, and nine
       # retention mutants can only die through a live test -- so the job asked
       # for something impossible in its own environment and went red every
-      # night. Measured: 17 killed / 9 survived with no database, 26 killed / 0
+      # night. Measured: 17 killed / 9 survived with no database, 28 killed / 0
       # survived with one.
       #
       # A gate that always fails is the inverse of a gate that always passes,

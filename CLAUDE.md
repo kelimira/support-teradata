@@ -129,13 +129,24 @@ test lines against 14,923 non-test, a ratio of 1.26 : 1 against the prototype's
 0.18 : 1. A figure quoted for a year is worth re-deriving before it is quoted
 again.
 
+**And then it decayed inside a day.** Those Quell figures were correct at
+`6be8f54` and wrong four commits later: 19,122 / 14,953, a ratio of 1.28. A
+companion figure — "474 distinct tests" — was correct eight commits back, so the
+two were quoted together as one snapshot of a tree that never existed. `go test
+-list` says 479. **Any figure about this repository must carry the commit it was
+measured at**, because the half-life is hours, not months.
+
 **And the detector count went the other way: 25 was right, and a re-count made
 it 24.** The grep was `^type [A-Za-z]+Detector struct`, which misses
 `ApplicationBehaviorProfiler` — a detector that is not named one. Three
 independent counts agree on 25, including the prototype's own
-`// Initialize all 25 detectors`. Re-deriving a figure is only worth anything if
-the derivation is checked too; a confident re-count is exactly as wrong as a
-stale quote, and harder to doubt.
+`// Initialize all 25 detectors`.
+
+So the rule is two-sided, and both sides bit within a day. A stale figure decays;
+a fresh one can be measured wrongly. **Re-deriving is only worth anything if the
+derivation is checked too** — a confident re-count is exactly as wrong as a stale
+quote and considerably harder to doubt, because it arrives with the authority of
+having just been taken.
 
 ## Test layers
 
