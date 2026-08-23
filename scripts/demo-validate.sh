@@ -23,6 +23,17 @@
 # Redis. Every prerequisite is checked before anything runs.
 set -uo pipefail
 
+# THE BROWSER IS NOT THIS HARNESS'S JOB.
+#
+# quell-ui serves dbwatch's web_ui.html from outside this repo, and CI has no
+# copy of it -- it is deliberately not vendored. This checks the API path, which
+# is the half it can check; the page is the nightly's Dashboard UI job, which
+# skips when the file is absent rather than passing.
+#
+# Without this, demo.sh's page check is fatal here and the whole harness fails
+# on a machine that was never going to have the file.
+export QUELL_DEMO_PAGE_OPTIONAL=1
+
 C="${1:-postgres-source}"
 DB="${2:-testdb}"
 U="${3:-replicator}"

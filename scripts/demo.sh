@@ -328,11 +328,25 @@ if [ -n "$UI" ]; then
     # passes while / returns 404 and the browser shows nothing. On any machine
     # without that file the preflight said "the demo is ready" and the screen
     # was blank.
+    #
+    # FATAL FOR A PERSON, A WARNING FOR A HARNESS. CI has no copy of that page
+    # and never will -- it is dbwatch's file, deliberately not vendored -- so
+    # demo-validate sets QUELL_DEMO_PAGE_OPTIONAL and tests the API path, which
+    # is the half it can test. The browser is the nightly's Dashboard UI job,
+    # which SKIPS for the same reason and says so rather than passing.
+    #
+    # Making this fatal everywhere took that job from 16/16 to 2 passed,
+    # 12 failed on the first nightly after it landed.
     if ! curl -fsS -o /dev/null -L "$UI/" 2>/dev/null; then
-      echo "  the dashboard API answers but the PAGE does not load at $UI/."
-      echo "  quell-ui serves dbwatch's demo/web_ui.html from outside this repo;"
-      echo "  pass its path with:  go run ./cmd/quell-ui -ui /path/to/web_ui.html"
-      exit 1
+      if [ "${QUELL_DEMO_PAGE_OPTIONAL:-0}" = "1" ]; then
+        printf '\033[1;33m  the dashboard PAGE does not load at %s/ — API only\033[0m\n' "$UI"
+        dim "    dbwatch's web_ui.html is not on this machine; the browser half is untested here"
+      else
+        echo "  the dashboard API answers but the PAGE does not load at $UI/."
+        echo "  quell-ui serves dbwatch's demo/web_ui.html from outside this repo;"
+        echo "  pass its path with:  go run ./cmd/quell-ui -ui /path/to/web_ui.html"
+        exit 1
+      fi
     fi
 
     # A board that already holds incidents opens the demo on somebody else's
