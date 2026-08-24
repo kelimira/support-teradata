@@ -250,14 +250,34 @@ else
     && ok "the destructive transaction still raises a high finding" \
     || bad "beat 3 raised no high finding across the bus" "$(tail -5 "$WORK/via.log")"
 
-  # The claim the demo makes out loud: the bus changes nothing about the verdict.
-  d=$(grep -m1 "rows deleted" "$WORK/direct.log" | sed 's/^ *//')
-  v=$(grep -m1 "rows deleted" "$WORK/via.log" | sed 's/^ *//')
+  # The claim the demo makes out loud, and docs/DEMO.md in as many words: "the
+  # verdict is identical either way -- same finding, same id, byte for byte".
+  #
+  # COMPARED ON BEAT 3, and that is the whole point of this rewrite. It used to
+  # be `grep -m1 "rows deleted"`, and -m1 takes the FIRST match -- which is
+  # BEAT 2's below-threshold line, because beat 2 runs first. So a check named
+  # for the finding compared the line that is not the finding, and beat 3 could
+  # have produced a different id, a different share or no finding at all on one
+  # path with this still passing.
+  #
+  # The id is the strongest thing to compare because it is DERIVED FROM THE
+  # EVIDENCE: if any byte of the evidence differed between the paths, the id
+  # differs. That is the property the sentence is actually claiming.
+  finding_of() {
+    # The share headline and the id, both unique to beat 3. Empty if either is
+    # missing, so "no finding on this path" can never compare equal to itself.
+    local head id
+    head=$(grep -oE 'up to [0-9.]+% of a single relation' "$1" | tail -1)
+    id=$(grep -oE 'finding [0-9a-f]{16}' "$1" | tail -1)
+    [ -n "$head" ] && [ -n "$id" ] && printf '%s / %s' "$head" "$id"
+  }
+  d=$(finding_of "$WORK/direct.log")
+  v=$(finding_of "$WORK/via.log")
   if [ -n "$d" ] && [ "$d" = "$v" ]; then
-    ok "the verdict is identical either way"
+    ok "the verdict is identical either way — same finding, same id ($d)"
   else
-    bad "the verdict differs between the two paths" "direct: $d
-        bus:    $v"
+    bad "the finding differs between the two paths" "direct: ${d:-none}
+        bus:    ${v:-none}"
   fi
 fi
 
