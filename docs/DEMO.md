@@ -174,10 +174,14 @@ asking:
 
 **Beat 2.** Let it run, then:
 
-> *"Over three thousand rows just left that database — twelve hundred to a
-> retention purge, a two-thousand-row table truncated and reloaded, plus
-> continuous application traffic. Every one of those is a large deletion. None of
-> them is an incident."*
+> *"Thirteen hundred and eighty rows deleted, and a two-thousand-row table
+> truncated and reloaded, plus continuous application traffic. Every one of those
+> is a large deletion. None of them is an incident."*
+
+Give the two numbers separately rather than summing them. A TRUNCATE carries no
+row count in the replication stream, so Quell reports "1380 rows deleted, and 1
+relation truncated" and refuses to add the units — saying "over three thousand"
+out loud puts you one screen away from being contradicted by your own tool.
 
 **Do not say "nothing was raised".** A card lands on the board during this beat,
 marked `INFO` and `OPEN`, titled *"1380 rows deleted, and 1 relation truncated …

@@ -439,7 +439,7 @@ if [ "$benign_code" -eq 0 ]; then
   # loud, on screen, four lines above the runbook's correction.
   printf '\033[1;32m  No finding. Recorded, not raised.\033[0m\n'
   dim "
-  Over three thousand rows left that database — a retention purge, a table
+  1380 rows deleted and a 2,000-row table truncated — a retention purge, a table
   truncated and reloaded, a backfill, and continuous application traffic. Every
   one of them is a large deletion. None of them is an incident, and Quell said
   so."
