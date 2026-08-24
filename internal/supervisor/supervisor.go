@@ -68,8 +68,17 @@ type Event struct {
 	// Err is why the last run ended, or nil when a run ended cleanly.
 	Err error
 
-	// Ran is how long the source lasted before it stopped.
+	// Ran is how long the source STREAMED before it stopped -- measured from
+	// after the connection succeeded, so a slow failing connect reads as zero
+	// rather than as uptime. Its doc always said "how long the source lasted";
+	// it now measures that rather than the whole attempt.
 	Ran time.Duration
+
+	// Consecutive is the failure count driving the backoff, which resets when a
+	// run outlasts the wait before it. Attempt does not reset, so the two
+	// diverge -- and without this an operator watching "attempt 47" beside
+	// "reconnecting in 1s" cannot tell a working reset from a broken backoff.
+	Consecutive int
 
 	// Backoff is how long the supervisor is about to wait. Zero on the first
 	// attempt and on a clean end.
@@ -78,10 +87,16 @@ type Event struct {
 
 // Options configure a Supervisor.
 type Options struct {
-	// Backoff returns how long to wait before attempt n (1-based). A caller
-	// that wants jitter adds it here; a test that wants determinism returns a
+	// Backoff returns how long to wait after n CONSECUTIVE failures (1-based),
+	// which is not the attempt number: a run that outlasts its wait resets the
+	// consecutive count while the attempt count keeps climbing. A caller that
+	// wants jitter adds it here; a test that wants determinism returns a
 	// constant. Nil means DefaultBackoff.
-	Backoff func(attempt int) time.Duration
+	//
+	// The parameter was named `attempt` and documented as the attempt number
+	// until the reset landed, which silently changed what any custom curve was
+	// keyed on.
+	Backoff func(consecutive int) time.Duration
 
 	// Observe is called after every run ends, before the wait. Nil discards
 	// the events, which is allowed and is the thing #104 says must stop being
@@ -99,8 +114,8 @@ type Options struct {
 // A minute rather than longer because the cost of waiting is not just missed
 // detection: the slot holds write-ahead log for the whole outage, on the
 // customer's disk.
-func DefaultBackoff(attempt int) time.Duration {
-	d := time.Second << uint(min(attempt-1, 6))
+func DefaultBackoff(consecutive int) time.Duration {
+	d := time.Second << uint(min(consecutive-1, 6))
 	if d > time.Minute {
 		d = time.Minute
 	}
@@ -135,10 +150,20 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	// still be given up on rather than retried until the heat death.
 	//
 	// `consecutive` drives the BACKOFF, and a healthy run resets it. Without
-	// that, the wait only ever grows: measured over seven separate, well-spaced
-	// outages the sequence was 1s 2s 4s 8s 16s 32s 1m 1m 1m, so a database
-	// restarted weekly reaches a sixty-second reconnect delay after seven
-	// restarts -- and the slot holds write-ahead log for every second of it.
+	// that the wait only ever grows. DERIVED RATHER THAN MEASURED, because it
+	// is checkable: DefaultBackoff(1..9) is
+	//
+	//	1s 2s 4s 8s 16s 32s 1m 1m 1m
+	//
+	// so the SEVENTH consecutive failure reaches the one-minute cap and every
+	// one after it waits a minute. A database restarted weekly gets there in
+	// seven restarts, and the slot holds write-ahead log for every second of
+	// the wait.
+	//
+	// (An earlier version of this comment cited "seven outages" beside that
+	// nine-value list. Seven outages produce seven waits. The list is the
+	// function's output, not a measurement, and saying which it is makes the
+	// claim checkable instead of merely repeated.)
 	//
 	// WHAT COUNTS AS HEALTHY IS NOT A CONSTANT HERE, deliberately. The rule is
 	// that a run which outlasted the wait before it has earned the reset: the
@@ -156,9 +181,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	)
 	for {
 		attempt++
-		started := time.Now()
-		err := s.once(ctx)
-		ran := time.Since(started)
+		ran, err := s.once(ctx)
 
 		if ran > lastWait {
 			consecutive = 0
@@ -182,7 +205,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 		wait := s.opts.Backoff(consecutive)
 		lastWait = wait
-		s.observe(Event{Attempt: attempt, Err: err, Ran: ran, Backoff: wait})
+		s.observe(Event{Attempt: attempt, Consecutive: consecutive, Err: err, Ran: ran, Backoff: wait})
 
 		select {
 		case <-time.After(wait):
@@ -193,10 +216,27 @@ func (s *Supervisor) Run(ctx context.Context) error {
 }
 
 // once connects and runs one pipeline to completion or failure.
-func (s *Supervisor) once(ctx context.Context) error {
+// once connects and runs one pipeline to completion or failure, returning how
+// long it was STREAMING -- which is not how long the attempt took.
+//
+// THE DIFFERENCE IS THE WHOLE CORRECTNESS OF THE BACKOFF RESET. connect() is
+// inside the attempt and outside the stream, and a failing connect can take
+// seconds: a TCP blackhole, a DNS timeout, TLS to a hung middlebox, a primary
+// in crash recovery, a proxy that queues. Counting that as uptime meant the
+// SLOWER a server was at refusing you, the more completely the backoff was
+// disabled. Measured against a server that always refuses:
+//
+//	refuses in 0ms     waits 20ms 40ms 80ms 160ms   escalates
+//	refuses in 150ms   waits 20ms 20ms 20ms 20ms    pinned
+//
+// Same server, same error, nothing resembling health -- the only variable was
+// how slowly it said no. Exactly inverted from the intent, and a connection
+// storm against a database that is already struggling.
+func (s *Supervisor) once(ctx context.Context) (time.Duration, error) {
 	src, err := s.connect(ctx)
 	if err != nil {
-		return fmt.Errorf("connecting: %w", err)
+		// Never streamed. Zero, so no wait can be outlasted.
+		return 0, fmt.Errorf("connecting: %w", err)
 	}
 	// Closed on every path. A source left open holds the replication slot's
 	// connection, and the next attempt would compete with it for the slot --
@@ -204,6 +244,7 @@ func (s *Supervisor) once(ctx context.Context) error {
 	// recoverable outage into a permanent one.
 	defer src.Close()
 
+	streaming := time.Now()
 	if err := pipeline.New(src, s.led).Run(ctx); err != nil {
 		// THE SUPERVISOR'S CONTEXT DECIDES, not the shape of the error.
 		//
@@ -218,11 +259,11 @@ func (s *Supervisor) once(ctx context.Context) error {
 		// somebody else's cancellation, and for a live source it is an outage
 		// like any other.
 		if ctx.Err() != nil {
-			return nil
+			return time.Since(streaming), nil
 		}
-		return err
+		return time.Since(streaming), err
 	}
-	return nil
+	return time.Since(streaming), nil
 }
 
 func (s *Supervisor) observe(e Event) {

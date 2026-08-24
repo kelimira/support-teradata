@@ -439,13 +439,13 @@ func TestCancellingDuringTheBackoffStopsPromptly(t *testing.T) {
 
 // A DATABASE THAT RESTARTS WEEKLY MUST NOT REACH A SIXTY-SECOND RECONNECT.
 //
-// The backoff only ever grew. Measured over seven separate, well-spaced
-// outages — each one a stream that came up, ran fine, and was then killed:
+// The backoff only ever grew. DefaultBackoff(1..9) is
 //
 //	1s 2s 4s 8s 16s 32s 1m 1m 1m
 //
-// So a database restarted once a week reaches the cap after seven restarts, and
-// the replication slot holds write-ahead log for every second of the wait. The
+// so the seventh consecutive failure reaches the cap and every one after it
+// waits a minute — a database restarted once a week gets there in seven
+// restarts, with the replication slot holding write-ahead log throughout. The
 // attempt counter only incremented; Event.Ran was captured, printed, and never
 // used to decide anything.
 //
@@ -606,5 +606,106 @@ func TestARunThatDiesInsideItsWaitStillEscalates(t *testing.T) {
 				"a run that failed inside its own wait has not earned a reset — "+
 				"if it had, this would be a busy-loop against a dead database", waits, want)
 		}
+	}
+}
+
+// A SLOW REFUSAL IS NOT UPTIME.
+//
+// `once()` is connect-then-stream, and the reset compares against how long the
+// run lasted. When that measurement included CONNECT, a server that took a
+// while to say no read as a healthy run — so the slower and sicker the server,
+// the more completely the backoff was disabled. Measured on the first version:
+//
+//	refuses in 0ms     waits 20ms 40ms 80ms 160ms   escalates
+//	refuses in 150ms   waits 20ms 20ms 20ms 20ms    pinned
+//
+// Same server, same error every attempt, nothing resembling health. The only
+// variable was how slowly it refused. With DefaultBackoff that is a 1/second
+// connection storm against a database already in trouble, each retry costing it
+// a backend fork — and it is exactly inverted from what a backoff is for.
+func TestASlowRefusalIsNotCountedAsUptime(t *testing.T) {
+	for _, hold := range []time.Duration{0, 150 * time.Millisecond} {
+		var waits []time.Duration
+		connect := func(context.Context) (source.Source, error) {
+			// Connect latency, then failure. The stream never starts.
+			time.Sleep(hold)
+			return nil, errors.New("connection reset by peer")
+		}
+		s := supervisor.New(connect, ledger.NewMemory(), supervisor.Options{
+			Backoff:     func(n int) time.Duration { return time.Duration(1<<uint(min(n-1, 5))) * 20 * time.Millisecond },
+			Observe:     func(e supervisor.Event) { waits = append(waits, e.Backoff) },
+			MaxAttempts: 5,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_ = s.Run(ctx)
+		cancel()
+
+		want := []time.Duration{20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond, 160 * time.Millisecond}
+		if len(waits) < len(want) {
+			t.Fatalf("refusing after %v: only %d attempts, want at least %d", hold, len(waits), len(want))
+		}
+		for i, w := range want {
+			if waits[i] != w {
+				t.Fatalf("a server that refuses after %v did not escalate.\ngot  %v\nwant %v as the first four\n"+
+					"the time spent FAILING TO CONNECT is being counted as uptime, so the sicker "+
+					"the server the less the backoff backs off", hold, waits[:len(want)], want)
+			}
+		}
+	}
+}
+
+// THE THRESHOLD, NOT JUST ITS SIGN.
+//
+// The reset is "outlasted the wait before it" — an equality-anchored relation,
+// and the one thing the other tests do not pin. They feed 50x the wait and
+// 0.003x the wait, so ANY monotone predicate true at one end and false at the
+// other passes them: `ran > lastWait/2` and `ran > lastWait*2` both survived a
+// mutation run.
+//
+// These two runs straddle the boundary closely enough that only the documented
+// relation satisfies both.
+func TestTheResetHappensAtTheWaitAndNotNearIt(t *testing.T) {
+	// 250ms rather than 100ms so the straddle has real margin. At 100ms the
+	// 0.7x run sits 30ms under its wait, and 30ms of scheduler delay on a
+	// loaded machine flips the comparison — which is the shape of failure that
+	// passes locally and reds in CI. At 250ms it takes 75ms.
+	const wait = 250 * time.Millisecond
+
+	run := func(t *testing.T, ratio float64) []time.Duration {
+		t.Helper()
+		var waits []time.Duration
+		connect := func(context.Context) (source.Source, error) {
+			src := fixture.New("sup", envelopes(t, "sup", 1, 2))
+			return &lingering{
+				Source: src,
+				after:  time.Duration(float64(wait) * ratio),
+				err:    errors.New("receive message failed: unexpected EOF"),
+			}, nil
+		}
+		s := supervisor.New(connect, ledger.NewMemory(), supervisor.Options{
+			Backoff:     func(n int) time.Duration { return time.Duration(1<<uint(min(n-1, 4))) * wait },
+			Observe:     func(e supervisor.Event) { waits = append(waits, e.Backoff) },
+			MaxAttempts: 4,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		_ = s.Run(ctx)
+		return waits
+	}
+
+	// 0.7x the wait: inside it, so no reset — the backoff must climb. A
+	// predicate keyed on lastWait/2 would reset here and pin it.
+	if w := run(t, 0.7); len(w) < 3 || w[1] != 2*wait || w[2] != 4*wait {
+		t.Errorf("a run at 0.7x its wait reset the backoff.\ngot %v\nwant it to climb %v %v %v\n"+
+			"the reset fires below the wait, so a run that never outlasted it is treated as healthy",
+			w, wait, 2*wait, 4*wait)
+	}
+
+	// 1.5x the wait: outlasted it, so every backoff stays at the first step. A
+	// predicate keyed on lastWait*2 would fail to reset and climb instead.
+	if w := run(t, 1.5); len(w) < 3 || w[1] != wait || w[2] != wait {
+		t.Errorf("a run at 1.5x its wait did not reset the backoff.\ngot %v\nwant every step at %v\n"+
+			"the reset fires above the wait, so a run that outlasted it is treated as unhealthy",
+			w, wait)
 	}
 }
