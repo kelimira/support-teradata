@@ -172,9 +172,16 @@ else
   curl -fsS "$UI/signals/incident/$hi" > "$WORK/signals.json" 2>/dev/null
   sig=$(cat "$WORK/signals.json" 2>/dev/null)
 
-  printf '%s' "$sig" | grep -q "delete-then-refill" \
-    && ok "Signals shows delete-then-refill, the sentence the runbook has Greg say" \
-    || bad "the runbook promises a rejected delete-then-refill signal the demo did not produce" \
+  # REJECTED, not merely present. The runbook's sentence is "delete-then-refill
+  # was checked and REJECTED", and this asserted only that the name appeared.
+  #
+  # That gap is reachable: on multi-relation destruction one relation can be
+  # refilled while another is not, so a HIGH incident can carry a MATCHED
+  # delete-then-refill — and the check passed on exactly that, tested by
+  # doctoring the signal. The verdict is the half the sentence is about.
+  printf '%s' "$sig" | grep -q "delete-then-refill: not matched" \
+    && ok "Signals shows delete-then-refill REJECTED, the sentence the runbook has Greg say" \
+    || bad "the runbook promises a REJECTED delete-then-refill the demo did not produce" \
            "$(printf '%s' "$sig" | head -c 200)"
 
   # THE REASON, NOT THE VERDICT'S NAME.
@@ -189,9 +196,16 @@ else
   # a ratio of 0.00, too low to account for the removal" -- so the claim is true
   # about the RECORD and false about that SCREEN. This checks the record, which
   # is the half we own, and the talk track no longer points at the screen.
-  printf '%s' "$sig" | grep -qE "replaced at a ratio of|quantisation describes a job" \
-    && ok "and the record carries WHY it was rejected, not just the verdict" \
-    || bad "a discriminator is recorded without its reasoning"
+  # THAT discriminator's own reason, not any discriminator's.
+  #
+  # This was an OR across both discriminators, so batch-quantisation's reasoning
+  # satisfied a check about delete-then-refill's. Tolerance is what made it
+  # vacuous: an incident carrying a MATCHED refill and a recorded quantisation
+  # passed both this and the check above, while the runbook's sentence was false
+  # about it.
+  printf '%s' "$sig" | grep -q "replaced at a ratio of" \
+    && ok "and the record carries WHY that one was rejected, not just the verdict" \
+    || bad "delete-then-refill is recorded without the ratio that decided it"
 
   # Beat 3's closing line: "that last line is the recovery point."
   python3 -c "
