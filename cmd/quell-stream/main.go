@@ -307,9 +307,8 @@ type idleSource struct {
 	idle   time.Duration
 	cancel context.CancelFunc
 
-	mu    sync.Mutex
-	idled bool
-	done  chan struct{}
+	mu   sync.Mutex
+	done chan struct{}
 }
 
 // A BUILD FAILURE, not a check.
@@ -337,12 +336,6 @@ func (s *idleSource) wait(cancel context.CancelFunc) {
 	if done != nil {
 		<-done
 	}
-}
-
-func (s *idleSource) stoppedOnIdle() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.idled
 }
 
 // Acknowledge forwards to the source underneath, which is what advances the
@@ -389,11 +382,7 @@ func (s *idleSource) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <
 			case <-timer.C:
 				// Quiet long enough. Cancelling stops the transport too, so the
 				// connection is not left waiting on a server that has nothing
-				// to say. Recorded, because the cancellation it causes is
-				// otherwise indistinguishable from a real failure.
-				s.mu.Lock()
-				s.idled = true
-				s.mu.Unlock()
+				// to say.
 				s.cancel()
 				return
 

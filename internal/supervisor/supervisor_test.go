@@ -436,3 +436,175 @@ func TestCancellingDuringTheBackoffStopsPromptly(t *testing.T) {
 			"the whole backoff — up to a minute at the default cap", took)
 	}
 }
+
+// A DATABASE THAT RESTARTS WEEKLY MUST NOT REACH A SIXTY-SECOND RECONNECT.
+//
+// The backoff only ever grew. Measured over seven separate, well-spaced
+// outages — each one a stream that came up, ran fine, and was then killed:
+//
+//	1s 2s 4s 8s 16s 32s 1m 1m 1m
+//
+// So a database restarted once a week reaches the cap after seven restarts, and
+// the replication slot holds write-ahead log for every second of the wait. The
+// attempt counter only incremented; Event.Ran was captured, printed, and never
+// used to decide anything.
+//
+// The rule is that a run which outlasted the wait before it resets the backoff.
+// No threshold: the backoff is the supervisor's own estimate of how long until
+// retrying is worthwhile, so outliving it is evidence that supersedes the
+// failure.
+func TestAHealthyRunResetsTheBackoff(t *testing.T) {
+	led := ledger.NewMemory()
+	boom := errors.New("receive message failed: unexpected EOF")
+
+	// Each attempt runs for 50ms and then dies — comfortably longer than the
+	// 1ms backoff below, so every run has earned a reset.
+	connect := func(ctx context.Context) (source.Source, error) {
+		src := fixture.New("sup", envelopes(t, "sup", 1, 2))
+		return &lingering{Source: src, after: 50 * time.Millisecond, err: boom}, nil
+	}
+
+	var waits []time.Duration
+	s := supervisor.New(connect, led, supervisor.Options{
+		// The real curve, scaled down so the test is fast: it grows with the
+		// consecutive count and would climb without the reset.
+		Backoff:     func(n int) time.Duration { return time.Duration(1<<uint(min(n-1, 6))) * time.Millisecond },
+		Observe:     func(e supervisor.Event) { waits = append(waits, e.Backoff) },
+		MaxAttempts: 7,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = s.Run(ctx)
+
+	if len(waits) < 6 {
+		t.Fatalf("only %d attempts observed, want at least 6", len(waits))
+	}
+	// Every run outlived its wait, so every backoff should be the first step.
+	for i, w := range waits[:len(waits)-1] {
+		if w != time.Millisecond {
+			t.Errorf("attempt %d backed off %v, want %v: a run that outlasted its wait "+
+				"did not reset the backoff, so a database that restarts periodically "+
+				"climbs to the cap and stays there\nall waits: %v",
+				i+1, w, time.Millisecond, waits)
+		}
+	}
+}
+
+// And the reset does NOT make a down database retry for ever: MaxAttempts
+// counts total attempts, not consecutive ones. A flapping database must still
+// be given up on by a command that has to finish.
+func TestTheResetDoesNotDefeatTheAttemptLimit(t *testing.T) {
+	led := ledger.NewMemory()
+	boom := errors.New("connection refused")
+
+	attempts := 0
+	connect := func(ctx context.Context) (source.Source, error) {
+		attempts++
+		src := fixture.New("sup", envelopes(t, "sup", 1, 2))
+		return &lingering{Source: src, after: 30 * time.Millisecond, err: boom}, nil
+	}
+
+	s := supervisor.New(connect, led, supervisor.Options{
+		Backoff:     func(int) time.Duration { return time.Millisecond },
+		MaxAttempts: 4,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := s.Run(ctx); err == nil {
+		t.Fatal("a database that never stayed up was reported as a success")
+	}
+	if attempts != 4 {
+		t.Errorf("attempted %d time(s), want 4: every run resets the backoff, and the "+
+			"attempt LIMIT must count total attempts rather than consecutive ones or a "+
+			"flapping database is retried for ever", attempts)
+	}
+}
+
+// lingering runs for a while and then fails — a stream that came up, worked,
+// and was killed. `failing` fails after N envelopes, which is too fast to
+// outlast any wait.
+type lingering struct {
+	source.Source
+	after time.Duration
+	err   error
+}
+
+func (l *lingering) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-chan error) {
+	in, _ := l.Source.Envelopes(ctx)
+	out := make(chan evidence.Envelope)
+	errs := make(chan error, 1)
+	go func() {
+		defer close(out)
+		defer close(errs)
+		deadline := time.After(l.after)
+		for {
+			select {
+			case env, ok := <-in:
+				if !ok {
+					<-deadline
+					errs <- l.err
+					return
+				}
+				select {
+				case out <- env:
+				case <-ctx.Done():
+					return
+				}
+			case <-deadline:
+				errs <- l.err
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, errs
+}
+
+// AND A RUN THAT DIES FAST MUST STILL ESCALATE.
+//
+// The reset is a comparison, and a test that only ever feeds it healthy runs
+// cannot tell the comparison from `if true`. Proven: replacing the condition
+// with an unconditional reset passed everything above.
+//
+// A database that is genuinely down fails immediately — far inside its wait —
+// so nothing has superseded the failure and the backoff must grow. This is the
+// half that makes the backoff a backoff.
+func TestARunThatDiesInsideItsWaitStillEscalates(t *testing.T) {
+	led := ledger.NewMemory()
+	boom := errors.New("connection refused")
+
+	connect := func(context.Context) (source.Source, error) {
+		// Fails on the first envelope: microseconds, far inside any wait below.
+		src := fixture.New("sup", envelopes(t, "sup", 1, 4))
+		return &failing{Source: src, after: 1, err: boom}, nil
+	}
+
+	var waits []time.Duration
+	s := supervisor.New(connect, led, supervisor.Options{
+		// 20ms floor so a fast failure is unambiguously shorter than the wait,
+		// with margin for a loaded machine.
+		Backoff:     func(n int) time.Duration { return time.Duration(1<<uint(min(n-1, 4))) * 20 * time.Millisecond },
+		Observe:     func(e supervisor.Event) { waits = append(waits, e.Backoff) },
+		MaxAttempts: 5,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = s.Run(ctx)
+
+	if len(waits) < 4 {
+		t.Fatalf("only %d attempts observed, want at least 4: %v", len(waits), waits)
+	}
+	want := []time.Duration{20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond, 160 * time.Millisecond}
+	for i, w := range want {
+		if waits[i] != w {
+			t.Fatalf("backoff did not escalate on a database that is down.\n"+
+				"got  %v\nwant %v as the first four\n"+
+				"a run that failed inside its own wait has not earned a reset — "+
+				"if it had, this would be a busy-loop against a dead database", waits, want)
+		}
+	}
+}

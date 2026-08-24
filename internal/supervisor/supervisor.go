@@ -128,10 +128,42 @@ func New(connect Connect, led ledger.Ledger, opts Options) *Supervisor {
 // "stop", and reporting that as a failure would make an orderly shutdown
 // indistinguishable from the outage this package exists to survive.
 func (s *Supervisor) Run(ctx context.Context) error {
-	for attempt := 1; ; attempt++ {
+	// TWO COUNTERS, because they answer two different questions.
+	//
+	// `attempt` is how many times we have tried, and it never resets: a command
+	// with MaxAttempts has to finish, and a database that flaps forever must
+	// still be given up on rather than retried until the heat death.
+	//
+	// `consecutive` drives the BACKOFF, and a healthy run resets it. Without
+	// that, the wait only ever grows: measured over seven separate, well-spaced
+	// outages the sequence was 1s 2s 4s 8s 16s 32s 1m 1m 1m, so a database
+	// restarted weekly reaches a sixty-second reconnect delay after seven
+	// restarts -- and the slot holds write-ahead log for every second of it.
+	//
+	// WHAT COUNTS AS HEALTHY IS NOT A CONSTANT HERE, deliberately. The rule is
+	// that a run which outlasted the wait before it has earned the reset: the
+	// backoff is this system's own estimate of how long until trying again is
+	// worthwhile, so a stream that then stayed up longer than that estimate has
+	// superseded the failure with evidence. It scales by itself -- at a
+	// one-second backoff a second of uptime is enough, at a minute it takes a
+	// minute -- which is right, because the longer it has been broken the more
+	// uptime should be needed to earn the trust back. Picking a threshold
+	// instead would have been a number to argue about forever.
+	var (
+		attempt     int
+		consecutive int
+		lastWait    time.Duration
+	)
+	for {
+		attempt++
 		started := time.Now()
 		err := s.once(ctx)
 		ran := time.Since(started)
+
+		if ran > lastWait {
+			consecutive = 0
+		}
+		consecutive++
 
 		if ctx.Err() != nil {
 			return nil
@@ -148,7 +180,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			return fmt.Errorf("supervisor gave up after %d attempt(s): %w", attempt, err)
 		}
 
-		wait := s.opts.Backoff(attempt)
+		wait := s.opts.Backoff(consecutive)
+		lastWait = wait
 		s.observe(Event{Attempt: attempt, Err: err, Ran: ran, Backoff: wait})
 
 		select {
