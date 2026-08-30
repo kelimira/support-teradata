@@ -41,6 +41,8 @@ func main() {
 		"proportion of a relation at or above which destruction is reported")
 	ledgerPath := flag.String("ledger", "",
 		"append accepted evidence to a durable ledger at this path, and judge what it holds")
+	limitsPath := flag.String("limits", "",
+		"JSON object of {\"schema.table\": max rows removed per window} the customer declared; needs no table size and no learning period")
 	counted := flag.Bool("sizes-counted", false,
 		"the sizes given to -sizes are exact counts, not estimates; without this a below-threshold all-clear is reported as undecidable")
 	flag.Parse()
@@ -80,7 +82,7 @@ func main() {
 	}
 
 	finding := rules.EvaluateWithEnrichment(f, collapses,
-		rules.Config{ProportionThreshold: *threshold, SizesAreCounts: *counted}).
+		rules.Config{ProportionThreshold: *threshold, SizesAreCounts: *counted, Limits: readLimits(*limitsPath)}).
 		WithObserved(envelopes).
 		WithIdentity(*source)
 
@@ -113,6 +115,33 @@ func main() {
 // readSizes loads a table-size map, refusing an unreadable one rather than
 // proceeding with no denominator. Silently continuing would turn every
 // proportion into "unknown" and look like a property of the data.
+// readLimits reads the customer's declared ceilings. Same file shape as -sizes and
+// a different meaning: a size is a denominator we sampled, a limit is a number the
+// customer chose. They are kept apart so that neither file can be passed as the
+// other and quietly produce a verdict about the wrong thing.
+func readLimits(path string) map[string]int {
+	if path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		fail("reading declared limits: %v", err)
+	}
+	var out map[string]int
+	if err := json.Unmarshal(b, &out); err != nil {
+		fail("declared limits in %s: %v", path, err)
+	}
+	if len(out) == 0 {
+		fail("declared limits in %s are empty; a file that declares no limit is worse than none, because it looks like one", path)
+	}
+	for rel, n := range out {
+		if n < 0 {
+			fail("declared limit for %s is %d; a limit is a count of rows and cannot be negative", rel, n)
+		}
+	}
+	return out
+}
+
 func readSizes(path string) map[string]int {
 	if path == "" {
 		return nil

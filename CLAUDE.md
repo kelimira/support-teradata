@@ -16,6 +16,36 @@ a record; only some get a finding. That distinction is load-bearing — the reco
 boundary must exist whether or not detection fires, because the boundary is what
 the recovery side consumes.
 
+## What we owe Elastio, and what we do not
+
+Quell is **design work with a reference implementation that proves it**. Elastio's
+product team productizes it. That boundary decides what "done" means for every
+piece of work here:
+
+- **The design must be complete enough to build from** — interfaces, contracts, the
+  correlation model, what a signal carries, where logic lives. Specify it even where
+  we do not implement it.
+- **The implementation must be complete enough to prove the design works** — and no
+  more. One detector that demonstrably discriminates beats nine that are asserted.
+- **Scaling, hardening, throughput, HA and operational polish are theirs.** Do not
+  spend a day on something whose only argument is "a product would need it".
+
+**Budget the caveats.** Greg is the product owner, not an engineer, and every
+technical caveat costs him some confidence in the idea. A review that is correct
+comment-by-comment can still be wrong in aggregate: twelve true qualifications read
+as "this design is shaky", which is neither the message nor accurate. Raise what
+changes a decision; let the rest live in our own documents. **The questions we put in
+front of him should be product questions — positioning, scope, what a customer will
+tolerate — not implementation ones.** If a finding only matters to whoever writes the
+code, write it down here and do not spend his attention on it.
+
+The failure mode runs both ways, and both are easy. Cutting a *design* requirement
+because our MVP will not implement it hands them an incomplete spec — this happened
+on 2026-08-28, when FR-5 (correlation and scoring) was dropped from the requirements
+because one detector composes with nothing. Building a *product* feature because the
+design mentions it spends time on work they will redo. When the two pull apart:
+**specify fully, implement minimally.**
+
 ## Why this scope and not a broader one
 
 | Evidence | Source |

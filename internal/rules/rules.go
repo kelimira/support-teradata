@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/kelimira/quell/internal/enrich"
 	"github.com/kelimira/quell/internal/evidence"
@@ -81,8 +82,18 @@ type Check struct {
 	Reason  string `json:"reason,omitempty"`
 
 	// Suppresses is true when this discriminator explains the destruction.
-	Suppresses bool   `json:"suppresses"`
-	Detail     string `json:"detail,omitempty"`
+	Suppresses bool `json:"suppresses"`
+
+	// Raises is true when this check is the reason there IS a finding rather
+	// than a reason there is not.
+	//
+	// Every other check here explains destruction away. A declared limit does
+	// the opposite, and without this it rendered in a suppressor's vocabulary:
+	// a relation that removed 8000 rows against a limit of 500 printed as "not
+	// matched", which reads as the breach not having happened. That is the one
+	// line an operator most needs to be unambiguous.
+	Raises bool   `json:"raises,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 // RulesetVersion and FeatureVersion identify what produced a verdict.
@@ -331,6 +342,104 @@ func unexplainedShare(d features.RelationDestruction) float64 {
 	return share
 }
 
+// storedRemoved is the destruction a declared limit is judged on: rows removed
+// that this same window did not create. It is unexplainedShare's numerator, kept
+// as a count because a limit is a count and needs no denominator.
+func storedRemoved(d features.RelationDestruction) int {
+	if n := d.RowsDeleted - d.RowsChurned; n > 0 {
+		return n
+	}
+	return 0
+}
+
+// limitBreach is one relation that removed more than the customer said it would.
+type limitBreach struct {
+	Relation string
+	Removed  int
+	Limit    int
+}
+
+// crossedLimits reports the relations that exceeded a limit declared for them.
+//
+// Only relations that were NOT repopulated are judged. A reload removes and
+// replaces, and this file has already paid once for a verdict that took its
+// severity from a relation it had just finished explaining.
+//
+// A truncate is skipped rather than judged: it carries no row count, so there is
+// nothing to compare against a row limit. declaredLimitCheck says so out loud
+// instead of letting the silence read as a limit that held.
+//
+// f.Destroyed is built from a sorted relation list, so the result is stable and
+// a finding derived from it replays byte for byte.
+func crossedLimits(f features.Set, limits map[string]int) []limitBreach {
+	if len(limits) == 0 {
+		return nil
+	}
+	var out []limitBreach
+	for _, d := range f.Destroyed {
+		if d.Refilled || d.Truncated {
+			continue
+		}
+		lim, ok := limits[d.Relation]
+		if !ok {
+			continue
+		}
+		if n := storedRemoved(d); n > lim {
+			out = append(out, limitBreach{Relation: d.Relation, Removed: n, Limit: lim})
+		}
+	}
+	return out
+}
+
+// describeBreaches renders breaches for a finding's explanation.
+func describeBreaches(bs []limitBreach) string {
+	parts := make([]string, 0, len(bs))
+	for _, b := range bs {
+		parts = append(parts, fmt.Sprintf("%s removed %d against a declared limit of %d", b.Relation, b.Removed, b.Limit))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// declaredLimitCheck is the customer-declared discriminator: they state the most
+// they expect a relation to lose, and crossing it is a finding no denominator is
+// needed to reach.
+//
+// It never suppresses. Applied is false when no declared limit could be brought
+// to bear at all, because a limit nobody configured is not a limit that passed.
+func declaredLimitCheck(f features.Set, limits map[string]int) Check {
+	c := Check{Name: "declared-limit"}
+
+	judged, truncated := 0, 0
+	for _, d := range f.Destroyed {
+		if d.Refilled {
+			continue
+		}
+		if _, ok := limits[d.Relation]; !ok {
+			continue
+		}
+		if d.Truncated {
+			truncated++
+			continue
+		}
+		judged++
+	}
+
+	switch breaches := crossedLimits(f, limits); {
+	case judged == 0 && truncated == 0:
+		c.Reason = "no declared limit covers any relation destroyed in this window"
+	case judged == 0:
+		c.Reason = fmt.Sprintf("%d relation(s) with a declared limit were truncated, and a truncate carries no row count to compare against one", truncated)
+	case len(breaches) == 0:
+		c.Applied = true
+		c.Detail = fmt.Sprintf("%d relation(s) stayed within the limit declared for them", judged)
+	default:
+		c.Applied = true
+		c.Raises = true
+		c.Detail = describeBreaches(breaches)
+	}
+	return c
+}
+
 // truncatedRelations counts distinct relations truncated, not truncate calls.
 func truncatedRelations(f features.Set) int {
 	n := 0
@@ -419,7 +528,7 @@ func (f Finding) SuppressedBy() []string {
 	return out
 }
 
-// Config holds the one tunable value.
+// Config holds the tunable values.
 //
 // ProportionThreshold is FITTED TO THE AUTHORED CORPUS and that is a real
 // limitation rather than a caveat.
@@ -483,6 +592,24 @@ type Config struct {
 	// deliberately deferred until noise shows the blunt version is too blunt.
 	// See issue #103.
 	SizesAreCounts bool
+
+	// Limits is the customer's own ceiling per relation, as "schema.table" to
+	// the most rows they expect to see removed from it in one analysis window.
+	//
+	// It exists because proportion needs a denominator the stream cannot supply.
+	// Measured across twenty captures of real traffic, proportion was not
+	// computable on a single one of them without a catalog read. A declared
+	// limit needs no denominator at all, because the customer supplied the
+	// number -- so it decides a relation Quell has never sized, on the first
+	// day, with no learning period in front of it.
+	//
+	// A limit RAISES and never suppresses. One relation sitting inside its limit
+	// is not evidence that a relation without one is fine, and a limit that was
+	// never configured is not a limit that held.
+	//
+	// The unit is the window, not the transaction. A per-transaction ceiling is
+	// the one an attacker steps under by splitting the delete.
+	Limits map[string]int
 }
 
 // DefaultConfig is the fitted starting point. See Config.
@@ -566,7 +693,7 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 
 	// Discriminators run and record FIRST, before any threshold, so that a
 	// suppressed finding carries the same explanation whatever its size.
-	out.Checks = []Check{refillCheck(f), quantisationNote(f)}
+	out.Checks = []Check{refillCheck(f), quantisationNote(f), declaredLimitCheck(f, cfg.Limits)}
 
 	// Suppression requires that EVERY destroyed relation was explained. A
 	// window-level average or boolean cannot say which relations were, and a
@@ -593,6 +720,25 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	// on its own — it needs a table size, which is a catalog read. Measured on
 	// twenty captures of real traffic: not computable on any of them without
 	// enrichment. So its absence is a first-class outcome, never a zero.
+	// A declared limit decides the window on its own, and decides it WITHOUT a
+	// denominator: the customer supplied the number, so no table size is needed
+	// and no learning window precedes it. This is the branch that reaches a
+	// verdict on a relation Quell has never sized -- which, measured, is most of
+	// them.
+	//
+	// It sits after suppression on purpose. A reload that removes and replaces
+	// destroyed nothing, whatever its size, and a limit should not overrule a
+	// discriminator that explained the window.
+	if breaches := crossedLimits(f, cfg.Limits); len(breaches) > 0 {
+		out.Verdict = VerdictFinding
+		out.Severity = SeverityHigh
+		if partial {
+			out.Severity = SeverityMedium
+		}
+		out.Explanation = fmt.Sprintf("%s, and %s%s", out.Destruction(), describeBreaches(breaches), out.gapSuffix())
+		return out
+	}
+
 	if !f.ProportionKnown {
 		out.Verdict = VerdictUndecidable
 		out.Explanation = fmt.Sprintf("%s, but %.0f%% of the destroyed relations had no known size, so the proportion of each table removed is unknown",

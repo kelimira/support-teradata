@@ -110,6 +110,7 @@ type finding struct {
 		Name       string `json:"name"`
 		Applied    bool   `json:"applied"`
 		Suppresses bool   `json:"suppresses"`
+		Raises     bool   `json:"raises,omitempty"`
 		Reason     string `json:"reason"`
 		Detail     string `json:"detail"`
 	} `json:"benign_patterns_checked"`
@@ -358,6 +359,8 @@ func convert(f finding) (*incident, []signal) {
 			state = "not applicable"
 		case c.Suppresses:
 			state = "MATCHED"
+		case c.Raises:
+			state = "EXCEEDED"
 		}
 		reason := c.Detail
 		if c.Reason != "" {

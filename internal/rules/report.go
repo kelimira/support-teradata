@@ -84,6 +84,8 @@ func Report(f Finding) string {
 		switch {
 		case c.Suppresses:
 			mark = "MATCHED"
+		case c.Raises:
+			mark = "EXCEEDED"
 		case !c.Applied:
 			mark = "not applicable"
 		}

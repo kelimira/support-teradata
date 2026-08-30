@@ -80,6 +80,39 @@ their stated reasons, and that a refusal leaves stdout empty. The file also stat
 what it does **not** pin, and why, because a coverage figure invites the reader to
 assume the largest possible scope.
 
+### 6.7.1 The declared limit
+
+Proportion needs a denominator the stream cannot supply. Measured across twenty
+captures of real traffic, it was not computable on a single one of them without a
+catalog read — so on a relation nobody sized, the honest verdict is *undecidable*,
+and that is most relations.
+
+A limit the customer declares needs no denominator, because they supplied the
+number. `Config.Limits` maps `schema.table` to the most rows they expect to see
+removed from it **in one analysis window**, and crossing it is a finding on a
+relation Quell has never sized, on the first day, with nothing learned first.
+
+Four properties, each of which cost something to get right:
+
+- **It raises; it never suppresses.** One relation inside its limit is not evidence
+  that a relation without one is fine.
+- **It judges only relations that were not repopulated.** A reload removes and
+  replaces. This file has already paid once for a verdict that took its severity
+  from a relation it had just finished explaining.
+- **It subtracts churn.** Rows created and destroyed in the same window were never
+  stored data and cannot spend a limit meant to protect stored data.
+- **It cannot bound a truncate**, which carries no row count. The check reports
+  that rather than staying silent, because a limit nobody could apply is not a
+  limit that held.
+
+The window, not the transaction, is the unit. A per-transaction ceiling is the one
+an attacker steps under by splitting the delete.
+
+`Check.Raises` exists for this discriminator alone. Every other check explains
+destruction away, so the report's vocabulary was a suppressor's — and a relation
+that removed 8000 rows against a limit of 500 rendered as "not matched", which
+reads as the breach not having happened.
+
 ### 6.8 M2's exit gate, measured
 
 The rule stage exists (`internal/rules`) and grades itself against the whole
