@@ -125,6 +125,41 @@ today (§12.5).*
     Proportion 100% (size known). Refill by count 0.00, by identity 0.00.
     Keys contiguous 1-4902. Not matched to any declared job.
 
+### 12.3.0 The shape the platform consumes
+
+`internal/signal` translates a finding into the shape Elastio's scoring layer
+takes (SAD 5.3): `detector_id`, `severity`, `confidence`, `correlation_key`,
+`commit_time`, `event_ref`, and the discriminators as evidence. `quell -signal
+<file>` writes it beside the report.
+
+It is a translation and nothing more. No score, no decay, no threshold, no
+incident — those are the layer this feeds, and building them here would be
+building their product rather than handing them ours. With one detector a
+composite over a single signal *is* the signal.
+
+Four choices worth stating, because each is a place the translation could have
+lied:
+
+- **Silence produces no signal, and no file.** A detector emitting nothing for a
+  quiet window is their contract. A file that always has content would make "no
+  signal" indistinguishable from "the run did not happen".
+- **Undecidable produces an INFO signal, not silence.** "Destruction happened and
+  we could not judge its scale" is not nothing, and on a monitor the difference
+  between those two is the whole product.
+- **Confidence is derived, never asserted.** It is the share of the destruction we
+  could judge: the proportion coverage the verdict rests on, or 1 where a declared
+  limit decided it, because the customer supplied that number and nothing was
+  estimated.
+- **The evidence survives whole.** A composite flattens the checks into one
+  weight, and the three states a check distinguishes — matched, did not match,
+  could not run — collapse together. Passing them through means the platform can
+  still tell "we checked and it was not a reload" from "we could not check".
+
+We never emit LOW or CRITICAL. CRITICAL because one capability cannot justify the
+top of a five-rung ladder shared with detectors we do not have; LOW because
+nothing we produce sits between "could not judge" and "a discriminator matched
+only partially".
+
 ### 12.3.1 The discriminators become attributes, not vetoes
 
 This looks like discarding the discriminator work. It is the opposite: the same

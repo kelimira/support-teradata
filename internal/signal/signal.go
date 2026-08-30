@@ -1,0 +1,148 @@
+// Package signal translates a Quell finding into the shape Elastio's platform
+// consumes.
+//
+// Their architecture (SAD 5.3) has detectors emit weighted signals and a scoring
+// layer combine them into incidents. We emit a finding directly, because with one
+// detector there is nothing to combine — the arithmetic of a composite over a
+// single signal is the signal. This package is the seam between the two, and it
+// exists now rather than later because a contract is cheap to define and
+// expensive to retrofit once anything consumes the other shape.
+//
+// It is a translation and nothing more. No score, no decay, no threshold, no
+// incident: those are the layer this feeds, and building them here would be
+// building their product rather than handing them ours.
+package signal
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/kelimira/quell/internal/rules"
+)
+
+// DetectorID names the detector a signal came from. Quell ships one.
+const DetectorID = "quell.bulk_deletion"
+
+// Signal is one detector's weighted observation about one correlation key.
+//
+// Field names follow SAD 5.3 so the platform can consume this without a mapping
+// layer of its own.
+type Signal struct {
+	DetectorID string `json:"detector_id"`
+
+	// Severity uses the platform's ladder, not ours. Ours has three values and
+	// theirs has five; the two we never emit are the two a single-capability
+	// detector has no honest basis for.
+	Severity string `json:"severity"`
+
+	// Confidence is how much of the destruction we could actually judge. It is
+	// not a model's belief, because there is no model.
+	//
+	// Where a declared limit decided the window it is 1: the customer supplied
+	// the number and nothing was estimated. Otherwise it is the share of
+	// destroyed relations whose size was known — which is exactly what a
+	// proportion rests on, so a proportion computed over half the relations
+	// arrives saying so rather than arriving as a bare number.
+	Confidence float64 `json:"confidence"`
+
+	// CorrelationKey groups signals the platform should score together.
+	//
+	// SAD 8.5 keys on account and database where attribution resolved, and on
+	// database and relation otherwise. Attribution never resolves here — the
+	// actor is not in the replication stream and we do not guess — so this is
+	// always the second form, widened to the relation SET because our unit is a
+	// window that can span several.
+	CorrelationKey string `json:"correlation_key"`
+
+	// CommitTime is the source's own commit time for the first destructive
+	// transaction, never a processing timestamp. A signal that carried the time
+	// we noticed would make detection latency unmeasurable, which is SAD QG-3.
+	CommitTime string `json:"commit_time,omitempty"`
+
+	// EventRef points back at the finding, which points at the ledger. It is
+	// derived from the evidence, so replaying the same window produces the same
+	// reference.
+	EventRef string `json:"event_ref"`
+
+	// Evidence is the discriminators, carried whole.
+	//
+	// A composite score flattens these into one number, and the three states a
+	// check distinguishes — it matched, it did not match, it could not run —
+	// collapse into the same weight. Passing them through means the platform can
+	// still tell "we checked and it was not a reload" from "we could not check".
+	Evidence []rules.Check `json:"evidence"`
+
+	Explanation string `json:"explanation"`
+}
+
+// FromFinding translates a finding, or reports that this verdict says nothing a
+// scoring layer should weigh.
+//
+// Emitted for a finding, and for an undecidable verdict at the platform's lowest
+// weight: "destruction happened and we could not judge its scale" is not silence,
+// and on a monitor the difference between those two is the whole product. The
+// remaining verdicts — nothing destroyed, explained by a discriminator, below the
+// reporting threshold — are silence, and silence is not a signal.
+func FromFinding(f rules.Finding) (Signal, bool) {
+	sev, ok := severity(f)
+	if !ok {
+		return Signal{}, false
+	}
+	s := Signal{
+		DetectorID:     DetectorID,
+		Severity:       sev,
+		Confidence:     confidence(f),
+		CorrelationKey: correlationKey(f),
+		EventRef:       f.FindingID,
+		Evidence:       f.Checks,
+		Explanation:    f.Explanation,
+	}
+	if f.Observed != nil && f.Observed.FirstDestructive != nil {
+		s.CommitTime = f.Observed.FirstDestructive.CommitTime
+	}
+	return s, true
+}
+
+// severity maps our ladder onto theirs.
+//
+// We never emit LOW or CRITICAL. CRITICAL because one capability cannot justify
+// the top of a five-rung ladder shared with detectors we do not have, and LOW
+// because nothing we produce sits between "could not judge" and "a discriminator
+// matched only partially".
+func severity(f rules.Finding) (string, bool) {
+	switch {
+	case f.Verdict == rules.VerdictFinding && f.Severity == rules.SeverityHigh:
+		return "HIGH", true
+	case f.Verdict == rules.VerdictFinding:
+		return "MEDIUM", true
+	case f.Verdict == rules.VerdictUndecidable:
+		return "INFO", true
+	default:
+		return "", false
+	}
+}
+
+// confidence is the share of the destruction we could judge. See Signal.
+func confidence(f rules.Finding) float64 {
+	for _, c := range f.Checks {
+		if c.Raises {
+			// A declared limit needs no denominator: the customer supplied the
+			// number, so nothing here is an estimate.
+			return 1
+		}
+	}
+	if !f.ProportionKnown {
+		return 0
+	}
+	return f.ProportionCoverage
+}
+
+// correlationKey is source and relation set. See Signal.
+func correlationKey(f rules.Finding) string {
+	if len(f.Relations) == 0 {
+		return f.SourceID
+	}
+	rels := append([]string(nil), f.Relations...)
+	sort.Strings(rels)
+	return f.SourceID + "/" + strings.Join(rels, ",")
+}

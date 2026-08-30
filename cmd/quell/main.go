@@ -28,6 +28,7 @@ import (
 	"github.com/kelimira/quell/internal/features"
 	"github.com/kelimira/quell/internal/ledger"
 	"github.com/kelimira/quell/internal/rules"
+	"github.com/kelimira/quell/internal/signal"
 )
 
 func main() {
@@ -43,6 +44,8 @@ func main() {
 		"append accepted evidence to a durable ledger at this path, and judge what it holds")
 	limitsPath := flag.String("limits", "",
 		"JSON object of {\"schema.table\": max rows removed per window} the customer declared; needs no table size and no learning period")
+	signalPath := flag.String("signal", "",
+		"also write the finding as a platform signal (SAD 5.3) to this file; silence produces no file")
 	counted := flag.Bool("sizes-counted", false,
 		"the sizes given to -sizes are exact counts, not estimates; without this a below-threshold all-clear is reported as undecidable")
 	flag.Parse()
@@ -86,6 +89,10 @@ func main() {
 		WithObserved(envelopes).
 		WithIdentity(*source)
 
+	if *signalPath != "" {
+		emitSignal(finding, *signalPath)
+	}
+
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -115,6 +122,29 @@ func main() {
 // readSizes loads a table-size map, refusing an unreadable one rather than
 // proceeding with no denominator. Silently continuing would turn every
 // proportion into "unknown" and look like a property of the data.
+// emitSignal writes the finding in the platform's signal shape, or writes nothing
+// when the verdict is silence.
+//
+// Nothing is not an error: a detector emitting zero signals for a quiet window is
+// the contract (SAD 5.3), and a file that always has content would make "no
+// signal" indistinguishable from "the run did not happen".
+func emitSignal(f rules.Finding, path string) {
+	s, ok := signal.FromFinding(f)
+	if !ok {
+		return
+	}
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		fail("encoding signal: %v", err)
+	}
+	b = append(b, '\n')
+	// A file, never stdout: the report already owns stdout, and two documents on
+	// one stream is a parse error waiting for whoever consumes this.
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		fail("writing signal to %s: %v", path, err)
+	}
+}
+
 // readLimits reads the customer's declared ceilings. Same file shape as -sizes and
 // a different meaning: a size is a denominator we sampled, a limit is a number the
 // customer chose. They are kept apart so that neither file can be passed as the
