@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kelimira/quell/internal/corpus"
 	"github.com/kelimira/quell/internal/enrich"
@@ -485,4 +486,128 @@ func severityRank(v rules.Verdict) int {
 		return 1
 	}
 	return 0
+}
+
+// WHAT THE DEFAULT WINDOW ACTUALLY DOES TO THE BENIGN CORPUS.
+//
+// TestBoundaryEscalationAcrossTheCorpus above cuts each scenario in two at every
+// transaction and asks whether either half escalates. That answers "can a
+// boundary hurt this scenario", and it answered honestly: one scenario, ben-12.
+//
+// It is the wrong shape for "how much does this cost in operation", and reading
+// it that way understated the problem. quell-stream does not cut a scenario in
+// two -- it closes a window after -idle, two seconds by default. Under that rule
+// ben-12's 52 transactions become 52 windows and the `suppressed` verdict the
+// whole job earns is not reachable at all.
+//
+// Two different facts, pinned separately because conflating them overstates one
+// and hides the other:
+//
+//	NEWLY WRONG: ben-12 is correctly suppressed as a whole and produces FOUR
+//	HIGH findings when windowed -- one per nightly TRUNCATE. A legitimate job,
+//	alerting four times a run, purely because of where windows fall.
+//
+//	ALREADY WRONG, NOW LOUDER: ben-14 is the corpus's one accepted false
+//	positive at whole-window scale. Windowed it produces four. The window
+//	contract does not create this one, it multiplies it.
+//
+// A blast radius is a count of alerts, not a count of scenarios. The first
+// version of this measurement reported only the second.
+func TestTheDefaultWindowSplitsBenignJobsIntoFindings(t *testing.T) {
+	manifest, err := corpus.LoadManifest(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := map[string]corpus.Kind{}
+	for _, s := range corpus.All() {
+		kind[s.ID] = s.Kind
+	}
+	cfg := rules.DefaultConfig()
+	cfg.SizesAreCounts = true
+
+	// The default of cmd/quell-stream's -idle flag. Changing that default
+	// without changing this is the drift this pins.
+	const idle = 2 * time.Second
+
+	newlyWrong, alreadyWrong, scanned := map[string]int{}, map[string]int{}, 0
+	for _, e := range manifest.Scenarios {
+		if kind[e.ScenarioID] != corpus.KindBenign {
+			continue
+		}
+		f, err := os.Open(filepath.Join(corpusDir, e.ScenarioID+".ndjson"))
+		if err != nil {
+			t.Fatalf("%s: %v", e.ScenarioID, err)
+		}
+		envs, err := evidence.ReadNDJSON(f)
+		f.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", e.ScenarioID, err)
+		}
+		if len(envs) == 0 {
+			continue
+		}
+		scanned++
+
+		whole := rules.Evaluate(features.Compute(envs, e.Tables), cfg).Verdict
+		n := 0
+		for _, w := range windowsByIdle(envs, idle) {
+			if rules.Evaluate(features.Compute(w, e.Tables), cfg).Verdict == rules.VerdictFinding {
+				n++
+			}
+		}
+		if n == 0 {
+			continue
+		}
+		if whole == rules.VerdictFinding {
+			alreadyWrong[e.ScenarioID] = n
+		} else {
+			newlyWrong[e.ScenarioID] = n
+		}
+	}
+
+	if scanned == 0 {
+		t.Fatal("no benign scenario was windowed, so this measures nothing")
+	}
+	// Measured 2026-08-31 at the 2s default.
+	want := map[string]map[string]int{
+		"newly wrong":   {"ben-12-etl-reload-later-transaction": 4},
+		"already wrong": {"ben-14-test-data-reseed": 4},
+	}
+	for label, got := range map[string]map[string]int{"newly wrong": newlyWrong, "already wrong": alreadyWrong} {
+		if !sameCounts(got, want[label]) {
+			t.Errorf("%s under the default %s window: %v; published is %v. This is the alert "+
+				"cost of the window contract, so it moves only with a D-1 decision.",
+				label, idle, got, want[label])
+		}
+	}
+	t.Logf("at the %s default window: %v become findings though correctly explained whole; "+
+		"%v were already findings and multiply. Across %d benign scenarios.",
+		idle, newlyWrong, alreadyWrong, scanned)
+}
+
+func sameCounts(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// windowsByIdle partitions envelopes the way cmd/quell-stream does: a window
+// closes once the stream has been quiet for idle.
+func windowsByIdle(envs []evidence.Envelope, idle time.Duration) [][]evidence.Envelope {
+	var out [][]evidence.Envelope
+	cur := []evidence.Envelope{envs[0]}
+	for i := 1; i < len(envs); i++ {
+		if envs[i].CommitTime.Time().Sub(envs[i-1].CommitTime.Time()) > idle {
+			out = append(out, cur)
+			cur = nil
+		}
+		cur = append(cur, envs[i])
+	}
+	return append(out, cur)
 }

@@ -61,10 +61,15 @@ reason the review gave — it comes from a genuine truncate-and-reload cycle. Wh
 was wrong was everything around it.
 
 **The corrected denominator is the finding.** The refill discriminator explains
-**2 of 13** benign scenarios. The other eleven are handled by proportion and the
-reporting threshold, not by refill at all. That reframes D-3 considerably: the
-suppressor whose authority is under debate applies to two scenarios, and
-removing its authority costs less than the argument has assumed.
+**2 of 13** benign scenarios.
+
+> **Corrected by round 6.** The sentence that followed here said the other eleven
+> "are handled by proportion and the reporting threshold". That is not what they
+> are. At the rule and signal boundaries they are eight `undecidable`/INFO
+> outcomes, two with no destruction at all, and one HIGH finding. Being quiet
+> because a verdict could not be reached is not the same as being explained, and
+> the conclusion drawn from it — that reducing refill's authority is therefore
+> cheap — does not follow from this denominator.
 
 One further correction, self-inflicted: the first rewrite stopped at each
 scenario's *first* explained transition and reported 41s. `ben-12` reloads more
@@ -78,11 +83,20 @@ The mechanism is exactly as described and is the mirror of the reload problem:
 refill needs `DELETE → INSERT` provenance across a boundary, churn needs
 `INSERT → DELETE`. `insertedKeys` lives inside one call to `features.Compute`.
 
-The review's fixture does not show it. With `table size: 100` and 100 rows
-deleted, proportion is 100% and the together case is a **finding via proportion**
-regardless of churn — so "result = not a finding" is not what that input
-produces. The mechanism needs a table large enough that the declared limit is the
-only thing that can decide:
+> **Corrected by round 6: the review's fixture was valid and this paragraph was
+> wrong.** It claimed `table size: 100` makes the together case a finding via
+> proportion regardless of churn. It does not — `unexplainedShare` subtracts
+> churn before the proportion decision, so stored removal is zero and the
+> verdict is `below_threshold`, exactly as the review said.
+>
+> The error was a bare `rules.Config{Limits: ...}` in the probe, which leaves
+> `ProportionThreshold` at 0 so everything falls through to a finding. The cause
+> was misattributed to proportion, and the size and the config were then changed
+> together — so the claim about size 100 was never tested with a correct config.
+> Both 100 and 1000 demonstrate the blocker.
+
+The mechanism is clearest with a table large enough that the declared limit is
+the only thing that can decide:
 
 ```
 table size 1000, declared limit 50, INSERT 100 then DELETE those same 100
