@@ -345,7 +345,8 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 
 	// Refill is measured by IDENTITY, not by counting rows.
 	//
-	// deletedKeys is what left; refilledKeys is the subset of it that came back.
+	// deletedKeys is what left; refilledKeys is the subset of it that came back
+	// AND HAS NOT SINCE LEFT AGAIN.
 	// Counting inserts instead answers a different question -- "did anything at
 	// all get inserted here afterwards" -- and a destroyed relation on a
 	// database that is still taking orders answers yes. Measured on
@@ -380,7 +381,13 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	// content of the measure: insert-then-delete is a job tidying up after
 	// itself, delete-then-insert is a reload, and the two are opposite claims.
 	insertedKeys := map[string]map[string]struct{}{}
-	churnedKeys := map[string]map[string]struct{}{}
+	// churnCount is a COUNT of events, not a set of identities.
+	//
+	// As a set, a row created and destroyed twice in one window counted once,
+	// so churn under-reported and the stored-data figure derived from it
+	// over-reported. Churn is a thing that HAPPENS to a row, and the same row
+	// can have it happen to it more than once.
+	churnCount := map[string]int{}
 
 	// Key extremes, per relation, so extent is measured against the relation's
 	// own key space rather than a global one.
@@ -427,11 +434,24 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 					if _, seen := keyColumns[rel]; !seen {
 						keyColumns[rel] = columnsOf(c.Key)
 					}
+					// A ROW THAT LEFT AGAIN IS NOT REFILLED.
+					//
+					// refilledKeys recorded that an identity came back and
+					// never recorded that it left, so DELETE -> INSERT ->
+					// DELETE read as a complete reload and SUPPRESSED the
+					// finding -- while the row was, in fact, gone. That is a
+					// deletion an attacker can perform in full view: delete,
+					// put one row back, delete it again, and the window
+					// explains itself. Suppression must be revocable by the
+					// same evidence that would have granted it.
+					if refilledKeys[rel] != nil {
+						delete(refilledKeys[rel], id)
+					}
+					// Churn is per removal, and a row must be created again
+					// before its destruction can be called churn again.
 					if _, created := insertedKeys[rel][id]; created {
-						if churnedKeys[rel] == nil {
-							churnedKeys[rel] = map[string]struct{}{}
-						}
-						churnedKeys[rel][id] = struct{}{}
+						churnCount[rel]++
+						delete(insertedKeys[rel], id)
 					}
 				}
 			case evidence.OpInsert:
@@ -561,7 +581,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		d := RelationDestruction{
 			Relation:    rel,
 			RowsDeleted: deletedPerRelation[rel],
-			RowsChurned: len(churnedKeys[rel]),
+			RowsChurned: churnCount[rel],
 			Truncated:   truncatedPerRelation[rel],
 			Refilled:    !unrefilledSet[rel],
 		}

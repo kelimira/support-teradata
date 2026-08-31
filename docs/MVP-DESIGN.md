@@ -23,6 +23,14 @@ One sentence, and the whole design serves it:
 > deletion — how many rows, which tables, what proportion of each table, when it
 > began, and whether it matches that database's known-legitimate bulk patterns.**
 
+> **Onset is not delivered.** Two estimators were built and both failed their own
+> harness: the naive one is spurious on 11 of 15 graded scenarios, the threshold one
+> is late. Neither is wired into a finding, and `rules.Observed` says so in the
+> output — it reports where destruction was *seen*, not where it began. The sentence
+> above is the ambition; the recovery boundary is M4 and it is not built. Keeping,
+> softening or dropping the claim is a product decision, not an engineering one.
+
+
 Note the shape. This is a **recorder with a discriminator**, not a detector. Every
 bulk deletion produces a record; only some produce a finding. That distinction is
 load-bearing and Section 4 explains why.
@@ -103,7 +111,7 @@ An implementation is cheap to replace at any time.
 
 | Decision | MVP | The seam that lets it grow | Add it when |
 |---|---|---|---|
-| **Process topology** | One binary, one process | Stages are already separable functions | A network zone actually requires a split collector |
+| **Process topology** | Specified as one binary; the reference path is **two commands**, `quell-stream` capturing and `quell` analysing | Stages are already separable functions | A network zone actually requires a split collector |
 | **Transport** | An in-process channel | The pipeline consumes an iterator of envelopes | A second process exists |
 | **Redis** | **None** | State lives behind a `StateStore` interface | Multi-process state is genuinely needed |
 | **Ledger** | Append-only NDJSON, single file, fsynced before acceptance returns (specified as SQLite; changed during implementation) | `Ledger` interface | A partner needs shared access, retention scale, or existing Postgres operations |
@@ -187,7 +195,7 @@ PostgreSQL  (pgoutput logical replication)
      |
  [4] features      per-transaction and per-window        engine-neutral
      |
- [5] rules (YAML)  thresholds, windows, policy           engine-neutral
+ [5] rules (Go)    thresholds, windows, policy           engine-neutral
      |
  [6] finding       evidence + boundary + candidate RP    engine-neutral
 ```

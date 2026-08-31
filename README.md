@@ -7,6 +7,14 @@ activity as it happens — what was destroyed, how much of it, and **the exact
 transaction where the damage began**, so recovery is measured in seconds of lost
 work rather than in whichever backup happened to run last.
 
+> **Onset is not delivered.** Two estimators were built and both failed their own
+> harness: the naive one is spurious on 11 of 15 graded scenarios, the threshold one
+> is late. Neither is wired into a finding, and `rules.Observed` says so in the
+> output — it reports where destruction was *seen*, not where it began. The sentence
+> above is the ambition; the recovery boundary is M4 and it is not built. Keeping,
+> softening or dropping the claim is a product decision, not an engineering one.
+
+
 > **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 21 packages,
 > 24 corpus scenarios and 8 commands exist, and the connector streams from a live
 > PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,

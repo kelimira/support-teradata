@@ -3,6 +3,14 @@
 Live database threat detection for PostgreSQL, focused on one thing: **destructive
 change made through a running database, and the transaction where it began.**
 
+> **Onset is not delivered.** Two estimators were built and both failed their own
+> harness: the naive one is spurious on 11 of 15 graded scenarios, the threshold one
+> is late. Neither is wired into a finding, and `rules.Observed` says so in the
+> output — it reports where destruction was *seen*, not where it began. The sentence
+> above is the ambition; the recovery boundary is M4 and it is not built. Keeping,
+> softening or dropping the claim is a product decision, not an engineering one.
+
+
 `github.com/kelimira/quell` · reference implementation · ~15k lines of Go
 
 ## What this is, in one sentence
@@ -108,7 +116,9 @@ Each one is either unrecoverable if retrofitted, or was a defect in the prototyp
 
 **Build the seam. Put the simplest possible implementation behind it.**
 
-- One binary, one process. No agent/engine split.
+- Specified as one binary, one process, no agent/engine split. The reference path
+  is two commands -- `quell-stream` captures, `quell` analyses -- which is a
+  deliberate split for demonstration, not the shipped topology.
 - No Redis. Transport is a channel; window state is a map.
 - Append-only NDJSON ledger, single file, fsynced before acceptance returns.
   Behind `Ledger`. (Was specified as SQLite; NDJSON was chosen because the

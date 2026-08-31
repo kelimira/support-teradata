@@ -1,8 +1,11 @@
 package rules_test
 
 import (
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/kelimira/quell/internal/evidence"
 
 	"github.com/kelimira/quell/internal/features"
 	"github.com/kelimira/quell/internal/rules"
@@ -181,3 +184,67 @@ func TestDeclaredLimitRendersAsRaisedNotUnmatched(t *testing.T) {
 		t.Errorf("the report does not mark a crossed limit as exceeded:\n%s", got)
 	}
 }
+
+// THE EVASION THE REFILL DISCRIMINATOR USED TO GRANT.
+//
+// Deleting a table, putting every row back, and deleting it again left the rows
+// gone and the window explained: refill was recorded on the way in and never
+// revoked on the way out, so the relation looked fully repopulated and the
+// declared limit was never consulted. The limit is the one check a customer
+// controls directly, and a suppressor that outranks it silently is worse than no
+// suppressor.
+//
+// Built from features.Compute rather than a literal Set, because the defect was
+// in how the features were computed. A literal here would assert the fix while
+// bypassing the code that had to change.
+func TestDeleteRefillDeleteDoesNotSuppressACrossedLimit(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		txn(deletes(1000)...),
+		txn(inserts(1000)...),
+		txn(deletes(1000)...),
+	}, nil)
+
+	got := rules.Evaluate(f, limits(500))
+	if got.Verdict != rules.VerdictFinding {
+		t.Fatalf("verdict is %q, expected a finding: 1000 rows are gone against a declared limit of 500", got.Verdict)
+	}
+	if !strings.Contains(got.Explanation, "500") {
+		t.Errorf("the explanation does not name the limit that was crossed: %s", got.Explanation)
+	}
+}
+
+// The other half, so the test above cannot pass by breaking the suppressor.
+func TestAReloadThatLeavesTheRowsInPlaceStillSuppresses(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		txn(deletes(1000)...),
+		txn(inserts(1000)...),
+	}, nil)
+
+	if got := rules.Evaluate(f, limits(500)); got.Verdict != rules.VerdictSuppressed {
+		t.Errorf("verdict is %q, expected suppressed: every deleted row was put back", got.Verdict)
+	}
+}
+
+func txn(ops ...evidence.Change) evidence.Envelope {
+	for i := range ops {
+		ops[i].Seq = i
+		ops[i].Schema, ops[i].Table = "public", "orders"
+	}
+	return evidence.Envelope{Changes: ops}
+}
+
+func rows(o evidence.Operation, count int) []evidence.Change {
+	out := make([]evidence.Change, count)
+	for i := range out {
+		key := strconv.Itoa(i + 1)
+		c := evidence.Change{Operation: o, Key: map[string]*string{"id": &key}}
+		if o == evidence.OpInsert {
+			c.New = map[string]*string{"id": &key}
+		}
+		out[i] = c
+	}
+	return out
+}
+
+func deletes(n int) []evidence.Change { return rows(evidence.OpDelete, n) }
+func inserts(n int) []evidence.Change { return rows(evidence.OpInsert, n) }

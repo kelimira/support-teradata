@@ -256,3 +256,102 @@ func TestARelationSeenUnkeyedIsNeverNumeric(t *testing.T) {
 		t.Error("the unkeyed half was not reported")
 	}
 }
+
+// A ROW THAT LEFT AGAIN IS NOT REFILLED.
+//
+// refilledKeys recorded that an identity came back and never recorded that it
+// left, so this sequence read as a complete reload and suppressed the finding
+// while the row was, in fact, gone. It is an evasion an attacker can perform in
+// the open: delete, put the rows back, delete them again, and the window
+// explains itself. Suppression has to be revocable by the same kind of evidence
+// that granted it.
+func TestARowThatLeftAgainIsNotRefilled(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		tx(op(evidence.OpDelete, 1), op(evidence.OpInsert, 1), op(evidence.OpDelete, 1)),
+	}, nil)
+
+	if len(f.UnrefilledRelations) == 0 {
+		t.Error("the row is gone, but the relation counts as fully repopulated")
+	}
+	for _, d := range f.Destroyed {
+		if d.Refilled {
+			t.Errorf("%s is marked refilled after its rows were deleted again", d.Relation)
+		}
+	}
+}
+
+// The suppressor must still suppress. A reload that leaves the rows in place is
+// the benign pattern this whole mechanism exists to recognise, and revoking a
+// refill on a later delete must not cost us that.
+func TestAGenuineReloadIsStillARefill(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		tx(n(evidence.OpDelete, 100)...),
+		tx(n(evidence.OpInsert, 100)...),
+	}, nil)
+
+	if len(f.UnrefilledRelations) != 0 {
+		t.Errorf("a reload that put every row back is reported as unrefilled: %v", f.UnrefilledRelations)
+	}
+}
+
+// CHURN IS PER REMOVAL, NOT PER IDENTITY.
+//
+// As a set, a row created and destroyed twice counted once. Churn is subtracted
+// to get the stored data removed, so under-counting it OVER-states destruction:
+// the opposite direction from the refill defect above, and a false-positive
+// source rather than a false-negative one.
+func TestChurnCountsEachRemovalNotEachIdentity(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		tx(op(evidence.OpInsert, 1), op(evidence.OpDelete, 1),
+			op(evidence.OpInsert, 1), op(evidence.OpDelete, 1)),
+	}, nil)
+
+	for _, d := range f.Destroyed {
+		if d.RowsDeleted != 2 {
+			t.Errorf("%s: deleted %d, expected 2", d.Relation, d.RowsDeleted)
+		}
+		if d.RowsChurned != 2 {
+			t.Errorf("%s: churn is %d, expected 2 -- the same row was created and destroyed twice",
+				d.Relation, d.RowsChurned)
+		}
+	}
+}
+
+// A row must be created AGAIN before its destruction can count as churn again.
+// Otherwise "was ever inserted" would let one insert excuse every later delete.
+func TestChurnNeedsAFreshInsertEachTime(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		tx(op(evidence.OpInsert, 1), op(evidence.OpDelete, 1)),
+		tx(op(evidence.OpDelete, 2)),
+	}, nil)
+
+	for _, d := range f.Destroyed {
+		if d.RowsChurned != 1 {
+			t.Errorf("%s: churn is %d, expected 1 -- only one deleted row was created in this window",
+				d.Relation, d.RowsChurned)
+		}
+	}
+}
+
+// A ROW CAN ONLY BE REMOVED ONCE PER CREATION.
+//
+// Churn is subtracted from the deletes to get stored data removed, so counting
+// a removal twice understates destruction -- and "was ever inserted" would let
+// one insert excuse an unbounded number of later deletes of that identity. The
+// stream should never emit a second delete without an intervening insert; this
+// is what stops a decoder that does from buying suppression with it.
+//
+// Written because the mutation that drops the removal survived the two churn
+// tests above: both re-insert between deletes, so both count 2 either way.
+func TestASecondDeleteWithoutAFreshInsertIsNotChurnAgain(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		tx(op(evidence.OpInsert, 1), op(evidence.OpDelete, 1), op(evidence.OpDelete, 1)),
+	}, nil)
+
+	for _, d := range f.Destroyed {
+		if d.RowsChurned != 1 {
+			t.Errorf("%s: churn is %d, expected 1 -- one row was created, so at most one removal of it "+
+				"can be churn however many deletes arrive", d.Relation, d.RowsChurned)
+		}
+	}
+}

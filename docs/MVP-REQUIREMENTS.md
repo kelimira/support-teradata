@@ -314,13 +314,21 @@ unrelated features.
 
 ## Requirements the SAD does not have, that the MVP claim needs
 
-**Status: decided.** Three of the four already exist; one needs work.
+**Status: three decided, MR-1's unit REOPENED 2026-08-31.** A second outside review
+observed that "a rate over a window" needs a window with a duration, and nothing
+defines one — `features.Compute` analyses whatever the caller passes. The reasoning
+below still holds; the unit does not yet have an implementable meaning. Tracked as
+D-1 and D-2 in [REVIEW-RESPONSE.md](REVIEW-RESPONSE.md).
 
 **MR-1 — A denominator.** A rate baseline answers "more than usual"; it cannot answer
 "how much of the table", and that is what separates a purge from destruction. The
 stream carries no table sizes. Primary mechanism is a **customer-declared per-table
 limit, expressed as a rate over a window, not per transaction** — per-transaction is
-what an attacker steps under by splitting the delete. Catalog-read proportion is a
+what an attacker steps under by splitting the delete. **Not yet true of the code:**
+the implemented limit is a count over the caller's window, and that window has no
+duration, so the ceiling has no fixed meaning. Either a fixed commit-time window
+(D-1) or a per-transaction unit (D-2) makes it real; the argument above is why the
+first is preferred. Catalog-read proportion is a
 secondary signal where available, labelled as an estimate with its age, and never
 used to *suppress* a finding. **Needs work** (see below).
 
@@ -359,7 +367,15 @@ Greg, 2026-08-30: *"They are investigating an alert."* Quell is a **monitor**.
 
 ## What is left to build
 
-**Status, 2026-08-30.** All three done and merged. The MVP as scoped is complete.
+**Status, 2026-08-31.** All three gaps below are merged. **The MVP as scoped is NOT
+complete**, and the earlier claim here that it was is withdrawn.
+
+Two rounds of outside review found what the three gaps did not cover: the analysis
+window has no duration, so the declared limit has no fixed meaning (D-1, D-2); the
+M2 exit gate in [MVP-DESIGN.md](MVP-DESIGN.md) 10 is not met and has not been
+honestly replaced (D-6); and a `DELETE -> INSERT -> DELETE` sequence suppressed the
+finding it should have raised, which is fixed but was not caught by any of the three.
+See [REVIEW-RESPONSE.md](REVIEW-RESPONSE.md) for the full list and what each costs.
 
 | # | Gap | State |
 |---|---|---|
