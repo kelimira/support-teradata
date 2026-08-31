@@ -384,7 +384,30 @@ validate the discrimination claim, which is RISK-1 and the right thing to
 validate. They show nothing about how the scoring model behaves with nine
 detectors and real signal volume.
 
-### Loose ends that are Gary's call, not work
+### The evidence-chain option stays open
+
+Greg answered **monitor** ("They are investigating an alert"), and the MVP is built
+to that answer. Gary's decision on 2026-08-30: keep the stronger evidence-chain
+reading alive as an optional design rather than closing it.
+
+The reason it costs nothing to keep is that the machinery it needs is already
+built and already tested: `internal/pipeline` will not let a source acknowledge a
+position whose evidence is not durably accepted, and `internal/ledger` makes that
+acceptance durable. Nothing in the monitor answer required removing either.
+
+So the difference between the two products is not code, it is a claim:
+
+| | monitor | evidence chain |
+|---|---|---|
+| what a finding is for | investigating an alert | choosing a restore point, defending an audit |
+| a bounded gap | acceptable, if reported | fatal, because a record with holes looks complete |
+| what silence must mean | nothing happened, or a gap was reported | nothing happened |
+
+Elastio's own architecture advances the position at a commit boundary, which is
+the weaker rule. If Greg later wants the stronger claim, the conversation is about
+that difference — not about building anything.
+
+## Loose ends that are Gary's call, not work
 
 - **`docs/Greg_design/` is untracked and deliberately uncommitted.** It holds Greg's
   two `.docx` files, both footered *ELASTIO INTERNAL — NOT FOR EXTERNAL
