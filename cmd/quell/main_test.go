@@ -1081,3 +1081,89 @@ func TestEveryTransactionIsReadBackFromTheLedger(t *testing.T) {
 		t.Errorf("the verdict did not describe the evidence read back:\n%s", r.stdout)
 	}
 }
+
+// SIGNAL DELIVERY, AT THE COMMAND RATHER THAN THE FUNCTION.
+//
+// An outside review found that -signal had no test at any level: internal/signal
+// was well covered, but removing the emitSignal call from main() left every test
+// green. These run the built binary.
+
+func readFixture(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "corpus", name))
+	if err != nil {
+		t.Fatalf("reading fixture: %v", err)
+	}
+	return string(b)
+}
+
+func TestSignalFlagWritesTheSignal(t *testing.T) {
+	dir := t.TempDir()
+	limits := filepath.Join(dir, "limits.json")
+	if err := os.WriteFile(limits, []byte(`{"billing.usage_events": 500}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "signal.json")
+
+	// 2 is the finding code, not a failure. Only 1 is a crash.
+	r := run(t, readFixture(t, "ben-08-purge-unbatched.ndjson"), "-limits", limits, "-signal", out)
+	if r.exit != 2 {
+		t.Fatalf("expected the finding exit code 2, got %d\nstderr: %s", r.exit, r.stderr)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("no signal was written: %v", err)
+	}
+	if !strings.Contains(string(b), "quell.bulk_deletion") {
+		t.Errorf("signal does not name the detector:\n%s", b)
+	}
+}
+
+// The contract is that absence IS the signal. That only holds if absence is
+// actually absence: a consumer polling a fixed path reads whatever is there as
+// current, so a quiet run that leaves the previous run's alert standing reports
+// an old event as a new one.
+func TestAQuietRunDoesNotLeaveThePreviousSignalStanding(t *testing.T) {
+	dir := t.TempDir()
+	limits := filepath.Join(dir, "limits.json")
+	if err := os.WriteFile(limits, []byte(`{"billing.usage_events": 500}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "signal.json")
+
+	if r := run(t, readFixture(t, "ben-08-purge-unbatched.ndjson"), "-limits", limits, "-signal", out); r.exit != 2 {
+		t.Fatalf("first run exited %d, expected the finding code 2\nstderr: %s", r.exit, r.stderr)
+	}
+	if _, err := os.Stat(out); err != nil {
+		t.Fatalf("the first run wrote no signal, so the second proves nothing: %v", err)
+	}
+
+	// ben-11 is a full reload: destruction is explained, the verdict is
+	// suppressed, and suppressed emits nothing.
+	if r := run(t, readFixture(t, "ben-11-etl-reload-same-transaction.ndjson"), "-signal", out); r.exit != 0 {
+		t.Fatalf("quiet run exited %d\nstderr: %s", r.exit, r.stderr)
+	}
+	if b, err := os.ReadFile(out); err == nil {
+		t.Errorf("a run that emits no signal left the previous one in place, so a consumer\n"+
+			"polling this path reads a stale alert as current:\n%s", b)
+	} else if !os.IsNotExist(err) {
+		t.Errorf("unexpected error checking the signal path: %v", err)
+	}
+}
+
+// quell-stream can capture a transaction larger than the reader's default
+// ceiling. Before the flag existed the analysis command refused it and named an
+// option no flag exposed, so successfully captured evidence was unreadable.
+func TestTheTransactionSizeCeilingIsReachable(t *testing.T) {
+	big := readFixture(t, "ben-08-purge-unbatched.ndjson")
+	line := strings.SplitN(big, "\n", 2)[0]
+
+	tooSmall := run(t, line, "-max-transaction-bytes", "64")
+	if tooSmall.exit != 1 {
+		t.Errorf("a 64-byte ceiling accepted a %d-byte transaction, so the flag does nothing", len(line))
+	}
+	// Any code but 1 means it was READ; 1 is the only code that means refused.
+	if roomy := run(t, line, "-max-transaction-bytes", "16777216"); roomy.exit == 1 {
+		t.Errorf("a 16 MiB ceiling rejected a %d-byte transaction\nstderr: %s", len(line), roomy.stderr)
+	}
+}

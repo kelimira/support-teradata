@@ -186,16 +186,44 @@ wall-clock value of any kind.
 
 ## 6. Known weaknesses — confirm or refute these, do not rediscover them
 
-Stated so a reviewer's time goes on what we have not seen.
+Stated so a reviewer's time goes on what we have not seen. An outside review on
+2026-08-30 added most of this section; what it found is marked.
+
+**Open, and needing a product decision (do not treat as oversights):**
 
 - **The analysis window has no fixed duration.** `features.Compute` analyses
   whatever the caller passes; in `quell-stream` that is everything since the last
-  ledger position. So a "per window" limit means different things for a
-  one-minute and a one-day run. The example in §4 is an instance: those 8000 rows
-  arrive across four transactions spanning **2026-08-16 to 2026-08-19**, so the
-  limit of 500 is being applied to four days of activity, not to a window anyone
-  chose. `Observed.FirstDestructive`/`LastDestructive` carry commit times, so a
-  real rate is computable. **Accepted for now, knowingly.**
+  ledger position, and the window closes on database-wide idle (`-idle`, default
+  2s). Two consequences follow: a continuously busy database may never close a
+  window, and a "per window" limit means different things for a one-minute and a
+  one-day run. The example in §4 is an instance — those 8000 rows arrive across
+  four transactions spanning **2026-08-16 to 2026-08-19**, so a limit of 500 is
+  applied to four days nobody chose.
+- **The declared limit therefore has no settled unit.** Per committed transaction
+  and per fixed duration are both defensible; the code implements neither, and
+  refill/churn currently take precedence over the customer's own ceiling.
+- **`confidence` cannot express partial coverage.** `ProportionKnown` is
+  `resolved == len(destroyed)` and `ProportionCoverage` is
+  `resolved / len(destroyed)` — the same two numbers. So known implies coverage
+  of exactly 1, and `confidence()` can only ever return 1 or 0. The documented
+  contract, "the share of destruction we could judge", is unreachable for any
+  fractional value, and the test that appears to cover it constructs a state
+  `features.Compute` cannot produce.
+- **Four verdicts emit no signal**: `suppressed`, `below_threshold`,
+  `no_destruction`, `observation_with_gap`. The first two are the threshold and
+  the suppressor the README once said did not exist; the last is destruction seen
+  through a coverage gap, which is where silence is least safe.
+- **The M2 exit gate is not met.** It reads "findings on every malicious
+  scenario, none on the benign set, boundary error within one transaction". The
+  measured result is 6 true positives against a floor of 6, one named accepted
+  false positive, three false negatives, and no boundary estimator wired in. The
+  gate and the completion claim need to be reconciled in one direction or the
+  other.
+- **`-source` is optional and stamped, not derived.** An empty source yields an
+  empty correlation key, and mixed-source input is merged rather than refused.
+
+**Structural, and accepted:**
+
 - **`internal/declared` has zero production importers.** 250 lines, tested,
   connected to nothing. It matches whole jobs by description, which is a
   different mechanism from the per-table limit. Either finish it or delete it.
@@ -209,6 +237,23 @@ Stated so a reviewer's time goes on what we have not seen.
   discrimination claim and says nothing about scoring behaviour at volume.
 - **No false-positive rate has been published.** The corpus is labelled and the
   harness has a positive control, but no confusion matrix is claimed.
+- **The 20 real captures cited in these documents are not in the repository.**
+  They cannot be reproduced from what is published, so they support a design
+  argument and not a false-positive claim.
+
+**Closed by the same review, with tests that kill the corresponding mutation:**
+
+- Retention was consulted only after capture SUCCEEDED — so a vanished slot,
+  which fails during `START_REPLICATION`, could never reach the report written
+  to explain a vanished slot. It is now consulted on the failure path too.
+- The coverage-gap report sat inside the `-quiet` branch, which made the
+  scripted deployment the blindest one. `-quiet` now suppresses progress only.
+- A run that emitted no signal left the previous run's signal file in place, so
+  a consumer polling a fixed path read a stale alert as current.
+- `-signal` had no test at any level: removing the call from `main` left every
+  test green.
+- `quell-stream` could capture a transaction `quell` then refused to read, and
+  the error named an option no flag exposed. `-max-transaction-bytes` exposes it.
 
 ---
 

@@ -277,6 +277,7 @@ func TestCallerCancellationIsNotReportedAsAStreamingFailure(t *testing.T) {
 // property now holds for every interleaving, so repeating it is a check on the
 // claim rather than a hope about the scheduler.
 func TestCancellationReturnsExactlyWhatTheLedgerHolds(t *testing.T) {
+	carried := 0
 	for i := 0; i < 20; i++ {
 		ctx, cancel := context.WithCancel(context.Background())
 
@@ -296,7 +297,20 @@ func TestCancellationReturnsExactlyWhatTheLedgerHolds(t *testing.T) {
 			if strings.Contains(err.Error(), "does not hold it") {
 				t.Fatalf("iteration %d: an interrupt was reported as ledger corruption: %v", i, err)
 			}
+			// A cancel that lands before the first COMMIT is a legitimate
+			// outcome of this race, not a defect: stream() reports an empty
+			// capture as an error by design, and on a loaded machine 1ms is
+			// enough for the cancel to win. Counting it as a failure is the
+			// same mistake the header describes -- asserting a timing rather
+			// than the property -- which is why CI failed here at iteration 5
+			// and then, on a rerun of the identical commit, at iteration 10.
+			if strings.Contains(err.Error(), "carried no committed transactions") {
+				continue
+			}
 			t.Fatalf("iteration %d: %v", i, err)
+		}
+		if len(got) > 0 {
+			carried++
 		}
 
 		// Every transaction returned is one the ledger actually holds.
@@ -306,6 +320,14 @@ func TestCancellationReturnsExactlyWhatTheLedgerHolds(t *testing.T) {
 					i, e.LogicalID(), ok, err)
 			}
 		}
+	}
+
+	// The positive control, and the reason the tolerance above cannot make this
+	// test vacuous. Every iteration cancelling early would satisfy the loop
+	// while proving nothing about what a cancelled stream returns.
+	if carried == 0 {
+		t.Fatal("no iteration captured a single transaction, so the ledger-consistency " +
+			"check above never ran on anything and this test proved nothing")
 	}
 }
 

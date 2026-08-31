@@ -3,7 +3,7 @@
 Live database threat detection for PostgreSQL, focused on one thing: **destructive
 change made through a running database, and the transaction where it began.**
 
-`github.com/kelimira/quell` · design stage · no production code yet
+`github.com/kelimira/quell` · reference implementation · ~15k lines of Go
 
 ## What this is, in one sentence
 
@@ -110,8 +110,12 @@ Each one is either unrecoverable if retrofitted, or was a defect in the prototyp
 
 - One binary, one process. No agent/engine split.
 - No Redis. Transport is a channel; window state is a map.
-- SQLite ledger, single file. Behind `LedgerRepository`.
-- Rules in YAML, never hardcoded in Go.
+- Append-only NDJSON ledger, single file, fsynced before acceptance returns.
+  Behind `Ledger`. (Was specified as SQLite; NDJSON was chosen because the
+  durability order is easier to prove and replay stays byte-stable.)
+- Rules are Go, not YAML. The sibling projects use YAML because their rules are
+  authored by people who do not build the binary; Quell's are authored by whoever
+  builds it, and a rule here needs types, not a schema.
 - No UI of our own. JSON plus a CLI report -- and, for the demo, dbwatch's own
   dashboard served unmodified by `cmd/quell-ui`. Borrowing a page is not the
   same as building one, and the moment it needs a feature that page does not

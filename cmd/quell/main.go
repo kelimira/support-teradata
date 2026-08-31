@@ -48,6 +48,13 @@ func main() {
 		"also write the finding as a platform signal (SAD 5.3) to this file; silence produces no file")
 	counted := flag.Bool("sizes-counted", false,
 		"the sizes given to -sizes are exact counts, not estimates; without this a below-threshold all-clear is reported as undecidable")
+	// quell-stream can capture a transaction this command then refuses to read:
+	// the cap lives in the reader, the capture side has no matching ceiling, and
+	// the resulting error asked for an option no flag exposed. A refusal to read
+	// evidence that was successfully captured is a coverage gap wearing a parse
+	// error, so the ceiling has to be reachable from here.
+	maxTxBytes := flag.Int("max-transaction-bytes", evidence.DefaultMaxLineBytes,
+		"largest single captured transaction that will be read")
 	flag.Parse()
 
 	var envelopes []evidence.Envelope
@@ -55,7 +62,7 @@ func main() {
 	if *busURL != "" {
 		envelopes, err = consumeBus(*busURL, *source, *busIdle)
 	} else {
-		envelopes, err = evidence.ReadNDJSON(os.Stdin)
+		envelopes, err = evidence.ReadNDJSON(os.Stdin, evidence.WithMaxLineBytes(*maxTxBytes))
 	}
 	if err != nil {
 		fail("reading evidence: %v", err)
@@ -131,6 +138,13 @@ func main() {
 func emitSignal(f rules.Finding, path string) {
 	s, ok := signal.FromFinding(f)
 	if !ok {
+		// Absence is the signal, so a stale artifact from a previous run is not
+		// merely untidy -- a consumer polling a fixed path reads it as current
+		// and cannot tell "nothing this run" from "the last run's alert". Remove
+		// it. A path that never held one is not an error.
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			fail("clearing stale signal at %s: %v", path, err)
+		}
 		return
 	}
 	b, err := json.MarshalIndent(s, "", "  ")

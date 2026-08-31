@@ -106,7 +106,7 @@ An implementation is cheap to replace at any time.
 | **Process topology** | One binary, one process | Stages are already separable functions | A network zone actually requires a split collector |
 | **Transport** | An in-process channel | The pipeline consumes an iterator of envelopes | A second process exists |
 | **Redis** | **None** | State lives behind a `StateStore` interface | Multi-process state is genuinely needed |
-| **Ledger** | SQLite, single file, zero operations | `LedgerRepository` interface | A partner needs shared access, retention scale, or existing Postgres operations |
+| **Ledger** | Append-only NDJSON, single file, fsynced before acceptance returns (specified as SQLite; changed during implementation) | `Ledger` interface | A partner needs shared access, retention scale, or existing Postgres operations |
 | **Detector framework** | One rule family, plain functions | Features and rules are data, not code | A second family exists — and it will be data plus a small function, not a plugin registry |
 | **Discriminators** | Two: proportion, delete-then-refill | All five are features in the same shape | The corpus shows the other three are needed |
 | **Attribution** | Fields in the schema, always null | Enrichment is a separate stage | M3, when there is a live connection to sample |

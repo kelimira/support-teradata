@@ -204,8 +204,13 @@ func TestAgainstTheCorpus(t *testing.T) {
 	// thing still fires" is not that. This is a ratchet: raise it when the number
 	// genuinely improves, and never lower it to make a change pass.
 	//
-	// LOWERED 6 -> 5, and the reason matters because the rule above forbids doing
-	// this for convenience. The detector did not regress. mix-02-gradual-onset was
+	// The constant below is 6. This paragraph narrates a lowering to 5 that the
+	// constant does not reflect -- it was raised back and the note was left. An
+	// outside review read it as the current floor. Kept, corrected, because the
+	// reasoning is still the reason the floor is a ratchet:
+	//
+	// LOWERED 6 -> 5 (since restored), and the reason matters because the rule
+	// above forbids doing this for convenience. mix-02-gradual-onset was
 	// previously counted as a true positive only because it deleted 1,334 rows
 	// from a table declared to hold 400 -- 3.3x its entire contents, which is not
 	// a thing that can happen. Fixing that (#59) made the scenario physically

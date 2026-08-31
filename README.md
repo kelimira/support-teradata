@@ -40,10 +40,16 @@ work rather than in whichever backup happened to run last.
 > whether it matches that database's known-legitimate bulk patterns.
 
 Quell is a **recorder that emits signals**, not a detector and not a verdict
-engine. Every bulk deletion produces a signal carrying what was destroyed and every
-attribute that might bear on whether it matters. **It never emits silence** — there
-is no threshold that converts a finding into nothing and no suppressor that
-withholds one.
+engine. A bulk deletion produces a signal carrying what was destroyed and every
+attribute that might bear on whether it matters.
+
+**This is narrower in the implementation than the sentence above once promised,
+and the difference is not yet decided.** `signal.FromFinding` emits on `finding`
+and `undecidable` only. Four verdicts produce no signal at all: `suppressed`,
+`below_threshold`, `no_destruction`, and `observation_with_gap`. The first two are
+exactly the threshold and the suppressor this section once said did not exist; the
+last is destruction seen through a known coverage gap, which is the case where
+silence is least safe. See the decision log.
 
 That is deliberate. Quell runs as the detection stage inside a platform that
 already has a scoring engine, suppression rules and incident folding, and it is
@@ -107,8 +113,8 @@ stream. Quell reads that stream and runs committed transactions through six stag
 subscribe → ledger → enrich → features → rules → signal
 ```
 
-The last stage is the important one: Quell emits a **signal**, never a verdict and
-never silence. Scoring, suppression and incident folding belong to the platform,
+The last stage is the important one: Quell emits a **signal**, not a verdict.
+Scoring, suppression and incident folding belong to the platform,
 which can see more than one signal at a time and fuses them with attack events from
 the recovery side.
 
@@ -299,6 +305,7 @@ until an owner is named next to it.
 
 | Date | Decision | Owner | Rationale |
 |---|---|---|---|
+| 2026-08-30 | **Superseded in code, not yet in intent:** the signal path emits on `finding` and `undecidable` only, so `suppressed`, `below_threshold` and `observation_with_gap` are silent | open — needs Gary | PR #187 chose the narrow set without revisiting the row below. An outside review found the contradiction. `observation_with_gap` is the one that matters: it is destruction seen through a coverage gap, and dropping it makes a gap indistinguishable from quiet |
 | 2026-08-21 | Quell emits signals, never silence; no thresholds and no suppression | Gary | Deciding what is an incident belongs to a layer that can see more than one signal at a time, and is fused with attack events from the recovery side |
 | 2026-08-21 | Detection reads the dbwatch event bus, not a database directly | Gary | The bus is already the engine-neutral boundary and normalises two engines; reading it makes MySQL free and changes nothing above `internal/source` |
 | 2026-08-21 | Keep the platform's PostgreSQL connector rather than converting it to Quell's decoder | Gary | Converting it is not where the value is. Deferred to the last responsible moment; the fidelity and acknowledgement costs are recorded in §12.5 and §12.6.3 |

@@ -96,6 +96,12 @@ func main() {
 
 	envelopes, err := stream(ctx, connect, led, *idle, *sourceID, *lineage, *attempts)
 	if err != nil {
+		// Look at retention BEFORE giving up. A capture that never started is
+		// precisely when coverage is most in doubt, and a missing or lost slot
+		// fails during START_REPLICATION -- so the old order guaranteed that the
+		// one report written to explain a vanished slot could not be reached by
+		// the failure a vanished slot causes.
+		reportRetention(ctx, *dsn, *slot)
 		fail("%v", err)
 	}
 	w := os.Stdout
@@ -118,8 +124,13 @@ func main() {
 		}
 		fmt.Fprintf(os.Stderr, "streamed %d committed transaction(s), %d row change(s), decoded with pgoutput\n",
 			len(envelopes), changes)
-		reportRetention(ctx, *dsn, *slot)
 	}
+	// Outside the -quiet branch on purpose. -quiet suppresses PROGRESS, and a
+	// coverage gap is not progress: it is the statement that silence from this
+	// source is no longer evidence that nothing happened. Reporting it only when
+	// the operator wanted a running commentary made the quietest deployment --
+	// the scripted one -- the blindest.
+	reportRetention(ctx, *dsn, *slot)
 }
 
 // stream runs the pipeline over the live source and returns this window's
