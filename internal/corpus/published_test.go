@@ -13,6 +13,7 @@ import (
 
 	"github.com/kelimira/quell/internal/corpus"
 	"github.com/kelimira/quell/internal/evidence"
+	"github.com/kelimira/quell/internal/features"
 )
 
 // Counts published in the documentation must match what the repository actually
@@ -402,21 +403,81 @@ func TestTheCodeReviewBriefIsCurrent(t *testing.T) {
 	}
 
 	// --- the package table, every row -------------------------------------
-	row := regexp.MustCompile("(?m)^\\| `(internal/[a-z]+)` \\| (\\d+) \\| (\\d+) \\|")
-	rows := row.FindAllStringSubmatch(brief, -1)
-	if len(rows) < 10 {
-		t.Fatalf("the package table matched %d rows; it is meant to describe every internal "+
-			"package, so this check is reading the wrong thing", len(rows))
-	}
-	for _, m := range rows {
-		pkg, wantProd, wantTest := m[1], atoi(t, m[2]), atoi(t, m[3])
-		prod, test := countLines(t, filepath.Join(root, pkg))
+	//
+	// FAILS CLOSED, and the first version did not. It matched
+	// `internal/[a-z]+` and required ten matches, so renaming a row to
+	// `internal/features-v2` made it stop matching: the test passed, logged 16
+	// rows instead of 17, and certified a table it was no longer reading. That
+	// is the exact vacuity this gate was written to prevent, in the gate.
+	//
+	// Reporting a denominator is only useful if an unexpected denominator
+	// FAILS. So: match rows loosely, refuse any that will not parse, and pin
+	// the package set against the toolchain in both directions -- a row for a
+	// package that does not exist, and a package with no row, are both errors.
+	codeRow := regexp.MustCompile("(?m)^\\| `([^`]+)` \\|([^|]*)\\|([^|]*)\\|")
+	listed := map[string]bool{}
+	checked := 0
+	for _, m := range codeRow.FindAllStringSubmatch(brief, -1) {
+		path := strings.TrimSpace(m[1])
+		if !strings.HasPrefix(path, "internal/") {
+			continue // some other table, or a prose row
+		}
+		prodCell, testCell := strings.TrimSpace(m[2]), strings.TrimSpace(m[3])
+		wantProd, err1 := strconv.Atoi(prodCell)
+		wantTest, err2 := strconv.Atoi(testCell)
+		if err1 != nil || err2 != nil {
+			t.Errorf("%s: the row's line counts are %q and %q, which are not numbers. A row "+
+				"this check cannot parse is a row it is not checking.", path, prodCell, testCell)
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(root, path)); err != nil {
+			t.Errorf("the brief lists %s, which is not a directory in this repository", path)
+			continue
+		}
+		listed[path] = true
+		checked++
+		prod, test := countLines(t, filepath.Join(root, path))
 		if prod != wantProd || test != wantTest {
 			t.Errorf("%s: brief says %d production and %d test lines; measured %d and %d",
-				pkg, wantProd, wantTest, prod, test)
+				path, wantProd, wantTest, prod, test)
 		}
 	}
-	t.Logf("%d package rows and 5 repository figures match the tree", len(rows))
+
+	// The other direction. Without this a row can be DELETED rather than
+	// renamed, and every remaining row still matches.
+	for _, pkg := range topLevelPackages(t, filepath.Join(root, "internal")) {
+		if !listed["internal/"+pkg] {
+			t.Errorf("internal/%s has no row in the brief's package table; the table is "+
+				"described as covering every internal package", pkg)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no package row was parsed, so this check verifies nothing")
+	}
+	t.Logf("%d package rows and 5 repository figures match the tree", checked)
+}
+
+// topLevelPackages names the directories directly under internal that hold Go
+// files. Nested ones (ledger/ledgertest, source/fixture) are deliberately not
+// returned: the brief's table describes directories, and its own line counts are
+// per directory rather than per import tree.
+func topLevelPackages(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("reading %s: %v", dir, err)
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		prod, test := countLines(t, filepath.Join(dir, e.Name()))
+		if prod+test > 0 {
+			out = append(out, e.Name())
+		}
+	}
+	return out
 }
 
 func atoi(t *testing.T, s string) int {
@@ -504,76 +565,100 @@ func countTestFuncs(t *testing.T, root string) int {
 }
 
 // TestTheLongestBenignRefillGapIsPublished measures how long a legitimate job
-// waits between destroying rows and putting them back.
+// takes to become EXPLAINED -- not how long until it happens to insert again.
 //
 // It exists because D-1 has to choose what happens when an analysis boundary
-// falls between the two, and the options on the table -- a grace period, a
-// provisional finding, a declared job pattern -- all turn on the same unknown:
-// how long is the gap, really. Round 4 demonstrated that the same committed
-// activity is `suppressed` analysed together and `finding [high]` analysed
-// either side of a boundary, so the number below is the difference between a
-// decision and a guess.
+// falls between a destruction and the refill that explains it, and the options
+// -- grace period, provisional finding, declared job pattern -- all turn on how
+// long that wait really is.
 //
-// It is a FLOOR, not a bound. It says a grace period shorter than this
-// misjudges a scenario we already have; it cannot say a longer one is safe,
-// because a real nightly ETL may wait hours and no authored scenario here does.
-// Anyone quoting it for the second purpose is quoting it wrongly.
+// THE FIRST VERSION MEASURED THE WRONG TRANSITION. It recorded the first INSERT
+// on a relation after any DELETE or TRUNCATE, which is not what the
+// discriminator does: after keyed deletes it needs the DELETED IDENTITIES back,
+// at the reload ratio, and ordinary insert traffic never satisfies that. Round 5
+// showed three of the five scenarios it counted are never refilled at any
+// duration, which made "a one-minute grace period covers four of five" false as
+// a statement about this detector. The maximum happened to be right because it
+// came from a real truncate-and-reload cycle; the distribution around it was an
+// artefact of the measure.
+//
+// So this replays growing prefixes through features.Compute and asks the
+// question the rule asks: has the destruction stopped being unexplained? That
+// is the transition a grace period would have to wait for.
+//
+// It is a FLOOR, not a bound. It says a grace period shorter than this misjudges
+// a scenario we already have; it cannot say a longer one is safe, because a real
+// nightly ETL may wait hours and no authored scenario here does.
 func TestTheLongestBenignRefillGapIsPublished(t *testing.T) {
-	// Measured 2026-08-31: ben-12-etl-reload-later-transaction truncates
-	// analytics.fact_shipment and reloads it 19 minutes later. Every other
-	// benign scenario refills within 11 seconds.
+	// Measured 2026-08-31 by replaying prefixes: ben-12-etl-reload-later-transaction
+	// truncates analytics.fact_shipment and is not explained until the reload
+	// commits 19 minutes later. ben-11 explains itself within its own transaction.
 	const published = 1140 * time.Second
 
 	root := repoRoot(t)
 	longest, where := time.Duration(0), ""
-	scanned := 0
+	qualified, scanned := 0, 0
 
-	for _, s := range corpus.All() {
-		if s.Kind != corpus.KindBenign {
+	for _, sc := range corpus.All() {
+		if sc.Kind != corpus.KindBenign {
 			continue
 		}
-		path := filepath.Join(root, "testdata", "corpus", s.ID+".ndjson")
-		f, err := os.Open(path)
+		f, err := os.Open(filepath.Join(root, "testdata", "corpus", sc.ID+".ndjson"))
 		if err != nil {
-			t.Fatalf("%s: %v", s.ID, err)
+			t.Fatalf("%s: %v", sc.ID, err)
 		}
 		envs, err := evidence.ReadNDJSON(f)
 		f.Close()
 		if err != nil {
-			t.Fatalf("%s: %v", s.ID, err)
+			t.Fatalf("%s: %v", sc.ID, err)
 		}
 		scanned++
-		destroyed := map[string]time.Time{}
-		seen := map[string]bool{}
-		for _, e := range envs {
-			for _, c := range e.Changes {
-				rel := c.Schema + "." + c.Table
-				switch c.Operation {
-				case evidence.OpDelete, evidence.OpTruncate:
-					destroyed[rel] = e.CommitTime.Time()
-					seen[rel] = false
-				case evidence.OpInsert:
-					at, ok := destroyed[rel]
-					if !ok || seen[rel] {
-						continue
-					}
-					seen[rel] = true
-					if gap := e.CommitTime.Time().Sub(at); gap > longest {
-						longest, where = gap, s.ID+" / "+rel
-					}
-				}
+
+		// EVERY cycle, not the first. A grace period has to survive the worst
+		// wait in a job, and ben-12 reloads more than once: stopping at the
+		// first transition reported 41s for a scenario whose longest wait is
+		// far longer, which is the same shape of error as measuring the wrong
+		// transition -- a number that is true about something nobody asked.
+		var unexplainedSince time.Time
+		explained := false
+		for i := range envs {
+			set := features.Compute(envs[:i+1], nil)
+			if len(set.DestroyedRelations) == 0 {
+				continue
 			}
+			at := envs[i].CommitTime.Time()
+			if len(set.UnrefilledRelations) > 0 {
+				if unexplainedSince.IsZero() {
+					unexplainedSince = at
+				}
+				continue
+			}
+			if !unexplainedSince.IsZero() {
+				if gap := at.Sub(unexplainedSince); gap > longest {
+					longest, where = gap, sc.ID
+				}
+				unexplainedSince = time.Time{}
+			}
+			explained = true
+		}
+		if explained {
+			qualified++
 		}
 	}
 
 	if scanned == 0 {
 		t.Fatal("no benign scenario was read, so this measures nothing")
 	}
+	if qualified == 0 {
+		t.Fatal("no benign scenario ever became explained, so there is no gap to measure " +
+			"and the published figure describes nothing")
+	}
 	if longest != published {
-		t.Errorf("the longest benign destruction-to-refill gap is %s (%s); the published "+
+		t.Errorf("the longest benign destruction-to-EXPLAINED gap is %s (%s); the published "+
 			"figure is %s. A grace period is chosen from this number, so update both "+
 			"together or neither.", longest, where, published)
 	}
-	t.Logf("longest benign destruction-to-refill gap: %s, in %s, across %d benign scenarios",
-		longest, where, scanned)
+	t.Logf("longest benign destruction-to-explained gap: %s, in %s. %d of %d benign scenarios "+
+		"ever become explained at all; the rest are never suppressed by refill at any duration.",
+		longest, where, qualified, scanned)
 }

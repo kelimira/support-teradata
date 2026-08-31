@@ -43,7 +43,7 @@ Three independent pieces of evidence converge on it:
 |---|---|
 | "Sudden drops in row or table counts" is the **first** signal a funded competitor lists for database ransomware detection | Eon, 2026 |
 | Elastio's own scanning does **not** detect a large table deletion | **Measured, 2026-08-20** — see §1.1.1 |
-| The write-ahead log can measure it **exactly** — no model, no heuristic, no entropy guess | PostgreSQL logical replication protocol |
+| The write-ahead log counts the committed row-level `DELETE` changes it carries **exactly** — no model, no heuristic, no entropy guess. It does not carry a removed-row count for `TRUNCATE`, a table size for proportion, or destructive DDL | PostgreSQL logical replication protocol |
 
 A validated signal, a **measured** coverage gap, and telemetry that can prove it
 precisely. That is a better-evidenced MVP than the four-category scope in `MVP.md`,

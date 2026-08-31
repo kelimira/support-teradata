@@ -152,7 +152,7 @@ basis of its agreement sentence. Every feature now declares the condition under
 which its value is evidence, and a run that destroyed nothing characterises no
 destruction.
 
-This is also why `modal_share` is **0.111..1 across the 21 scenarios that compute
+This is also why `modal_share` is **0.111..1 across the 23 scenarios that compute
 it**, not 0..1 across 24. Exactly three authored scenarios — `mal-16-partition-drop`,
 `ben-05n-ransom-text-in-tickets` and `ben-13-migration-backfill` — contain no
 destructive transaction, so their modal share is undefined rather than zero. A
@@ -170,7 +170,7 @@ refill ratio of 0, which is the same defect one predicate to the left. It is not
 a corner case — `ben-11-etl-reload-same-transaction` is a benign ETL scenario the
 corpus already contains, and §8.2.1 asks a design partner for a captured benign
 week, which is full of them. Correcting the gate moved `refill_ratio` from 20
-admissible scenarios to 17, and it is **18** of 24 now that the corpus carries one
+admissible scenarios to 17, and it is **18** of 26 now that the corpus carries one
 more benign scenario.
 
 The same root cause made the withheld *reason* false: every truncate-only run was

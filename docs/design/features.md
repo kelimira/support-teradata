@@ -95,7 +95,7 @@ What the corpus actually rests on, measured by ablation:
 | discriminator | applied? | removing it changes |
 |---|---|---|
 | proportion | yes | everything — it is the detector |
-| delete-then-refill | yes | **no verdict**: `ben-11`/`ben-12` go from `suppressed` to `undecidable`, which is a worse ANSWER but not a different one. Grading is 6/11/1 either way |
+| delete-then-refill | yes | **no verdict**: `ben-11`/`ben-12` go from `suppressed` to `undecidable`, which is a worse ANSWER but not a different one. Grading is 8/11/1 either way (6/11/1 when this was measured, before mal-12 and mal-13 were added) |
 | batch quantisation | **no** | nothing; it is recorded only |
 
 So detection today is proportion plus enrichment's gap check, and the two

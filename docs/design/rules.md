@@ -204,7 +204,9 @@ assert what the code computes.
 two are not symmetric. A false positive pages a human at 3am for a nightly purge
 and is how a detection product loses its audience. A false negative on a scenario
 the design already flags as hard is a documented limitation. `make rules` fails
-the build on the first and reports the second.
+the build on the first **unaccepted** false positive and reports the second.
+`ben-14-test-data-reseed` is named in the gate as an accepted one, so "zero" is
+the target rather than the current measurement; a second, unnamed one fails.
 
 #### `mix-02` is suppressed by a refill that refilled nothing
 

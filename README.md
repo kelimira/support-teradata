@@ -65,9 +65,14 @@ fused with attack events from the recovery side. Deciding what constitutes an
 incident is that layer's job and it can see more than one signal at a time. Quell's
 job is to make sure the incident, if there was one, is fully evidenced.
 
-The discriminators — refill, quantisation, key shape — still run. They annotate the
-signal rather than gate it, which carries strictly more information than a veto
-did. See [`docs/design/integration.md`](docs/design/integration.md) §12.3.
+The discriminators — refill, quantisation, key shape — still run, and every check
+state travels with the signal rather than collapsing into one weight. See
+[`docs/design/integration.md`](docs/design/integration.md) §12.3.
+
+**Annotating rather than gating is the proposed direction, not present
+behaviour.** A refill that suppresses produces `VerdictSuppressed`, and
+`signal.FromFinding` emits nothing for that verdict, so today the discriminator
+still gates emission. Whether it should is D-3.
 
 ## Why this scope
 
@@ -77,7 +82,7 @@ The scope is narrow on purpose. Three independent pieces of evidence converge on
 |---|---|
 | "Sudden drops in row or table counts" is the **first** signal a competitor lists for detecting ransomware inside databases | Eon, 2026 (public) |
 | Existing file-level scanning does **not** detect a large table deletion — the files stay valid and unencrypted, so there is nothing for a scanner to find | **Measured, 2026-08-20**: snapshots taken before and after a mass deletion were submitted to Elastio's own scan, which reported clean |
-| The write-ahead log measures it **exactly** — no model, no heuristic, no entropy guess | PostgreSQL logical replication protocol |
+| The write-ahead log counts the committed row-level `DELETE` changes it carries **exactly** — no model, no heuristic, no entropy guess. It does not carry a removed-row count for `TRUNCATE`, a table size for proportion, or destructive DDL | PostgreSQL logical replication protocol |
 
 A validated signal, a **measured** coverage gap, and telemetry that can prove it
 precisely. Widening the claim needs new evidence of the same quality.
@@ -267,8 +272,8 @@ single tick would hide which one is missing.
 
 | Clause | Status |
 |---|---|
-| **None on the benign set** | **one exception, accepted** — 1 false positive (`ben-14-test-data-reseed`) across 13 benign scenarios, 12 of which the gate grades (`ben-10` is not gradeable). It is named in the gate rather than counted, so a second one fails the build. `make rules` |
-| Findings on every malicious fixture | **6 of 9.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold. `mix-02` is now caught: refill compares identities rather than counting rows, so 357 unrelated inserts no longer excuse 383 deletions that never came back (#65, §6.8) |
+| **None on the benign set** | **one exception, accepted** — 1 HIGH **finding** (`ben-14-test-data-reseed`) across 13 benign scenarios, 12 of which the gate grades (`ben-10` is not gradeable). It is named in the gate rather than counted, so a second one fails the build. `make rules`. **This counts rule findings, not what Quell emits:** at the signal boundary the same 13 benign scenarios produce 1 HIGH, 8 INFO and 4 silent, because `undecidable` becomes an INFO signal. Eight INFO signals are not eight false positives — but until D-3 and D-5 say whether INFO reaches a person, this is a finding rate and not an alert rate, and it must not be quoted as one |
+| Findings on every malicious fixture | **8 of 11.** `mal-02`, `mal-03` and `mal-10b` fall below the reporting threshold. `mix-02` is now caught: refill compares identities rather than counting rows, so 357 unrelated inserts no longer excuse 383 deletions that never came back (#65, §6.8) |
 | Boundary error within one transaction | **not met, and for a structural reason.** Several estimators hit error exactly 0 — the documented "+14 late" is a fact about one threshold value, not the family. But zero-spurious needs a threshold ≥ 2000 while nominating at all needs ≤ 539, so **no fixed threshold can pass at any tuning** (#61). The clause also rests on 2 scenarios, effectively 1 |
 
 The benign clause is the one that had to hold, and it does. The three missed

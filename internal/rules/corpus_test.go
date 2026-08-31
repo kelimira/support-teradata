@@ -12,6 +12,7 @@ import (
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/features"
 	"github.com/kelimira/quell/internal/rules"
+	"github.com/kelimira/quell/internal/signal"
 )
 
 const corpusDir = "../../testdata/corpus"
@@ -343,4 +344,57 @@ func TestSeverityAndReasoningComeFromRealStreams(t *testing.T) {
 	if high != 8 {
 		t.Errorf("%d findings at high severity, expected 8 (medium: %d)", high, medium)
 	}
+}
+
+// WHAT THE BENIGN CORPUS EMITS, not what it grades.
+//
+// TestAgainstTheCorpus defines output as VerdictFinding, which is a valid
+// FINDING metric and not the product's output. signal.FromFinding also emits
+// `undecidable` as INFO, so the benign set is quieter in the gate than it is on
+// the wire. Round 5 measured the difference: 1 finding, 9 signals.
+//
+// This does not assert that nine is acceptable or that eight INFO signals are
+// eight false positives -- INFO may never reach a person. It asserts that the
+// number is KNOWN, so "one false positive across thirteen benign scenarios"
+// cannot be quoted as an alert rate while the emitted mix says something else.
+// When D-3 and D-5 define what each severity does, this is the number that
+// becomes a claim.
+func TestTheBenignSignalMixIsKnown(t *testing.T) {
+	sets := load(t)
+	kind := map[string]corpus.Kind{}
+	for _, s := range corpus.All() {
+		kind[s.ID] = s.Kind
+	}
+
+	var high, medium, info, silent int
+	for id, f := range sets {
+		if kind[id] != corpus.KindBenign {
+			continue
+		}
+		s, ok := signal.FromFinding(rules.Evaluate(f, rules.DefaultConfig()))
+		switch {
+		case !ok:
+			silent++
+		case s.Severity == "HIGH":
+			high++
+		case s.Severity == "MEDIUM":
+			medium++
+		default:
+			info++
+		}
+	}
+
+	// Measured 2026-08-31 across the 13 benign scenarios.
+	const wantHigh, wantMedium, wantInfo, wantSilent = 1, 0, 8, 4
+	if high != wantHigh || medium != wantMedium || info != wantInfo || silent != wantSilent {
+		t.Errorf("benign signal mix is %d HIGH, %d MEDIUM, %d INFO, %d silent; "+
+			"published is %d/%d/%d/%d. This is the number a false-positive claim would rest "+
+			"on, so change it and the README together or neither.",
+			high, medium, info, silent, wantHigh, wantMedium, wantInfo, wantSilent)
+	}
+	if high+medium+info+silent == 0 {
+		t.Fatal("no benign scenario was evaluated, so this measures nothing")
+	}
+	t.Logf("benign corpus emits %d HIGH, %d MEDIUM, %d INFO, %d silent across %d scenarios",
+		high, medium, info, silent, high+medium+info+silent)
 }
