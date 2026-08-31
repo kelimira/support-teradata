@@ -355,3 +355,106 @@ func TestASecondDeleteWithoutAFreshInsertIsNotChurnAgain(t *testing.T) {
 		}
 	}
 }
+
+// TRUNCATE -> INSERT -> TRUNCATE LEAVES AN EMPTY TABLE.
+//
+// The same defect as the keyed one above, on the path that does not use keys:
+// insertedAfterDestruction was a running count that no later destruction
+// reset, so the remembered insert outlived the row it described and the window
+// explained itself while the table was empty.
+func TestATruncateRevokesTheRefillItRemoved(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		tx(truncate(), op(evidence.OpInsert, 1), truncate()),
+	}, nil)
+
+	if f.RefillAfterTruncate {
+		t.Error("the table is empty, but the window reports a refill after truncate")
+	}
+	if len(f.UnrefilledRelations) == 0 {
+		t.Error("the table is empty, but no relation is reported as unrefilled")
+	}
+}
+
+// The suppressor must still suppress: a truncate followed by a reload that
+// leaves rows in place is the benign pattern, and revoking on destruction must
+// not cost us it.
+func TestATruncateFollowedByAReloadIsStillARefill(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		tx(truncate()),
+		tx(n(evidence.OpInsert, 100)...),
+	}, nil)
+
+	if !f.RefillAfterTruncate {
+		t.Error("a truncate followed by a reload is not reported as refilled")
+	}
+}
+
+// A row inserted after a truncate and then deleted is not standing evidence of
+// a reload. Without this, the revocation above could be stepped around with one
+// keyed insert and a delete instead of a second truncate.
+func TestARowInsertedAfterTruncateAndThenDeletedIsNotRefill(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		tx(truncate(), op(evidence.OpInsert, 1), op(evidence.OpDelete, 1)),
+	}, nil)
+
+	if f.RefillAfterTruncate {
+		t.Error("the only row put back was removed again, but the window reports a refill")
+	}
+}
+
+// Each relation's final state is its own. A window that truncates two tables
+// and reloads one must not let the reloaded one explain the empty one.
+func TestOneReloadedRelationDoesNotExplainAnotherLeftEmpty(t *testing.T) {
+	kept, emptied := "public.kept", "public.emptied"
+	f := features.Compute([]evidence.Envelope{
+		{Changes: []evidence.Change{
+			{Seq: 0, Schema: "public", Table: "kept", Operation: evidence.OpTruncate},
+			{Seq: 1, Schema: "public", Table: "emptied", Operation: evidence.OpTruncate},
+			{Seq: 2, Schema: "public", Table: "kept", Operation: evidence.OpInsert,
+				Key: key("id", "1"), New: key("id", "1")},
+		}},
+	}, nil)
+
+	if f.RefillAfterTruncate {
+		t.Errorf("one reloaded relation reports the whole window refilled; %s is still empty", emptied)
+	}
+	var sawEmptied bool
+	for _, rel := range f.UnrefilledRelations {
+		if rel == emptied {
+			sawEmptied = true
+		}
+		if rel == kept {
+			t.Errorf("%s was reloaded but is reported unrefilled", kept)
+		}
+	}
+	if !sawEmptied {
+		t.Errorf("%s was truncated and never reloaded, but is not reported unrefilled: %v",
+			emptied, f.UnrefilledRelations)
+	}
+}
+
+func truncate() evidence.Change {
+	return evidence.Change{Operation: evidence.OpTruncate}
+}
+
+// A truncate revokes KEYED refill evidence too, not only the count.
+//
+// Deleting rows, putting them back, then truncating leaves the table empty
+// while refilledKeys still says every deleted row returned. Nothing downstream
+// changes its verdict on that alone -- the truncate branch already reports the
+// relation unrefilled -- but RefillRatio is a number a person reads, and
+// reporting "everything that left came back" about an empty table is a false
+// statement in the evidence.
+//
+// Written because the mutation that removes only that revocation survived every
+// other test here.
+func TestATruncateRevokesKeyedRefillEvidence(t *testing.T) {
+	f := features.Compute([]evidence.Envelope{
+		tx(op(evidence.OpDelete, 1), op(evidence.OpInsert, 1), truncate()),
+	}, nil)
+
+	if f.RefillRatio != 0 {
+		t.Errorf("refill ratio is %v after a truncate emptied the table; the rows that "+
+			"came back were removed again", f.RefillRatio)
+	}
+}

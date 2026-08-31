@@ -120,7 +120,7 @@ corpus via `make rules`. Two discriminators ship, per the design's own YAGNI cal
 in §2 — proportion and delete-then-refill.
 
 ```text
-true positives   6
+true positives   8
 true negatives  11
 false positives  1   ben-14-test-data-reseed — accepted, see below
 false negatives  3   mal-02-escalating-blast-radius, mal-03-slow-destruction,

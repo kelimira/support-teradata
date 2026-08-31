@@ -16,7 +16,7 @@ work rather than in whichever backup happened to run last.
 
 
 > **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 21 packages,
-> 24 corpus scenarios and 8 commands exist, and the connector streams from a live
+> 26 corpus scenarios and 8 commands exist, and the connector streams from a live
 > PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,
 > and a slot-retention valve that fires: the first two hold — against a ledger
 > that now survives the process, which is what they were previously being
@@ -25,7 +25,7 @@ work rather than in whichever backup happened to run last.
 >
 > The central claim — that bulk deletion can be separated from routine database
 > work at an acceptable false-positive rate — has a **first answer, and it is
-> encouraging rather than settled**: **six of nine malicious scenarios caught,
+> encouraging rather than settled**: **eight of eleven malicious scenarios caught,
 > one false positive across thirteen benign ones**. Both halves carry caveats
 > worth reading before quoting them (§6.8). The corpus is authored and the
 > threshold is fitted to it, so the false-positive rate is a statement about this

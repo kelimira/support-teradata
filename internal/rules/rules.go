@@ -102,9 +102,25 @@ type Check struct {
 // only defensible if which rule can be established. Bump RulesetVersion when a
 // verdict could change for input that did not; bump FeatureVersion when a feature
 // value could.
+//
+// THE TWO CLAUSES OVERLAP, and reading them as exclusive is how a bump gets
+// missed. A change in this package moves a verdict directly. A change in
+// internal/features moves a feature value AND, through it, usually a verdict --
+// which satisfies the wording of the first clause without the ruleset having
+// changed at all. The finding id carries both versions, so the question to ask
+// is not "did a verdict change" but "which of the two things that produce a
+// verdict did I edit". Edit features, bump FeatureVersion; edit rules, bump
+// RulesetVersion; edit both, bump both.
+//
+// FeatureVersion 1 -> 2 on 2026-08-31: PR #191 made refill revocable by a later
+// delete and turned churn from a set into a count, then the truncate path got
+// the same treatment. Identical evidence produces different RowsChurned,
+// different Refilled, and different verdicts across that boundary. The bump was
+// missed on #191 itself and found by an outside review -- exactly the case the
+// paragraph above now exists to prevent.
 const (
 	RulesetVersion = "1"
-	FeatureVersion = "1"
+	FeatureVersion = "2"
 )
 
 // Finding is the versioned output of the rule stage.

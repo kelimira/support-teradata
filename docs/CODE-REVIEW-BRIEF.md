@@ -65,7 +65,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/signal` | 148 | 173 | The seam to Elastio's platform |
 | `internal/retention` | 491 | 1250 | What a replication slot is costing the database |
 | `internal/supervisor` | 280 | 711 | Keeps a source running across ordinary database failures |
-| `internal/corpus` | 2654 | 1514 | 24 labelled scenarios, benign and malicious together |
+| `internal/corpus` | 2654 | 1514 | 26 labelled scenarios, benign and malicious together |
 | `internal/replay` | 192 | 328 | Deterministic replay; a `Result` contains no wall-clock value |
 | `internal/boundary` | 322 | 332 | Measures how well an estimator locates where an attack began |
 | `internal/declared` | 250 | 269 | Job matching by description. **Zero production importers** — see §6 |
@@ -290,7 +290,7 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 24 scenarios, 507 test functions,
+people act on. The figures here: 20 captures, 26 scenarios, 507 test functions,
 135 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.

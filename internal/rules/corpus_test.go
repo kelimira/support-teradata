@@ -204,10 +204,15 @@ func TestAgainstTheCorpus(t *testing.T) {
 	// thing still fires" is not that. This is a ratchet: raise it when the number
 	// genuinely improves, and never lower it to make a change pass.
 	//
-	// The constant below is 6. This paragraph narrates a lowering to 5 that the
+	// The constant below is 8. This paragraph narrates a lowering to 5 that the
 	// constant does not reflect -- it was raised back and the note was left. An
 	// outside review read it as the current floor. Kept, corrected, because the
 	// reasoning is still the reason the floor is a ratchet:
+	//
+	// RAISED 6 -> 8 on 2026-08-31, which the rule above permits and this one
+	// earns: mal-12-delete-refill-delete and mal-13-truncate-refill-truncate
+	// were added because two rounds of outside review found evasions the other
+	// twenty-four scenarios could not see. Both grade as true positives.
 	//
 	// LOWERED 6 -> 5 (since restored), and the reason matters because the rule
 	// above forbids doing this for convenience. mix-02-gradual-onset was
@@ -229,7 +234,7 @@ func TestAgainstTheCorpus(t *testing.T) {
 	// deletes 383 rows from keys 1-3342 while the application inserts 357 at keys
 	// 500000-500478, and not one deleted key comes back. The row form scored that
 	// 0.932 and suppressed a 95.8% destruction.
-	const measuredTruePositives = 6
+	const measuredTruePositives = 8
 	if tp < measuredTruePositives {
 		t.Errorf("true positives fell to %d from a measured %d; the discriminators stopped detecting something they used to catch",
 			tp, measuredTruePositives)
@@ -330,7 +335,12 @@ func TestSeverityAndReasoningComeFromRealStreams(t *testing.T) {
 	// 5 -> 6 with mix-02, which #65 recovered: refill compares identities now, so
 	// a 95.8% destruction beside ordinary insert traffic is no longer read as a
 	// reload of itself.
-	if high != 6 {
-		t.Errorf("%d findings at high severity, expected 6 (medium: %d)", high, medium)
+	//
+	// 6 -> 8 on 2026-08-31 with mal-12 and mal-13, the two final-state evasions
+	// outside review found. Both destroy a whole relation and neither is
+	// explained, so both are high; a mix that put either at medium would mean
+	// the revocation landed but the severity did not follow it.
+	if high != 8 {
+		t.Errorf("%d findings at high severity, expected 8 (medium: %d)", high, medium)
 	}
 }

@@ -134,11 +134,41 @@ func TestPublishedCountsMatchTheRepository(t *testing.T) {
 // version carried a "twentyfour" key that \w+ could never match, which implied
 // hyphenated forms were handled when they were not -- and the only spelled-out
 // 24 in the tree is hyphenated.
+// The list held "twentyfour" as its own entry, so growing the corpus by two
+// meant editing this map -- a manual step between "the corpus changed" and "the
+// check works again", which is the shape of a check that eventually gets
+// deleted for being annoying. Composed instead: a tens word may carry a units
+// word, so twenty-six needs no entry and neither does the next one.
 var words = map[string]int{
 	"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
 	"eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
 	"fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
-	"nineteen": 19, "twenty": 20, "twentyfour": 24,
+	"nineteen": 19,
+}
+
+var tens = map[string]int{
+	"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+	"sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+
+// spelled reads a written number, with or without its hyphen: "six", "twenty",
+// "twenty-six", "twentysix".
+func spelled(word string) (int, bool) {
+	w := strings.ToLower(strings.ReplaceAll(word, "-", ""))
+	if n, ok := words[w]; ok {
+		return n, true
+	}
+	if n, ok := tens[w]; ok {
+		return n, true
+	}
+	for t, tv := range tens {
+		if rest, cut := strings.CutPrefix(w, t); cut && rest != "" {
+			if u, ok := words[rest]; ok && u < 10 {
+				return tv + u, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func allNumbers(doc, pattern string) []int {
@@ -152,7 +182,7 @@ func allNumbers(doc, pattern string) []int {
 				out = append(out, n)
 				break
 			}
-			if n, ok := words[strings.ToLower(strings.ReplaceAll(g, "-", ""))]; ok {
+			if n, ok := spelled(g); ok {
 				out = append(out, n)
 				break
 			}

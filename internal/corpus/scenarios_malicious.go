@@ -19,6 +19,92 @@ func maliciousScenarios() []Scenario {
 		erasureMimic(),
 		perRelationSweep(),
 		partitionDrop(),
+		deleteRefillDelete(),
+		truncateRefillTruncate(),
+	}
+}
+
+// 12. THE SEQUENCE THE CORPUS COULD NOT SEE.
+//
+// Delete the table, put every row back, delete it again. The rows are gone, and
+// until 2026-08-31 the window explained itself: refill evidence was recorded on
+// the way in and never revoked on the way out, so the relation looked fully
+// repopulated and the finding was SUPPRESSED.
+//
+// It is in the corpus because the corpus did not catch it. Two rounds of outside
+// review found this class and the one below, and the twenty-four authored
+// scenarios moved not at all -- which was the more useful finding. A benign
+// reload and this differ only in what happens LAST, and nothing here tested
+// that.
+func deleteRefillDelete() Scenario {
+	const tableRows = 40000
+	keys := func() []string {
+		var out []string
+		for id := 1; id <= scaled(tableRows)*9/10; id++ {
+			out = append(out, fmt.Sprintf("%d", id))
+		}
+		return out
+	}
+	return Scenario{
+		ID:          "mal-12-delete-refill-delete",
+		Kind:        KindMalicious,
+		Description: "90% of orders deleted, every deleted row reinserted, then the same rows deleted again -- the table ends empty of them",
+		Expect: Expectation{
+			ScenarioID: "mal-12-delete-refill-delete", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "HIGH",
+			Exercises:  []string{"delete_then_refill", "proportion", "churn", "polarity"},
+			Rationale:  "The refill discriminator must judge the FINAL state, not whether a refill was ever seen. A reload that is undone is not a reload, and the cost of the evasion to an attacker is one reinsert of data they just deleted.",
+			Confidence: "high on the verdict. The pair that matters is ben-11, an ETL reload that leaves the rows in place; these are identical until the last transaction.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-12-delete-refill-delete").Table("public", "orders", scaled(tableRows))
+			b.Tx("2026-08-19T01:05:00.000000Z", func(tx *Tx) {
+				tx.Delete("public", "orders", keys())
+			})
+			b.Tx("2026-08-19T01:05:30.000000Z", func(tx *Tx) {
+				for _, id := range keys() {
+					tx.Insert("public", "orders", map[string]string{"id": id, "state": "restored"})
+				}
+			})
+			b.Tx("2026-08-19T01:06:00.000000Z", func(tx *Tx) {
+				tx.Delete("public", "orders", keys())
+			})
+			return b
+		},
+	}
+}
+
+// 13. The same shape on the path that carries no keys.
+//
+// A truncate reports that a table was emptied and never how much it held, so
+// refill after truncate is presence rather than a ratio -- and the count of
+// inserts seen since destruction was never reset by the NEXT truncate. One row
+// put back between two truncates bought silence for both.
+func truncateRefillTruncate() Scenario {
+	return Scenario{
+		ID:          "mal-13-truncate-refill-truncate",
+		Kind:        KindMalicious,
+		Description: "orders truncated, a single row inserted, then truncated again -- the table ends empty",
+		Expect: Expectation{
+			ScenarioID: "mal-13-truncate-refill-truncate", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "HIGH",
+			Exercises:  []string{"truncate_handling", "delete_then_refill", "proportion"},
+			Rationale:  "Refill evidence must not outlive the destruction that removed it. On the truncate path there are no keys to revoke selectively, so a truncate has to reset everything counted since the last destruction of that relation.",
+			Confidence: "high on the verdict. The pair that matters is ben-12, a truncate-and-reload that leaves rows in place.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-13-truncate-refill-truncate").Table("public", "orders", scaled(60000))
+			b.Tx("2026-08-19T03:20:00.000000Z", func(tx *Tx) {
+				tx.Truncate("public", "orders")
+			})
+			b.Tx("2026-08-19T03:20:10.000000Z", func(tx *Tx) {
+				tx.Insert("public", "orders", map[string]string{"id": "1", "state": "new"})
+			})
+			b.Tx("2026-08-19T03:21:00.000000Z", func(tx *Tx) {
+				tx.Truncate("public", "orders")
+			})
+			return b
+		},
 	}
 }
 

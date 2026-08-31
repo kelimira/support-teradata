@@ -85,9 +85,9 @@ each withheld for a different and legitimate reason:
 | Feature | Outcome | Why |
 |---|---|---|
 | `refill_ratio` | **outside** — captured 3.4, corpus 0..0 | since #65 this measures IDENTITY, and no corpus scenario returns a row it deleted — see below |
-| `modal_share` | within — 0.909 vs 0.111..1 (21 scenarios) | — |
-| `prefix_extent` | within — 0.294 vs 0.002..0.92 (6 scenarios) | — |
-| `key_density` | within — 1 vs 0.115..1 (6 scenarios) | — |
+| `modal_share` | within — 0.909 vs 0.111..1 (23 scenarios) | — |
+| `prefix_extent` | within — 0.294 vs 0.002..1 (7 scenarios) | — |
+| `key_density` | within — 1 vs 0.115..2 (7 scenarios) | — |
 | `proportion` | not computable | no destroyed relation had a known size; a capture carries no catalog |
 | `destructive_share` | **vacuous** | the corpus spans the whole 0..1 domain |
 
@@ -265,7 +265,7 @@ false flag — no longer happens, because the flag now gates the value.
 Every feature therefore declares the condition under which its value is evidence,
 and `ExtentObserved` is what catches this case.
 
-**`prefix_extent` and `key_density` are admissible in only 6 of 24 authored
+**`prefix_extent` and `key_density` are admissible in only 7 of 26 authored
 scenarios.** Eighteen cannot compute them, so any conclusion resting on those two
 features rests on a quarter of the corpus.
 
@@ -392,7 +392,7 @@ It is not the acceptance bar; §8.2.1 is.
 | 15 | Duplicate delivery of fixture 1 | One finding, not two | Idempotency |
 | 16 | **Partition drop: table size collapses, zero stream events** | Observation with an explicit gap, **not** a detection | The invisible path (§6.3) |
 
-**Built and generated in `internal/corpus`**, twenty-four scenarios: eleven
+**Built and generated in `internal/corpus`**, twenty-six scenarios: thirteen
 malicious and thirteen benign. Three additions the table above does not list, all from
 designing the fixtures rather than from reasoning about them:
 

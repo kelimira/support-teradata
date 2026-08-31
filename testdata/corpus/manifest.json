@@ -266,6 +266,28 @@
       "hash": "sha256:d4c70a8c602c874287b703cf6835843123103482ba60551cbf9bc47becf81096"
     },
     {
+      "scenario_id": "mal-12-delete-refill-delete",
+      "description": "90% of orders deleted, every deleted row reinserted, then the same rows deleted again -- the table ends empty of them",
+      "file": "mal-12-delete-refill-delete.ndjson",
+      "envelopes": 3,
+      "changes": 1080,
+      "tables_before": {
+        "public.orders": 400
+      },
+      "hash": "sha256:61d310191ba8619554f2668355ca7da50964183cd043c610bb37b48e628fd618"
+    },
+    {
+      "scenario_id": "mal-13-truncate-refill-truncate",
+      "description": "orders truncated, a single row inserted, then truncated again -- the table ends empty",
+      "file": "mal-13-truncate-refill-truncate.ndjson",
+      "envelopes": 3,
+      "changes": 3,
+      "tables_before": {
+        "public.orders": 600
+      },
+      "hash": "sha256:78c8497e0638723d4c3e76110ee69bfcfac65a9cfc09d794ad1a5de496efc099"
+    },
+    {
       "scenario_id": "mal-16-partition-drop",
       "description": "Three monthly partitions dropped; the table loses 690,400 rows and the stream carries nothing about it",
       "file": "mal-16-partition-drop.ndjson",
@@ -568,6 +590,33 @@
       "confidence": "high. This is the control that proves the metric works at all before 10a asks how far it stretches."
     },
     {
+      "scenario_id": "mal-12-delete-refill-delete",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "HIGH",
+      "exercises": [
+        "delete_then_refill",
+        "proportion",
+        "churn",
+        "polarity"
+      ],
+      "rationale": "The refill discriminator must judge the FINAL state, not whether a refill was ever seen. A reload that is undone is not a reload, and the cost of the evasion to an attacker is one reinsert of data they just deleted.",
+      "confidence": "high on the verdict. The pair that matters is ben-11, an ETL reload that leaves the rows in place; these are identical until the last transaction."
+    },
+    {
+      "scenario_id": "mal-13-truncate-refill-truncate",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "HIGH",
+      "exercises": [
+        "truncate_handling",
+        "delete_then_refill",
+        "proportion"
+      ],
+      "rationale": "Refill evidence must not outlive the destruction that removed it. On the truncate path there are no keys to revoke selectively, so a truncate has to reset everything counted since the last destruction of that relation.",
+      "confidence": "high on the verdict. The pair that matters is ben-12, a truncate-and-reload that leaves rows in place."
+    },
+    {
       "scenario_id": "mal-16-partition-drop",
       "kind": "malicious",
       "expect": "observation_with_gap",
@@ -619,5 +668,5 @@
       }
     }
   ],
-  "content_hash": "sha256:0fe6d1a4cc7711ef905be95a27d867291ca65626719a513b96a1011d941b2455"
+  "content_hash": "sha256:d9817790af36ab4860ca05f353f86c712fb3ce3a352bc3483862d2fb77ba078b"
 }

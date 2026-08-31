@@ -452,6 +452,14 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 					if _, created := insertedKeys[rel][id]; created {
 						churnCount[rel]++
 						delete(insertedKeys[rel], id)
+						// A row put back and then removed is not standing
+						// refill evidence either. Guarded rather than
+						// decremented blindly: an insert BEFORE any
+						// destruction was never counted, so its later delete
+						// must not take the count below what remains.
+						if insertedAfterDestruction[rel] > 0 {
+							insertedAfterDestruction[rel]--
+						}
 					}
 				}
 			case evidence.OpInsert:
@@ -487,6 +495,19 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 				destructiveHere++
 				truncatedPerRelation[rel] = true
 				destroyedYet[rel] = true
+				// A TRUNCATE REVOKES THE REFILL IT JUST REMOVED.
+				//
+				// This is the same defect as the keyed one fixed for DELETE:
+				// evidence that granted suppression must not survive the
+				// operation that destroyed it. TRUNCATE -> INSERT -> TRUNCATE
+				// left the table empty and the window explained, because the
+				// remembered insert outlived the row it described.
+				//
+				// A truncate carries no keys, so there is nothing to revoke
+				// selectively -- it removed everything, so everything counted
+				// since the last destruction of this relation is gone.
+				insertedAfterDestruction[rel] = 0
+				delete(refilledKeys, rel)
 			}
 
 			// THE PROTOCOL FIRST, THE COLUMN COUNT SECOND.
