@@ -125,6 +125,31 @@ today (§12.5).*
     Proportion 100% (size known). Refill by count 0.00, by identity 0.00.
     Keys contiguous 1-4902. Not matched to any declared job.
 
+### 12.2.1 A coverage gap is reported as a gap, not a status
+
+Greg confirmed on 2026-08-30 that Quell is a monitor: an operator acts on an
+alert. That makes **silence load-bearing** — it has to mean *nothing happened*. If
+it can also mean *we were blind for a while*, nobody can tell the two apart, and
+the product is unreliable in the one way that matters.
+
+Two observations mean the record has a hole, and `retentionLine` now leads with
+them rather than reporting them as fields:
+
+- **`wal_status = lost`** — the server has already discarded write-ahead log this
+  slot still required. Whatever committed in that range was never read and cannot
+  be re-read.
+- **The slot no longer exists** — the position went with it, so nothing since the
+  last acknowledgement is reachable from this source.
+
+Both print `COVERAGE GAP` and say plainly that silence from this source is no
+longer evidence that nothing happened. Everything else `retentionLine` reports
+answers a different question — what the slot is costing the database — and a slot
+doing its job stays a cost report. An alarm that fires on healthy slots trains an
+operator to ignore the one that matters.
+
+Note what this does *not* do: no repair, no backfill, no re-read. The log is gone.
+The honest response is to say so.
+
 ### 12.3.0 The shape the platform consumes
 
 `internal/signal` translates a finding into the shape Elastio's scoring layer

@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -443,8 +444,27 @@ func reportRetention(ctx context.Context, dsn, slot string) {
 // healthy. Neither is reachable from a test that needs a live server, which is
 // why neither had one.
 func retentionLine(obs retention.Observation, slot string) string {
+	// COVERAGE IS REPORTED BEFORE COST.
+	//
+	// Everything below this point answers "what is this slot costing the
+	// database". The two cases here answer a different and worse question:
+	// whether there is a hole in the record. Greg confirmed on 2026-08-30 that
+	// Quell is a monitor -- "they are investigating an alert" -- and for a
+	// monitor silence has to mean nothing happened. If it can also mean we were
+	// blind for a while, an operator cannot tell the two apart, and the product
+	// is unreliable in the one way that matters.
+	//
+	// So a lost slot is not a status word inside a sentence about megabytes. It
+	// is the sentence.
 	if !obs.Exists {
-		return fmt.Sprintf("retention: slot %s is gone", slot)
+		return fmt.Sprintf("retention: COVERAGE GAP -- slot %s is gone, so the position it held is gone with it; "+
+			"anything committed since the last acknowledgement cannot be read from this source, and silence "+
+			"from it is not evidence that nothing happened", slot)
+	}
+	if strings.EqualFold(obs.Status, "lost") {
+		return fmt.Sprintf("retention: COVERAGE GAP -- the server reports slot %s as lost, so write-ahead log this "+
+			"slot still required has already been discarded. Whatever committed in the discarded range was never "+
+			"read and cannot be re-read; silence from this source is not evidence that nothing happened", slot)
 	}
 
 	// Three states, not two. "The server would not say" is not "there is no

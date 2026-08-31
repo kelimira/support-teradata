@@ -580,3 +580,58 @@ func TestAWindowWithNoTransactionsIsRefused(t *testing.T) {
 		t.Errorf("refused for the wrong reason: %v", err)
 	}
 }
+
+// A LOST SLOT IS A HOLE IN THE RECORD, NOT A STATUS WORD.
+//
+// Greg confirmed Quell is a monitor: an operator acts on an alert, so silence has
+// to mean nothing happened. When the server reports wal_status=lost it has already
+// discarded log this slot required, and whatever committed in that range was never
+// read and cannot be re-read. Reporting that as `status "lost"` inside a sentence
+// about megabytes buries the one fact that makes silence untrustworthy.
+func TestALostSlotIsReportedAsACoverageGap(t *testing.T) {
+	line := retentionLine(retention.Observation{
+		Slot: "s", Exists: true, Status: "lost", HeldBytes: 1 << 20,
+	}, "s")
+
+	if !strings.Contains(line, "COVERAGE GAP") {
+		t.Fatalf("a lost slot is not reported as a coverage gap: %q", line)
+	}
+	if !strings.Contains(line, "cannot be re-read") {
+		t.Errorf("the line does not say the loss is unrecoverable: %q", line)
+	}
+	if !strings.Contains(line, "not evidence that nothing happened") {
+		t.Errorf("the line does not say silence is untrustworthy after this: %q", line)
+	}
+	if strings.Contains(line, "holds") {
+		t.Errorf("a lost slot is described by what it is holding, which is the wrong subject: %q", line)
+	}
+}
+
+// A vanished slot is the same class of loss and must read the same way: the
+// position went with it, so nothing since the last acknowledgement is reachable.
+func TestAVanishedSlotIsAlsoACoverageGap(t *testing.T) {
+	line := retentionLine(retention.Observation{Slot: "s", Exists: false}, "s")
+	if !strings.Contains(line, "COVERAGE GAP") {
+		t.Errorf("a vanished slot is not reported as a coverage gap: %q", line)
+	}
+	if !strings.Contains(line, "not evidence that nothing happened") {
+		t.Errorf("the line does not say silence is untrustworthy after this: %q", line)
+	}
+}
+
+// The ordinary path must not acquire the alarm. A slot doing its job is a cost
+// report, and a coverage gap that fires on healthy slots is noise that trains an
+// operator to ignore the one that matters.
+func TestAHealthySlotIsNotACoverageGap(t *testing.T) {
+	for _, st := range []string{"reserved", "extended", "unreserved"} {
+		line := retentionLine(retention.Observation{
+			Slot: "s", Exists: true, Status: st, HeldBytes: 1 << 20, ServerCapped: true,
+		}, "s")
+		if strings.Contains(line, "COVERAGE GAP") {
+			t.Errorf("status %q reported as a coverage gap: %q", st, line)
+		}
+		if !strings.Contains(line, "holds") {
+			t.Errorf("status %q lost its cost report: %q", st, line)
+		}
+	}
+}
