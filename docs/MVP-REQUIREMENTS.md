@@ -359,17 +359,33 @@ Greg, 2026-08-30: *"They are investigating an alert."* Quell is a **monitor**.
 
 ## What is left to build
 
-Three items. Everything else already exists: capture, ledger and durability,
-determinism and replay, the corpus, slot-retention detection, both discriminators,
-per-relation counting, and the recovery point on findings.
+**Status, 2026-08-30.** Two of three done and merged.
 
-| # | Gap | Estimate |
+| # | Gap | State |
 |---|---|---|
-| **G1** | **Per-table limit rule.** Compare each relation's window total against a configured ceiling and raise when exceeded. Config surface, rule, tests, corpus expectations. | **1 day** |
-| **G2** | **Emit a signal in the SAD's contract** — `detector_id`, `severity`, `confidence`, `correlation_key`, `commit_time`, `event_ref`, with `rules.Evaluate`'s checks as its evidence. | **1 day** |
-| **G3** | **Surface the coverage gap.** `internal/retention` already detects `wal_status=lost` and is already wired into `cmd/quell-stream`. Needed: a `lost` verdict becomes an operator-visible event, not only an assessment. | **½ day** |
+| **G1** | Per-table declared limit | **merged** — #183 / PR #186. `Config.Limits`, `declared-limit` check, `Check.Raises`, `quell -limits <file>`. Demonstrated on `ben-08-purge-unbatched`: no limit gives `UNDECIDABLE`, a limit of 500 gives `FINDING [high]` naming relation, count and limit |
+| **G2** | Signal in the SAD's contract | **merged** — #184 / PR #187. `internal/signal`, `quell -signal <file>`. Silence writes no file; undecidable is INFO; confidence derived; all three check states survive the translation |
+| **G3** | Surface the coverage gap | **open** — #185. `internal/retention` already detects `wal_status=lost` and is already wired into `cmd/quell-stream`; what is missing is that a `Lost` verdict becomes an operator-visible event rather than only an assessment. Estimated half a day |
 
-**Total: about 2½ days.**
+G3 is the one the monitor answer made *more* important, not less: for a monitor,
+silence has to mean nothing happened, and a slot that lost its WAL is the single
+case where it currently would not.
+
+### Loose ends that are Gary's call, not work
+
+- **`docs/Greg_design/` is untracked and deliberately uncommitted.** It holds Greg's
+  two `.docx` files, both footered *ELASTIO INTERNAL — NOT FOR EXTERNAL
+  DISTRIBUTION*, plus review notes and screenshots. `git add -A` sweeps them in;
+  putting Elastio-internal documents into a repo is a decision, not a default.
+- **`.DS_Store` is not in `.gitignore`** and two are untracked in the tree.
+- **The FR-9 comment on the SAD now reads wrong.** It implies Greg is under-built.
+  He is not — he answered the product question and his rule fits his product. The
+  *contradiction* finding stands (SAD 6.1 / 6.3 / 8.11 genuinely disagree); the
+  "acknowledge only after durable storage" recommendation should become "here is
+  why the contradiction matters for a monitor". Gary is editing the SAD by hand.
+- **The deck's memory claim** says "a very large transaction is held whole in
+  memory"; the tight bound is "a whole window of transactions". Gary's call:
+  leave it, on the grounds that the distinction is not one a reader can act on.
 
 ### Two gaps that closed without work
 
