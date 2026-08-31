@@ -9,8 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kelimira/quell/internal/corpus"
+	"github.com/kelimira/quell/internal/evidence"
 )
 
 // Counts published in the documentation must match what the repository actually
@@ -352,4 +354,226 @@ func TestNoInternalDocumentsAreTracked(t *testing.T) {
 		}
 	}
 	t.Logf("%d tracked files, none of them Elastio-internal documents", checked)
+}
+
+// TestTheCodeReviewBriefIsCurrent. The brief is the document handed to an
+// outside reviewer, and it asks them to independently recompute every figure it
+// publishes. Round 4 did, and found it wrong in five places at once: it said
+// "26 labelled scenarios" and, six lines later, "24 corpus scenarios" -- the
+// same document contradicting itself -- plus a stale test count, file count and
+// package line counts.
+//
+// The response to round 3 had leaned on this repository's published-figure
+// gates as the reason its numbers could be trusted. Those gates read README,
+// MVP-DESIGN and design/testing. They had never read the brief. A gate's scope
+// is part of its claim, and describing it more broadly than it reaches is how a
+// document ends up trusted for a reason that does not apply to it.
+//
+// So this reads the brief. The package table is checked row by row rather than
+// spot-checked, because the two figures that drifted were in rows nobody had
+// reason to look at.
+func TestTheCodeReviewBriefIsCurrent(t *testing.T) {
+	root := repoRoot(t)
+	brief := readFile(t, filepath.Join(root, "docs", "CODE-REVIEW-BRIEF.md"))
+
+	// --- the repository-wide figures -------------------------------------
+	for _, tc := range []struct {
+		what    string
+		pattern string
+		want    int
+	}{
+		{"Go files", `(\d+) Go files`, countGoFiles(t, root)},
+		{"test functions", `(\d+) test functions`, countTestFuncs(t, root)},
+		{"corpus scenarios", `(\d+) corpus scenarios`, len(corpus.All())},
+		{"corpus scenarios", `(\d+) labelled scenarios`, len(corpus.All())},
+		{"corpus scenarios", `(\d+) scenarios, \d+ test functions`, len(corpus.All())},
+	} {
+		found := allNumbers(brief, tc.pattern)
+		if len(found) == 0 {
+			t.Errorf("CODE-REVIEW-BRIEF.md: no %s figure matched /%s/. A check that matches "+
+				"nothing is not a passing check.", tc.what, tc.pattern)
+			continue
+		}
+		for _, got := range found {
+			if got != tc.want {
+				t.Errorf("CODE-REVIEW-BRIEF.md publishes %d %s; the repository has %d", got, tc.what, tc.want)
+			}
+		}
+	}
+
+	// --- the package table, every row -------------------------------------
+	row := regexp.MustCompile("(?m)^\\| `(internal/[a-z]+)` \\| (\\d+) \\| (\\d+) \\|")
+	rows := row.FindAllStringSubmatch(brief, -1)
+	if len(rows) < 10 {
+		t.Fatalf("the package table matched %d rows; it is meant to describe every internal "+
+			"package, so this check is reading the wrong thing", len(rows))
+	}
+	for _, m := range rows {
+		pkg, wantProd, wantTest := m[1], atoi(t, m[2]), atoi(t, m[3])
+		prod, test := countLines(t, filepath.Join(root, pkg))
+		if prod != wantProd || test != wantTest {
+			t.Errorf("%s: brief says %d production and %d test lines; measured %d and %d",
+				pkg, wantProd, wantTest, prod, test)
+		}
+	}
+	t.Logf("%d package rows and 5 repository figures match the tree", len(rows))
+}
+
+func atoi(t *testing.T, s string) int {
+	t.Helper()
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatalf("%q is not a number: %v", s, err)
+	}
+	return n
+}
+
+// countLines counts .go lines in one directory, production and test separately.
+// Not recursive, because the brief's table describes directories rather than
+// import trees -- internal/ledger's nested ledgertest is its own row's business.
+func countLines(t *testing.T, dir string) (prod, test int) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("reading %s: %v", dir, err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatalf("reading %s: %v", e.Name(), err)
+		}
+		n := strings.Count(string(b), "\n")
+		if strings.HasSuffix(e.Name(), "_test.go") {
+			test += n
+		} else {
+			prod += n
+		}
+	}
+	return prod, test
+}
+
+func countGoFiles(t *testing.T, root string) int {
+	t.Helper()
+	n := 0
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && d.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".go") {
+			n++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking %s: %v", root, err)
+	}
+	return n
+}
+
+func countTestFuncs(t *testing.T, root string) int {
+	t.Helper()
+	n := 0
+	fn := regexp.MustCompile(`(?m)^func Test`)
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && d.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		n += len(fn.FindAllIndex(b, -1))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking %s: %v", root, err)
+	}
+	return n
+}
+
+// TestTheLongestBenignRefillGapIsPublished measures how long a legitimate job
+// waits between destroying rows and putting them back.
+//
+// It exists because D-1 has to choose what happens when an analysis boundary
+// falls between the two, and the options on the table -- a grace period, a
+// provisional finding, a declared job pattern -- all turn on the same unknown:
+// how long is the gap, really. Round 4 demonstrated that the same committed
+// activity is `suppressed` analysed together and `finding [high]` analysed
+// either side of a boundary, so the number below is the difference between a
+// decision and a guess.
+//
+// It is a FLOOR, not a bound. It says a grace period shorter than this
+// misjudges a scenario we already have; it cannot say a longer one is safe,
+// because a real nightly ETL may wait hours and no authored scenario here does.
+// Anyone quoting it for the second purpose is quoting it wrongly.
+func TestTheLongestBenignRefillGapIsPublished(t *testing.T) {
+	// Measured 2026-08-31: ben-12-etl-reload-later-transaction truncates
+	// analytics.fact_shipment and reloads it 19 minutes later. Every other
+	// benign scenario refills within 11 seconds.
+	const published = 1140 * time.Second
+
+	root := repoRoot(t)
+	longest, where := time.Duration(0), ""
+	scanned := 0
+
+	for _, s := range corpus.All() {
+		if s.Kind != corpus.KindBenign {
+			continue
+		}
+		path := filepath.Join(root, "testdata", "corpus", s.ID+".ndjson")
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("%s: %v", s.ID, err)
+		}
+		envs, err := evidence.ReadNDJSON(f)
+		f.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", s.ID, err)
+		}
+		scanned++
+		destroyed := map[string]time.Time{}
+		seen := map[string]bool{}
+		for _, e := range envs {
+			for _, c := range e.Changes {
+				rel := c.Schema + "." + c.Table
+				switch c.Operation {
+				case evidence.OpDelete, evidence.OpTruncate:
+					destroyed[rel] = e.CommitTime.Time()
+					seen[rel] = false
+				case evidence.OpInsert:
+					at, ok := destroyed[rel]
+					if !ok || seen[rel] {
+						continue
+					}
+					seen[rel] = true
+					if gap := e.CommitTime.Time().Sub(at); gap > longest {
+						longest, where = gap, s.ID+" / "+rel
+					}
+				}
+			}
+		}
+	}
+
+	if scanned == 0 {
+		t.Fatal("no benign scenario was read, so this measures nothing")
+	}
+	if longest != published {
+		t.Errorf("the longest benign destruction-to-refill gap is %s (%s); the published "+
+			"figure is %s. A grace period is chosen from this number, so update both "+
+			"together or neither.", longest, where, published)
+	}
+	t.Logf("longest benign destruction-to-refill gap: %s, in %s, across %d benign scenarios",
+		longest, where, scanned)
 }

@@ -90,7 +90,7 @@ func truncateRefillTruncate() Scenario {
 			Expect: OutcomeFinding, Severity: "HIGH",
 			Exercises:  []string{"truncate_handling", "delete_then_refill", "proportion"},
 			Rationale:  "Refill evidence must not outlive the destruction that removed it. On the truncate path there are no keys to revoke selectively, so a truncate has to reset everything counted since the last destruction of that relation.",
-			Confidence: "high on the verdict. The pair that matters is ben-12, a truncate-and-reload that leaves rows in place.",
+			Confidence: "HIGH as regression coverage, LOW as discrimination evidence, and the difference matters. This exact sequence is also a staging-table lifecycle: clear the table, load working rows, finish the job, clear it again. The stream shows the same thing in both stories, so the malicious label here is authored rather than observed. It proves the final-state logic is right; it does not show that Quell can tell an attack from a staging table, and it must not be counted as if it did. The benign twin is filed and waits on D-3, because what the pair should return is the decision rather than a score to preserve.",
 		},
 		Build: func() *Builder {
 			b := NewBuilder("mal-13-truncate-refill-truncate").Table("public", "orders", scaled(60000))
