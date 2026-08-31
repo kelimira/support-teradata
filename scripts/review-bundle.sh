@@ -26,7 +26,7 @@ emit "Quell — production source"  "$OUT/quell-source.md" -name '*.go' -not -na
 emit "Quell — tests"              "$OUT/quell-tests.md"  -name '*_test.go'
 
 { printf '# Quell — documents\n\nGenerated from quell @ %s\n' "$(git rev-parse --short HEAD)"
-  for f in docs/CODE-REVIEW-BRIEF.md docs/REVIEW-RESPONSE.md docs/REVIEW-RESPONSE-R2.md docs/REVIEW-RESPONSE-R3.md docs/REVIEW-RESPONSE-R4.md docs/REVIEW-RESPONSE-R5.md CLAUDE.md docs/MVP-DESIGN.md docs/MVP-REQUIREMENTS.md README.md; do
+  for f in docs/CODE-REVIEW-BRIEF.md docs/REVIEW-RESPONSE.md docs/REVIEW-RESPONSE-R2.md docs/REVIEW-RESPONSE-R3.md docs/REVIEW-RESPONSE-R4.md docs/REVIEW-RESPONSE-R5.md docs/REVIEW-RESPONSE-R6.md CLAUDE.md docs/MVP-DESIGN.md docs/MVP-REQUIREMENTS.md README.md; do
     [ -f "$f" ] || continue
     printf '\n\n---\n\n# FILE: %s\n\n' "$f"; cat "$f"
   done
