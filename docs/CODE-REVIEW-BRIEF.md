@@ -61,7 +61,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/pipeline` | 174 | 1156 | Joins source to ledger and decides when a source may acknowledge. 174 lines, 1156 of tests — that ratio is the point |
 | `internal/features` | 1242 | 1514 | What a window of transactions did. No thresholds, no verdicts |
 | `internal/enrich` | 229 | 291 | Table sizes, so a row count has a denominator |
-| `internal/rules` | 1085 | 1949 | Features to a finding, or to a recorded reason for not producing one |
+| `internal/rules` | 1085 | 1943 | Features to a finding, or to a recorded reason for not producing one |
 | `internal/signal` | 148 | 173 | The seam to Elastio's platform |
 | `internal/retention` | 491 | 1250 | What a replication slot is costing the database |
 | `internal/supervisor` | 280 | 711 | Keeps a source running across ordinary database failures |

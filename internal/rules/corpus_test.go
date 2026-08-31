@@ -488,52 +488,51 @@ func severityRank(v rules.Verdict) int {
 	return 0
 }
 
-// WHAT THE DEFAULT WINDOW ACTUALLY DOES TO THE BENIGN CORPUS.
+// SPLITTING A SCENARIO BY COMMIT GAPS CAN ERASE A DETECTION.
 //
-// TestBoundaryEscalationAcrossTheCorpus above cuts each scenario in two at every
-// transaction and asks whether either half escalates. That answers "can a
-// boundary hurt this scenario", and it answered honestly: one scenario, ben-12.
+// WHAT THIS IS NOT. It is not a replay of shipped behaviour, and an earlier
+// version of it claimed to be. It splits on gaps between COMMIT times; both
+// production paths close a window when nothing has ARRIVED for -idle of local
+// wall-clock time. Those differ whenever delivery does not track commits --
+// startup, reconnect, backlog, replay, a slow consumer -- and
+// TestStreamAcknowledgesWhatItAccepted in cmd/quell-stream proves it: three
+// envelopes ten seconds apart in commit time, delivered back to back, stay in
+// ONE runtime window past a one-second idle.
 //
-// It is the wrong shape for "how much does this cost in operation", and reading
-// it that way understated the problem. quell-stream does not cut a scenario in
-// two -- it closes a window after -idle, two seconds by default. Under that rule
-// ben-12's 52 transactions become 52 windows and the `suppressed` verdict the
-// whole job earns is not reachable at all.
+// The corpus carries no delivery schedule, so runtime behaviour cannot be
+// established from it at all. That is why this measures a property of the rule
+// under a boundary rather than a prediction about the product, and why the
+// gap value below is a probe rather than the shipped default.
 //
-// Two different facts, pinned separately because conflating them overstates one
-// and hides the other:
+// WHAT IT IS. Evidence for D-1, in both directions:
 //
-//	NEWLY WRONG: ben-12 is correctly suppressed as a whole and produces FOUR
-//	HIGH findings when windowed -- one per nightly TRUNCATE. A legitimate job,
-//	alerting four times a run, purely because of where windows fall.
+//	FALSE NEGATIVE, the serious one. mix-02-gradual-onset is a finding as a
+//	whole and produces NOTHING once split -- its largest window reaches 10.5%
+//	of a relation against a 60% threshold. A boundary of this shape can erase a
+//	detection outright, which is worse than the false positives below.
 //
-//	ALREADY WRONG, NOW LOUDER: ben-14 is the corpus's one accepted false
-//	positive at whole-window scale. Windowed it produces four. The window
-//	contract does not create this one, it multiplies it.
+//	FALSE POSITIVE. ben-12 is correctly suppressed as a whole job and produces
+//	four findings split, one per nightly TRUNCATE across the four nights it
+//	covers. ben-14, already the corpus's one accepted false positive, produces
+//	four instead of one.
 //
-// A blast radius is a count of alerts, not a count of scenarios. The first
-// version of this measurement reported only the second.
-func TestTheDefaultWindowSplitsBenignJobsIntoFindings(t *testing.T) {
+// Whatever D-1 chooses, it has to be tested against both. A window contract is
+// not only a latency and false-positive decision.
+func TestSplittingByCommitGapsChangesDetection(t *testing.T) {
 	manifest, err := corpus.LoadManifest(corpusDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kind := map[string]corpus.Kind{}
-	for _, s := range corpus.All() {
-		kind[s.ID] = s.Kind
-	}
 	cfg := rules.DefaultConfig()
 	cfg.SizesAreCounts = true
 
-	// The default of cmd/quell-stream's -idle flag. Changing that default
-	// without changing this is the drift this pins.
-	const idle = 2 * time.Second
+	// A probe value, deliberately not read from either command's flag. Pinning
+	// a flag default here would assert a correspondence between commit gaps and
+	// arrival gaps that the paragraph above says does not hold.
+	const gap = 2 * time.Second
 
-	newlyWrong, alreadyWrong, scanned := map[string]int{}, map[string]int{}, 0
+	erased, gained, scanned := map[string]int{}, map[string]int{}, 0
 	for _, e := range manifest.Scenarios {
-		if kind[e.ScenarioID] != corpus.KindBenign {
-			continue
-		}
 		f, err := os.Open(filepath.Join(corpusDir, e.ScenarioID+".ndjson"))
 		if err != nil {
 			t.Fatalf("%s: %v", e.ScenarioID, err)
@@ -550,39 +549,34 @@ func TestTheDefaultWindowSplitsBenignJobsIntoFindings(t *testing.T) {
 
 		whole := rules.Evaluate(features.Compute(envs, e.Tables), cfg).Verdict
 		n := 0
-		for _, w := range windowsByIdle(envs, idle) {
+		for _, w := range windowsByIdle(envs, gap) {
 			if rules.Evaluate(features.Compute(w, e.Tables), cfg).Verdict == rules.VerdictFinding {
 				n++
 			}
 		}
-		if n == 0 {
-			continue
-		}
-		if whole == rules.VerdictFinding {
-			alreadyWrong[e.ScenarioID] = n
-		} else {
-			newlyWrong[e.ScenarioID] = n
+		switch {
+		case whole == rules.VerdictFinding && n == 0:
+			erased[e.ScenarioID] = 0
+		case whole != rules.VerdictFinding && n > 0:
+			gained[e.ScenarioID] = n
 		}
 	}
 
 	if scanned == 0 {
-		t.Fatal("no benign scenario was windowed, so this measures nothing")
+		t.Fatal("no scenario was windowed, so this measures nothing")
 	}
-	// Measured 2026-08-31 at the 2s default.
-	want := map[string]map[string]int{
-		"newly wrong":   {"ben-12-etl-reload-later-transaction": 4},
-		"already wrong": {"ben-14-test-data-reseed": 4},
+	// Measured 2026-08-31 at a 2s commit gap. These move only with a D-1
+	// decision or a change to the rule set.
+	wantErased := map[string]int{"mix-02-gradual-onset": 0}
+	wantGained := map[string]int{"ben-12-etl-reload-later-transaction": 4}
+	if !sameCounts(erased, wantErased) {
+		t.Errorf("detections erased by a %s commit gap: %v; published is %v", gap, erased, wantErased)
 	}
-	for label, got := range map[string]map[string]int{"newly wrong": newlyWrong, "already wrong": alreadyWrong} {
-		if !sameCounts(got, want[label]) {
-			t.Errorf("%s under the default %s window: %v; published is %v. This is the alert "+
-				"cost of the window contract, so it moves only with a D-1 decision.",
-				label, idle, got, want[label])
-		}
+	if !sameCounts(gained, wantGained) {
+		t.Errorf("findings created by a %s commit gap: %v; published is %v", gap, gained, wantGained)
 	}
-	t.Logf("at the %s default window: %v become findings though correctly explained whole; "+
-		"%v were already findings and multiply. Across %d benign scenarios.",
-		idle, newlyWrong, alreadyWrong, scanned)
+	t.Logf("at a %s commit gap across %d scenarios: %v lose their detection entirely; "+
+		"%v produce findings they do not produce whole", gap, scanned, erased, gained)
 }
 
 func sameCounts(a, b map[string]int) bool {
@@ -597,7 +591,7 @@ func sameCounts(a, b map[string]int) bool {
 	return true
 }
 
-// windowsByIdle partitions envelopes the way cmd/quell-stream does: a window
+// windowsByIdle splits on gaps between COMMIT times: a window
 // closes once the stream has been quiet for idle.
 func windowsByIdle(envs []evidence.Envelope, idle time.Duration) [][]evidence.Envelope {
 	var out [][]evidence.Envelope
