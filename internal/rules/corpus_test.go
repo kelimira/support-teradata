@@ -398,3 +398,91 @@ func TestTheBenignSignalMixIsKnown(t *testing.T) {
 	t.Logf("benign corpus emits %d HIGH, %d MEDIUM, %d INFO, %d silent across %d scenarios",
 		high, medium, info, silent, high+medium+info+silent)
 }
+
+// HOW MUCH DOES A WINDOW BOUNDARY ACTUALLY COST?
+//
+// Rounds 4 and 5 each found one direction of cross-boundary state by hand:
+// refill needs DELETE -> INSERT provenance across a boundary, churn needs
+// INSERT -> DELETE. Both were demonstrated on constructed input, which shows the
+// mechanism and says nothing about how often it bites. D-1 is chosen partly on
+// that, so this splits every authored scenario at every transaction boundary and
+// counts the ones where a window reaches a MORE serious verdict than the whole.
+//
+// The result is one: ben-12-etl-reload-later-transaction, suppressed -> finding.
+// A single legitimate ETL reload, escalating all the way to a finding, at some
+// boundary. That is the round-4 false positive, confirmed as the only instance
+// the corpus contains.
+//
+// WHAT IT IS BLIND TO, which is half the finding. It runs DefaultConfig with no
+// declared limits, so the churn blocker -- which needs a limit to fire -- cannot
+// appear here at all. And no authored scenario is an INSERT-then-DELETE
+// temporary-table lifecycle, so that direction has zero representatives to find.
+// This measures one direction and is blind to the other, which is the argument
+// for the configuration-aware corpus rather than a reason to feel covered.
+func TestBoundaryEscalationAcrossTheCorpus(t *testing.T) {
+	manifest, err := corpus.LoadManifest(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := rules.DefaultConfig()
+	cfg.SizesAreCounts = true
+
+	escalated, total := []string{}, 0
+	for _, e := range manifest.Scenarios {
+		f, err := os.Open(filepath.Join(corpusDir, e.ScenarioID+".ndjson"))
+		if err != nil {
+			t.Fatalf("%s: %v", e.ScenarioID, err)
+		}
+		envs, err := evidence.ReadNDJSON(f)
+		f.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", e.ScenarioID, err)
+		}
+		if len(envs) < 2 {
+			continue // nowhere to cut
+		}
+		total++
+
+		whole := rules.Evaluate(features.Compute(envs, e.Tables), cfg).Verdict
+		for cut := 1; cut < len(envs); cut++ {
+			worse := false
+			for _, part := range [][]evidence.Envelope{envs[:cut], envs[cut:]} {
+				if severityRank(rules.Evaluate(features.Compute(part, e.Tables), cfg).Verdict) > severityRank(whole) {
+					worse = true
+				}
+			}
+			if worse {
+				escalated = append(escalated, e.ScenarioID)
+				break
+			}
+		}
+	}
+
+	if total == 0 {
+		t.Fatal("no multi-transaction scenario was split, so this measures nothing")
+	}
+	// Measured 2026-08-31. Raising this needs a reason: a new scenario that
+	// legitimately splits, or a deliberate D-1 decision. Lowering it means a
+	// boundary stopped mattering somewhere, which is a result worth reading.
+	want := []string{"ben-12-etl-reload-later-transaction"}
+	if len(escalated) != len(want) || (len(escalated) > 0 && escalated[0] != want[0]) {
+		t.Errorf("scenarios escalating at some boundary: %v; published is %v (of %d "+
+			"multi-transaction scenarios)", escalated, want, total)
+	}
+	t.Logf("%d of %d multi-transaction scenarios reach a more serious verdict when split: %v",
+		len(escalated), total, escalated)
+}
+
+func severityRank(v rules.Verdict) int {
+	switch v {
+	case rules.VerdictFinding:
+		return 4
+	case rules.VerdictObservationWithGap:
+		return 3
+	case rules.VerdictUndecidable:
+		return 2
+	case rules.VerdictBelowThreshold, rules.VerdictSuppressed:
+		return 1
+	}
+	return 0
+}
