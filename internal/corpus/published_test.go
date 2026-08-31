@@ -274,3 +274,52 @@ func TestNoCompiledBinariesAreTracked(t *testing.T) {
 	}
 	t.Logf("%d tracked files carry no executable header", checked)
 }
+
+// TestNoInternalDocumentsAreTracked. docs/Greg_design/ holds Elastio's own
+// architecture documents, footered "ELASTIO INTERNAL -- NOT FOR EXTERNAL
+// DISTRIBUTION", alongside review notes that quote them. They are the input to
+// this work rather than part of it, and publishing them would be a disclosure
+// rather than an untidy commit.
+//
+// `git add docs/` staged them three times in two days. Each time it was caught
+// by reading `git status` before committing, which is not a control -- it is
+// the same person noticing the same mistake, and the fourth time is the one
+// that gets pushed.
+//
+// The .gitignore entry and this test are the two halves of one gate, exactly as
+// for the tracked binaries above: the ignore stops the accident, this catches it
+// if it happened anyway. Verified the way that comment says to -- `git add -f`
+// plus `-count=1`, because .gitignore silently refusing the add and `go test`
+// serving a cached result both look precisely like a working gate.
+func TestNoInternalDocumentsAreTracked(t *testing.T) {
+	root := repoRoot(t)
+
+	out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
+	if err != nil {
+		t.Skipf("git ls-files: %v", err)
+	}
+	paths := strings.Split(strings.TrimRight(string(out), "\x00"), "\x00")
+	if len(paths) == 0 || (len(paths) == 1 && paths[0] == "") {
+		t.Fatal("git tracks no files, so this check verifies nothing")
+	}
+
+	checked := 0
+	for _, rel := range paths {
+		if rel == "" {
+			continue
+		}
+		checked++
+		if strings.HasPrefix(rel, "docs/Greg_design/") {
+			t.Errorf("%s is tracked; docs/Greg_design holds Elastio-internal documents "+
+				"and committing one publishes it", rel)
+		}
+		// Quell authors no .docx. Every one that has ever appeared in this tree
+		// arrived from Elastio, so the extension is a reliable second net for a
+		// copy that was moved out of the directory above.
+		if strings.EqualFold(filepath.Ext(rel), ".docx") {
+			t.Errorf("%s is a tracked .docx; this repository authors none, so it came "+
+				"from Elastio and does not belong here", rel)
+		}
+	}
+	t.Logf("%d tracked files, none of them Elastio-internal documents", checked)
+}
