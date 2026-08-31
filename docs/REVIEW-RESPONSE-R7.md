@@ -21,12 +21,20 @@ the product failing at its one job.
 Pinned, with the false-positive direction beside it, so any D-1 proposal has to
 be tested against both.
 
-**One correction to the review.** It reports `mix-01` and `mix-02` both going
-silent and detection falling 8/11 → 6/11. Measured here, only `mix-02` goes
-silent; `mix-01` still fires once, its largest window reaching **0.900**, not the
-58.7% the review quotes. Detection falls **8/11 → 7/11**. The finding is
-unaffected — one erased detection is the point — but the number is one scenario,
-not two.
+> **This correction was itself wrong, and round 8 reversed it.** The review was
+> right: both `mix-01` and `mix-02` lose their detections, and the fall is
+> **8/11 → 6/11**.
+>
+> The 0.900 came from reusing the scenario's opening table size for every
+> window. `mix-01` opens at 600 rows, its 120 baseline transactions leave it
+> holding 920, and the attack removes 540. Against the stale 600 that is 90% and
+> a finding; against the 920 the table actually holds it is 58.7%, under the 60%
+> threshold, and silent — exactly the figure the review quoted.
+>
+> The cause is in section 3 below: the stale denominator was listed as a minor
+> and left alone, on the stated grounds that recomputing changed no published
+> number. That was taken from the review rather than checked, and it was the one
+> number it did change.
 
 ## 2. Critical: the test could not measure what it claimed
 
@@ -62,7 +70,7 @@ Per instruction, and because each was a claim the measurement could not carry:
 | It counts rule findings and calls them alerts | **Word dropped.** "Alert" is D-5's to define; the test says findings |
 | "Four per nightly run" should be "one per night across four nights" | **Corrected**, and the framing removed |
 | `ben-14`'s accepted false positive multiplies 1 → 4 under splitting | **Dropped from the published expectation.** It is already an accepted false positive; that it gets louder is not a new fact worth a gate |
-| Initial table size reused for later windows | **Left as is.** Recomputing changed no published number, and a policy decision does not rest on it |
+| Initial table size reused for later windows | **Wrong call, reversed in round 8.** "Recomputing changed no published number" was taken from the review rather than checked, and it changed the one number this response used to correct the review. The denominator now advances with the window |
 
 Net: the test asserts two numbers instead of three, and no longer claims to
 predict production.

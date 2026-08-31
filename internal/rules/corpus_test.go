@@ -548,11 +548,23 @@ func TestSplittingByCommitGapsChangesDetection(t *testing.T) {
 		scanned++
 
 		whole := rules.Evaluate(features.Compute(envs, e.Tables), cfg).Verdict
+
+		size := make(map[string]int, len(e.Tables))
+		for rel, n := range e.Tables {
+			size[rel] = n
+		}
 		n := 0
 		for _, w := range windowsByIdle(envs, gap) {
-			if rules.Evaluate(features.Compute(w, e.Tables), cfg).Verdict == rules.VerdictFinding {
+			// A copy, because features.Compute must not see later windows'
+			// sizes and the map is advanced below.
+			snapshot := make(map[string]int, len(size))
+			for rel, v := range size {
+				snapshot[rel] = v
+			}
+			if rules.Evaluate(features.Compute(w, snapshot), cfg).Verdict == rules.VerdictFinding {
 				n++
 			}
+			advance(size, w)
 		}
 		switch {
 		case whole == rules.VerdictFinding && n == 0:
@@ -567,7 +579,10 @@ func TestSplittingByCommitGapsChangesDetection(t *testing.T) {
 	}
 	// Measured 2026-08-31 at a 2s commit gap. These move only with a D-1
 	// decision or a change to the rule set.
-	wantErased := map[string]int{"mix-02-gradual-onset": 0}
+	wantErased := map[string]int{
+		"mix-01-abrupt-onset-quiet-baseline": 0,
+		"mix-02-gradual-onset":               0,
+	}
 	wantGained := map[string]int{"ben-12-etl-reload-later-transaction": 4}
 	if !sameCounts(erased, wantErased) {
 		t.Errorf("detections erased by a %s commit gap: %v; published is %v", gap, erased, wantErased)
@@ -589,6 +604,28 @@ func sameCounts(a, b map[string]int) bool {
 		}
 	}
 	return true
+}
+
+// advance moves the table sizes forward over one window, so the next window is
+// judged against the rows the table then holds rather than the rows it opened
+// with. Approximate -- it cannot see rows changed outside the publication -- but
+// wrong in the direction that matters less: it tracks what the stream witnessed.
+func advance(size map[string]int, window []evidence.Envelope) {
+	for _, env := range window {
+		for _, c := range env.Changes {
+			rel := c.Schema + "." + c.Table
+			switch c.Operation {
+			case evidence.OpInsert:
+				size[rel]++
+			case evidence.OpDelete:
+				if size[rel] > 0 {
+					size[rel]--
+				}
+			case evidence.OpTruncate:
+				size[rel] = 0
+			}
+		}
+	}
 }
 
 // windowsByIdle splits on gaps between COMMIT times: a window
