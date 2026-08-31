@@ -359,17 +359,30 @@ Greg, 2026-08-30: *"They are investigating an alert."* Quell is a **monitor**.
 
 ## What is left to build
 
-**Status, 2026-08-30.** Two of three done and merged.
+**Status, 2026-08-30.** All three done and merged. The MVP as scoped is complete.
 
 | # | Gap | State |
 |---|---|---|
 | **G1** | Per-table declared limit | **merged** — #183 / PR #186. `Config.Limits`, `declared-limit` check, `Check.Raises`, `quell -limits <file>`. Demonstrated on `ben-08-purge-unbatched`: no limit gives `UNDECIDABLE`, a limit of 500 gives `FINDING [high]` naming relation, count and limit |
 | **G2** | Signal in the SAD's contract | **merged** — #184 / PR #187. `internal/signal`, `quell -signal <file>`. Silence writes no file; undecidable is INFO; confidence derived; all three check states survive the translation |
-| **G3** | Surface the coverage gap | **open** — #185. `internal/retention` already detects `wal_status=lost` and is already wired into `cmd/quell-stream`; what is missing is that a `Lost` verdict becomes an operator-visible event rather than only an assessment. Estimated half a day |
+| **G3** | Surface the coverage gap | **merged** — #185 / PR #188. `retentionLine` leads with coverage before cost: `wal_status=lost` and a vanished slot both print `COVERAGE GAP` and say silence is no longer evidence that nothing happened. Healthy slots stay a cost report |
 
-G3 is the one the monitor answer made *more* important, not less: for a monitor,
-silence has to mean nothing happened, and a slot that lost its WAL is the single
-case where it currently would not.
+G3 was the one the monitor answer made *more* important, not less: for a monitor,
+silence has to mean nothing happened, and a slot that lost its WAL was the single
+case where it did not.
+
+**What the MVP now demonstrates**, on `testdata/corpus/ben-08-purge-unbatched.ndjson`
+and a live PostgreSQL: ordinary work produces no finding; a deletion past a limit
+the customer declared produces one naming the relation, the count and the limit,
+on a table nobody sized; the finding translates into the platform's signal with
+its discriminators intact; and a source that discarded log we had not read says so
+rather than going quiet.
+
+**What it does not demonstrate**, and should be said plainly to Greg: the
+correlation half of his architecture. One detector and a pass-through composite
+validate the discrimination claim, which is RISK-1 and the right thing to
+validate. They show nothing about how the scoring model behaves with nine
+detectors and real signal volume.
 
 ### Loose ends that are Gary's call, not work
 
