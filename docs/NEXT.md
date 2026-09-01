@@ -1,16 +1,34 @@
 # What is next
 
-The MVP is accepted. What remains is not code that is wrong but decisions that
-were never written down, and each one below is stated as the **smallest change
-that closes it** — small enough for anyone with the repository to build, with
-the test that proves it named. Sizes are honest estimates for someone who has
-not read the code before.
+The MVP is accepted. It works: it captures every committed transaction, it
+cannot lose one, and it raises the three attacks the demo shows. What remains
+is the distance between *working* and *trustworthy* — six places where Quell
+could be quietly wrong and nobody, including Quell, would know. None of them
+is a bug. Each is a decision that was never written down, or a claim that was
+never checked.
+
+Each one below is stated as the **smallest change that closes it** — small
+enough for anyone with the repository to build, with the test that proves it
+named — and, in plain language, **why it has to be now** and **what is
+missing if it is skipped**. Sizes are honest estimates for someone who has not
+read the code before.
 
 Recommended order: D-6, D-7, D-3, D-1 with D-2, the corpus gate, D-5. About
 three working days in total, and every step ships on its own.
 
 The labels are the ones the outside reviews used
 ([`reviews/REVIEW-RESPONSE.md`](reviews/REVIEW-RESPONSE.md)).
+
+## In one screen
+
+| | What is at stake, in one sentence | If we skip it | Size |
+|---|---|---|---|
+| D-6 | Our own design document says we cleared a bar we did not | The first reader who checks one number stops believing all of them | 1 h |
+| D-7 | A finding can name the wrong database and nothing would notice | An alert that points at the wrong system, with no way to tell | 2 h |
+| D-3 | The customer's own limit is sometimes overruled, silently | "Why didn't it fire?" has no answer in the record | ½ day |
+| D-1/2 | "Rows per window" has no definition of *window* | Every limit a customer sets means nothing fixed, and changing the definition later breaks them all | ½ day |
+| corpus | The detection the demo leads with is the one our regression suite never runs | A change can break the headline demo and pass every test | 2 h |
+| D-5 | When Quell goes blind, the board looks exactly like a quiet day | A monitor whose off-switch is invisible — the one failure a monitor cannot have | 1 day |
 
 ---
 
@@ -20,6 +38,14 @@ The labels are the ones the outside reviews used
 milestone M2 that the corpus does not meet, and no one has written down what
 replaces it. A design document that carries a bar the product did not clear —
 without saying so — is the failure mode that has recurred most in this project.
+
+**Why now.** This document is what Elastio's engineers will read first, and it
+currently contains a claim that is false. It costs an hour to make true.
+
+**If we skip it.** The first person who checks one number against the tests
+finds it wrong, and from then on doubts every other number in every document —
+including the ones that are right. Credibility is lost per document, not per
+sentence.
 
 **The smallest change.** Replace the criterion with the measurement. In
 `MVP-DESIGN.md` §10: the true-positive count and the benign mix *as the tests
@@ -43,6 +69,16 @@ part of every finding's identity. Nothing checks it against the evidence, so a
 ledger that mixes two databases is judged as one, under whichever name was
 passed.
 
+**Why now.** Every finding says which database it is about, and today that is
+whatever someone typed. Once the platform correlates findings across databases,
+a name that was never checked is a name that can be wrong — and the platform
+will trust it.
+
+**If we skip it.** An operator can be sent to investigate the wrong database.
+Worse, evidence from two databases can be judged together as if it were one,
+and the finding will look perfectly normal. Nothing in the record would show
+either happened.
+
 **The smallest change.** Derive the source from the envelopes and turn the
 flag into an assertion: in `cmd/quell`'s read loop, refuse (exit 1, naming both
 ids) if any envelope's `source_id` differs from the first — or from `-source`,
@@ -61,6 +97,21 @@ of `orders` may go in a window" is never told that 5,000 went, if something
 inserted rows into `orders` afterwards. That may be the right precedence — a
 refill is what a reload looks like — but it is silent, and silence is the one
 thing a declared ceiling was meant to remove.
+
+**Why now.** The customer's own limit is the mechanism the whole MVP leads
+with: *you tell us what is normal for each table, and we tell you when it is
+exceeded*. Today there is a case where that promise is not kept and the
+customer is not told. The fix does not change what Quell decides — it changes
+whether the record says why. Greg's answer settled that Quell is a monitor: an
+operator investigates an alert. An operator investigating "why did nothing
+fire when 5,000 rows went?" needs the answer to be in the record, not in the
+source code.
+
+**If we skip it.** The first customer who sets a limit, watches it get
+exceeded, and gets no alert will ask why. Today the honest answer is "the code
+decided it looked like a reload, and it did not write that down anywhere".
+That is the moment a customer stops trusting the limits they set — and the
+limits are the product.
 
 **The smallest change.** Keep the precedence; make it visible. When a refilled
 relation also crossed its ceiling, the deletion finding's `declared-limit`
@@ -83,10 +134,29 @@ closes. On the direct path it is whatever the ledger holds between two runs of
 `quell`; on the bus path it is a 2-second gap in *arrival* (`-idle`), which is
 not a gap in *commit* time. Two reviews found this independently.
 
+**Why now.** Every limit a customer will ever write is "so many rows per
+window". If *window* has no definition, the number has no meaning: "500 rows
+per window" is a different rule at a 1-minute cadence and a 1-hour cadence,
+and today it is the same number with nothing to say which. This has to be
+decided before the first customer writes a limit, not after — because the
+moment we define the window later, every limit written before that day was
+written against a different meaning, and all of them have to be revisited.
+Deciding it now is half a day. Deciding it after customers have limits is a
+migration.
+
+**If we skip it.** Two things. The onboarding conversation — "what limit should
+I set for this table?" — has no answer, because the question "per what?" has
+none. And an attacker who spreads a delete across two windows steps under the
+limit, and we cannot even say what "two windows" means. This is also the item
+both outside reviews flagged as the one that decides whether "monitoring MVP"
+is a claim we can make.
+
 **What was measured, so nobody re-argues it.** Splitting the corpus into
 windows by commit-time gaps *erases* two authored detections and *gains* one
 false positive (`TestSplittingByCommitGapsChangesDetection`). A time split is
-not a free improvement; it is a trade that currently loses.
+not a free improvement; it is a trade that currently loses. So the answer is
+not "add a clever window rule" — it is to write down the simple one we have
+and stamp it on every finding.
 
 **The smallest change.** State the contract and carry it on the finding.
 
@@ -117,6 +187,15 @@ deletion detector — the one the demo leads with — is graded only through the
 proportion path; its `Config.Limits` path is proven by unit tests alone. The
 path a customer will actually configure is the one the corpus never sees.
 
+**Why now.** The regression suite is what lets anyone change the code without
+re-running the demo by hand. Right now it has a hole exactly under the
+detection shown to management first.
+
+**If we skip it.** Someone changes the deletion detector, every test passes,
+and the demo's second beat stops firing. We found this class of failure once
+already this week — a board that disagreed with its own terminal — and it was
+caught by opening a browser, not by a test.
+
 **The smallest change.** A sibling test for deletion: derive a `Limits` map from
 each scenario's table sizes (a fixed fraction), run the corpus, and pin the
 result the way the overwrite test does — malicious scenarios caught, benign mix
@@ -133,6 +212,25 @@ the slot disappears, `quell-stream` prints `COVERAGE GAP` and says silence is no
 longer evidence. That reaches a terminal. It does not reach the board, so on the
 board a blind hour and a quiet hour look the same — the one confusion a monitor
 cannot afford.
+
+**Why now.** This is the largest item and the most important, and the two are
+related: it is the one that turns Quell from a detector into a monitor. Greg's
+answer — "they are investigating an alert" — means an operator acts only when
+the board tells them to. So silence on the board has to mean *nothing happened*.
+Today it can also mean *Quell could not see for a while*, and the board draws
+those two identically. An operator will never be alerted to the thing that
+stops alerts. Everything else Quell does — the durable ledger, the
+acknowledge-only-after-disk rule, the three detectors — exists so that silence
+can be trusted. This is the step that lets the platform *see* that guarantee
+rather than take our word for it.
+
+**If we skip it.** An ordinary operations mistake — a slot dropped during
+maintenance, a disk pressure setting that lets PostgreSQL discard log — leaves
+the board green for as long as nobody looks at a terminal. An attacker who
+knows this has a simpler move than evading detection: cause a gap, then act
+inside it. Quell would print one line to a console and the board would show a
+quiet day. For a product whose claim is "you will know", that is the one
+failure that makes the claim false.
 
 **The smallest change.** One more signal. `quell-stream` writes
 `detector_id: quell.coverage_gap` through `internal/signal` to a `-signal` path,
