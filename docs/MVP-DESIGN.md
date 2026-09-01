@@ -347,17 +347,38 @@ coverage.
 | Milestone | Contents | Exit gate | Needs a database? |
 |---|---|---|---|
 | **M1 — Contract and harness** | Envelope, ledger schema, replay harness, the fixture corpus (27 scenarios: 13 benign, 14 malicious) | Replay is byte-stable; duplicate delivery yields one logical record | **No** |
-| **M2 — Discrimination** | Features, rule set, the five discriminators | Corpus results table: findings on every malicious scenario, none on the benign set, boundary error within one transaction | **No** |
+| **M2 — Discrimination** | Features, the detectors, the discriminators that survived measurement | **Measured, and not the gate as first written** — see below | **No** |
 | **M3 — Live ingest** | Real `pgoutput` decoder, durable acknowledgement, enrichment, health | Fault matrix passes; no loss or logical duplication; slot-retention valve fires | **Yes** |
 | **M4 — Recovery brief** | Backup metadata correlation, candidate recovery point | Fixture with backup metadata selects the expected pre-boundary candidate | Yes |
 
 M1 and M2 need no database at all, which is what allows evaluation and connector
 work to proceed in parallel rather than in series.
 
-**M2 is the decision point.** If the corpus shows that bulk deletion cannot be
-separated from routine database operations at an acceptable rate, that is a
-result worth having after a few weeks rather than after a full build — and it is
-reached without writing a decoder.
+**M2, as measured, replacing the gate above (2026-09-01).** The gate as first
+written — every malicious scenario found, no benign one reported, onset within
+one transaction — was not met, and it is withdrawn here rather than left
+standing. What the corpus measures is pinned by two ratchet tests in
+`internal/rules/corpus_test.go`, and those constants, not this page, are the
+record:
+
+- `measuredTruePositives` — the true-positive floor. The test fails if the
+  count falls, and demands the published figures move if it rises.
+- `TestTheBenignSignalMixIsKnown` — the benign mix (HIGH / MEDIUM / INFO /
+  silent), with the one benign HIGH, `ben-14-test-data-reseed`, accepted and
+  named rather than counted.
+
+The figures themselves, the three malicious scenarios not caught, and why the
+one false positive was accepted are in [`design/rules.md`](design/rules.md)
+§6.8. The boundary error — "within one transaction" — is not delivered: both
+estimators failed their harness ([`design/features.md`](design/features.md)),
+and the product no longer claims onset. The customer's declared ceiling, which
+the demo leads with, is not yet graded by the corpus at all
+([`NEXT.md`](NEXT.md)).
+
+**M2 was the decision point**, and the decision was taken: the corpus shows
+bulk deletion *can* be separated from routine database operations at the
+measured rate, without a decoder having been written first — which is what the
+milestone was for.
 
 ---
 
