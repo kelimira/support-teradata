@@ -143,7 +143,13 @@ echo "  composing"
 
 # The terminal is rendered at the cast's own size; agg picks a font size that
 # keeps it readable rather than scaling a small render up later.
-agg --font-size 18 --theme asciinema "$OUT/terminal.cast" "$OUT/terminal.gif" \
+#
+# 18 -> 32. In the composed side-by-side each pane is roughly half of 2560, and
+# a review of the output said the terminal text was too small to read -- which
+# is the whole left half of a video whose point is what the text says. Rendering
+# larger and letting the scale filter fit it beats rendering small and scaling
+# up, which only enlarges the blur.
+agg --font-size 32 --theme asciinema "$OUT/terminal.cast" "$OUT/terminal.gif" \
   > "$OUT/agg.log" 2>&1 || { echo "  agg failed"; sed 's/^/    /' "$OUT/agg.log"; exit 1; }
 
 # PAD EACH PANE TO THE MEASURED DIFFERENCE, not by a fixed amount.

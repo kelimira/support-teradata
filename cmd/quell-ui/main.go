@@ -439,8 +439,18 @@ func convert(f finding) (*incident, []signal) {
 		if c.Reason != "" {
 			reason = c.Reason + " — " + c.Detail
 		}
+		// A CHECK THAT RAISED IS NOT A BENIGN PATTERN.
+		//
+		// Every check was emitted under quell.benign_pattern, so the one that
+		// EXCEEDED a customer's declared ceiling -- the reason the finding
+		// exists -- appeared on the board labelled as a benign pattern. A
+		// raising check is the detector's own evidence and is named for it.
+		from := "quell.benign_pattern"
+		if c.Raises {
+			from = detectorOf(f)
+		}
 		sigs = append(sigs, signal{
-			DetectorID:   "quell.benign_pattern",
+			DetectorID:   from,
 			Title:        fmt.Sprintf("%s: %s", c.Name, state),
 			Detail:       reason,
 			Severity:     "INFO",

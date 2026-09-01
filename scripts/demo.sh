@@ -410,7 +410,9 @@ dim "
   An ordinary application schema: an event log, invoices and their lines,
   sessions, a cart. Quell is
   about to watch every committed transaction on it, through the same logical
-  replication a read replica uses. Nothing is installed on the database."
+  replication PostgreSQL ships with — a publication and a pgoutput slot, the
+  same mechanism a logical subscriber uses. Nothing is installed on the
+  database."
 
 # A PUBLICATION AND A PGOUTPUT SLOT, which is what a deployment creates.
 psql -c "CREATE PUBLICATION $PUB FOR ALL TABLES" >/dev/null 2>&1
@@ -524,10 +526,14 @@ fi
 
 # --- beat 4: nothing is deleted ----------------------------------------------
 #
-# The second detector, and the reason there is more than one. Encryption in
-# place removes nothing: every row is still present and every row's contents are
-# gone, so a detector that counts removals sees an idle database. This beat is
-# the one that would be invisible without it.
+# The second detector, and the reason there is more than one. An in-place
+# rewrite removes nothing, so a detector that counts removals sees an idle
+# database. This beat is the one that would be invisible without it.
+#
+# What it demonstrates is a CONFIGURED CEILING CROSSED, not encryption. The
+# update sets one column on 90% of the rows; calling that "every row's contents
+# gone" would be claiming from the write-ahead log something only content
+# analysis can show.
 
 beat "4 · Nothing is deleted"
 
@@ -562,9 +568,13 @@ echo
 if [ "$rewrite_code" -eq 2 ]; then
   dim "
   Read the first verdict again: nothing was destroyed. That is correct, and it
-  is why one detector is not enough. The rows are all still there. What left is
-  what was in them, and only a detector asking a different question of the same
-  evidence can see it."
+  is why one detector is not enough — a detector that counts removals sees an
+  idle database here.
+
+  Say what this shows and not more: 3,600 invoice rows were CHANGED in one
+  transaction, crossing a limit the customer declared before the run. It does
+  not show encryption. Proving that the new contents are ciphertext is
+  Elastio ED's job, and Quell hands it the transaction to look at."
 else
   printf '\033[1;31m  Unexpected: the rewrite produced exit %s, not a finding.\033[0m\n' "$rewrite_code"
 fi
@@ -574,7 +584,7 @@ fi
 rule
 b "Summary"
 printf '  ordinary work (purge · reload · backfill · live traffic)   %s\n' \
-  "$([ "$benign_code" -eq 0 ] && printf 'silent' || printf "exit $benign_code")"
+  "$([ "$benign_code" -eq 0 ] && printf 'no finding — recorded as INFO' || printf "exit $benign_code")"
 share=$(grep -oE 'up to [0-9.]+% of a single relation' "$WORK/attack.out" 2>/dev/null | head -1)
 printf '  one destructive transaction                               %s\n' \
   "$([ "$attack_code" -eq 2 ] && printf 'FINDING, %s' "${share:-see above}" || printf "exit $attack_code")"

@@ -13,9 +13,9 @@ the destruction is the answer to it.
 | beat | what happens | what Quell says |
 |---|---|---|
 | 1 | a database with realistic volume | — |
-| 2 | retention purge, ETL truncate-and-reload, migration backfill, all with live OLTP beside them | **no finding** — recorded as `INFO`, not raised |
+| 2 | retention purge, ETL truncate-and-reload, migration backfill, all with live OLTP beside them | **no finding** — recorded as `INFO` for evidence, not raised as an alert |
 | 3 | one transaction removing 95% of a table | **finding**, with the relation, the share, the transaction and the recovery point |
-| 4 | one transaction rewriting 90% of a table **in place**, deleting nothing | **finding** from the *second* detector — the first correctly reports nothing destroyed |
+| 4 | one transaction changing 90% of a table **in place**, deleting nothing | **finding** from the *second* detector — the first correctly reports nothing destroyed |
 
 ## What you need first
 
@@ -128,9 +128,13 @@ demo.
 ## What to say
 
 **Beat 1.** *"An ordinary application schema. Quell watches every committed
-transaction through the same logical replication a read replica uses — a
-publication and a `pgoutput` slot, which is exactly what you would create for a
-read replica. Nothing is installed on the database, and it is out of the write
+transaction through PostgreSQL's built-in logical replication — a publication
+and a `pgoutput` slot, the same mechanism any logical subscriber uses.
+
+**Not "the same as a read replica".** A conventional read replica uses PHYSICAL
+replication, and a DBA will know that. The claim that survives contact with one
+is narrower and still strong: this is a stock PostgreSQL feature, no extension,
+nothing installed. Nothing is installed on the database, and it is out of the write
 path — it cannot block or slow a commit. What it does cost you is write-ahead log
 retention, and the tool tells you that number unprompted."*
 
@@ -176,10 +180,16 @@ asking:
 **Beat 4** is the reason there is more than one detector, and the line to land is
 the contrast rather than the finding:
 
-> *"Read the first verdict again — nothing was destroyed, and that is correct.
-> Every row is still there. What left is what was in them. A detector that counts
-> removals sees an idle database, so the second one asks a different question of
-> the same evidence."*
+> *"No rows were deleted. But 3,600 invoice rows were changed in one
+> transaction, exceeding the customer's declared limit of 400 — and a separate
+> detector raised it. A detector that counts removals sees an idle database
+> here."*
+
+**Say that, and not more.** The demo sets one column on 90% of the rows. It
+demonstrates a configured ceiling being crossed; it does **not** demonstrate
+encryption, and claiming it does is an overclaim a technical room will catch.
+Proving the new contents are ciphertext is Elastio ED's job — Quell hands it the
+transaction to look at.
 
 The ceiling matters and is worth naming. Quell cannot tell a legitimate migration
 from an attacker rewriting the same rows — from the write-ahead log they are the
