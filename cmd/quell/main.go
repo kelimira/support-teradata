@@ -35,7 +35,9 @@ import (
 )
 
 func main() {
-	source := flag.String("source", "", "source id to stamp on the finding")
+	source := flag.String("source", "",
+		"assert which source the evidence must come from; derived from the evidence when "+
+			"absent. Required with -bus, where it also names the stream to read")
 	sizesPath := flag.String("sizes", "", "JSON object of {\"schema.table\": rows} sampled BEFORE the window")
 	afterPath := flag.String("sizes-after", "", "JSON object of table sizes sampled AFTER the window; enables reporting destruction the stream could not witness")
 	asJSON := flag.Bool("json", false, "emit the finding as JSON instead of a report")
@@ -85,6 +87,16 @@ func main() {
 		fail("the input held no transactions; a verdict over nothing is not a verdict")
 	}
 
+	// THE SOURCE IS READ FROM THE EVIDENCE, and -source asserts it. It was a
+	// string the operator typed, stamped on every finding's identity
+	// unchecked: a ledger holding two databases was judged as one under
+	// whichever name was passed, and a finding could name a database it was
+	// not about. Nothing in the record would have shown either.
+	sourceID, err := oneSource(envelopes, *source)
+	if err != nil {
+		fail("%v", err)
+	}
+
 	sizes := readSizes(*sizesPath)
 	f := features.Compute(envelopes, sizes)
 
@@ -108,7 +120,7 @@ func main() {
 
 	finding := rules.EvaluateWithEnrichment(f, collapses, cfg).
 		WithObserved(envelopes).
-		WithIdentity(*source)
+		WithIdentity(sourceID)
 
 	// EVERY DETECTOR RUNS ON EVERY WINDOW.
 	//
@@ -119,11 +131,11 @@ func main() {
 	// "no destruction", which is the failure a second detector exists to fix.
 	overwrite := rules.EvaluateOverwrite(f, cfg).
 		WithObserved(envelopes).
-		WithIdentity(*source)
+		WithIdentity(sourceID)
 
 	// The third: rows copied INTO a relation. A different question again --
 	// what arrived, rather than what left or what changed.
-	copied := rules.EvaluateCopy(f, cfg).WithIdentity(*source)
+	copied := rules.EvaluateCopy(f, cfg).WithIdentity(sourceID)
 
 	if *signalPath != "" {
 		emitSignal(finding, *signalPath)
@@ -318,6 +330,26 @@ func readLimits(path string) (deleted, rewritten, copied map[string]int) {
 		copied = nil
 	}
 	return deleted, rewritten, copied
+}
+
+// oneSource is the source every envelope carries. A window is a claim about
+// one database, and a finding judged over two would name one of them and be
+// about neither -- so evidence from more than one source is refused, not
+// merged. An asserted -source must match what the evidence says; it cannot
+// rename it.
+func oneSource(envelopes []evidence.Envelope, asserted string) (string, error) {
+	got := envelopes[0].SourceID
+	for _, e := range envelopes[1:] {
+		if e.SourceID != got {
+			return "", fmt.Errorf("evidence from two sources, %q and %q: a window is a claim "+
+				"about one database, and this input holds two", got, e.SourceID)
+		}
+	}
+	if asserted != "" && asserted != got {
+		return "", fmt.Errorf("-source %q, but the evidence is from %q: the flag asserts "+
+			"the source, it does not rename it", asserted, got)
+	}
+	return got, nil
 }
 
 func readSizes(path string) map[string]int {

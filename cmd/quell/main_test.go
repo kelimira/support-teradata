@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -694,7 +695,7 @@ func TestJSONRoundTrips(t *testing.T) {
 	before := sizesFile(t, `{"public.orders":3,"public.archive":1000}`)
 	after := sizesFile(t, `{"public.orders":1,"public.archive":0}`)
 
-	r := run(t, deletes(2, "public.orders"), "-json", "-source", "db1", "-sizes", before, "-sizes-after", after)
+	r := run(t, deletes(2, "public.orders"), "-json", "-source", "test", "-sizes", before, "-sizes-after", after)
 	if r.stderr != "" {
 		t.Errorf("stderr is not empty:\n%s", r.stderr)
 	}
@@ -728,7 +729,7 @@ func TestJSONRoundTrips(t *testing.T) {
 	if len(f.Gaps) != 1 || f.Gaps[0].Relation != "public.archive" || f.Gaps[0].Unexplained != 1000 {
 		t.Errorf("gaps did not survive the round trip: %+v", f.Gaps)
 	}
-	if f.SourceID != "db1" {
+	if f.SourceID != "test" {
 		t.Errorf("source_id is %q", f.SourceID)
 	}
 }
@@ -931,9 +932,9 @@ func TestTheSameEvidenceReplaysToTheSameBytes(t *testing.T) {
 	before := sizesFile(t, `{"public.orders":10,"public.invoices":4,"public.archive":50}`)
 	after := sizesFile(t, `{"public.orders":8,"public.invoices":2,"public.archive":0}`)
 
-	first := run(t, stdin, "-json", "-source", "db1", "-sizes", before, "-sizes-after", after)
+	first := run(t, stdin, "-json", "-source", "test", "-sizes", before, "-sizes-after", after)
 	for i := 0; i < 3; i++ {
-		again := run(t, stdin, "-json", "-source", "db1", "-sizes", before, "-sizes-after", after)
+		again := run(t, stdin, "-json", "-source", "test", "-sizes", before, "-sizes-after", after)
 		if again.stdout != first.stdout {
 			t.Fatalf("run %d differs from the first:\n--- first ---\n%s\n--- again ---\n%s", i+2, first.stdout, again.stdout)
 		}
@@ -946,11 +947,18 @@ func TestTheSameEvidenceReplaysToTheSameBytes(t *testing.T) {
 // The same destruction on two databases is two findings. Without the source in
 // the hash they would deduplicate against each other.
 func TestTheSourceIDChangesTheFindingID(t *testing.T) {
+	// The same window, stamped by two databases. It used to be one window and
+	// two -source flags, which tested that the flag renames the evidence --
+	// the behaviour oneSource removed.
 	stdin := deletes(2, "public.orders")
+	other := regexp.MustCompile(`"source_id":\s*"test"`).ReplaceAllString(stdin, `"source_id":"db2"`)
+	if other == stdin {
+		t.Fatal("the fixture is not stamped \"test\", so nothing was re-stamped and this compares a window with itself")
+	}
 	sizes := sizesFile(t, `{"public.orders":3}`)
 
-	a := run(t, stdin, "-json", "-source", "db1", "-sizes", sizes)
-	b := run(t, stdin, "-json", "-source", "db2", "-sizes", sizes)
+	a := run(t, stdin, "-json", "-sizes", sizes)
+	b := run(t, other, "-json", "-sizes", sizes)
 
 	var fa, fb rules.Finding
 	if err := json.Unmarshal([]byte(a.stdout), &fa); err != nil {
@@ -1366,5 +1374,37 @@ func TestOneLimitsFileDeclaresEveryKind(t *testing.T) {
 	r = run(t, encryptionWindow(200), "-source", "enc", "-sizes", sizes, "-sizes-counted", "-limits", typo, "-json")
 	if r.exit == 0 || r.exit == 2 || r.exit == 3 || !strings.Contains(r.stderr, "rewriten") {
 		t.Errorf("a misspelt kind was read as nothing declared: exit %d, stderr:\n%s", r.exit, r.stderr)
+	}
+}
+
+// The source is read from the evidence, and -source asserts it. Two databases
+// in one input are refused rather than judged as one; a flag that disagrees
+// with the evidence is refused rather than believed; and with no flag at all
+// the finding still names the database, because the evidence does.
+func TestTheSourceComesFromTheEvidence(t *testing.T) {
+	dir := t.TempDir()
+	sizes := filepath.Join(dir, "sizes.json")
+	if err := os.WriteFile(sizes, []byte(`{"identity.users": 1000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	one := encryptionWindow(3)
+
+	r := run(t, one, "-sizes", sizes, "-sizes-counted", "-json")
+	// 1 is the refusal code; 3 here is the overwrite detector saying it has no
+	// ceiling, which is the run working. What matters is the name on the finding.
+	if r.exit == 1 || !strings.Contains(r.stdout, `"source_id":"enc"`) {
+		t.Errorf("with no -source the finding should still name the evidence's source: exit %d\n%s%s", r.exit, r.stdout, r.stderr)
+	}
+
+	r = run(t, one, "-source", "other", "-sizes", sizes, "-sizes-counted", "-json")
+	if r.exit != 1 || !strings.Contains(r.stderr, `"other"`) || !strings.Contains(r.stderr, `"enc"`) {
+		t.Errorf("a -source that disagrees with the evidence was believed: exit %d, stderr:\n%s", r.exit, r.stderr)
+	}
+
+	two := one + strings.Replace(strings.Replace(one, `"source_id":"enc"`, `"source_id":"enc2"`, 1),
+		`"transaction_ref":"100000"`, `"transaction_ref":"100001"`, 1)
+	r = run(t, two, "-sizes", sizes, "-sizes-counted", "-json")
+	if r.exit != 1 || !strings.Contains(r.stderr, `"enc"`) || !strings.Contains(r.stderr, `"enc2"`) {
+		t.Errorf("evidence from two sources was judged as one: exit %d, stderr:\n%s", r.exit, r.stderr)
 	}
 }
