@@ -685,6 +685,11 @@ type Config struct {
 	// the one an attacker steps under by splitting the delete.
 	Limits map[string]int
 
+	// CopyLimits is the same idea again, for rows copied INTO a relation: the
+	// most a table is expected to receive in one window. A staging table a
+	// customer says should never take a bulk load is the one worth watching.
+	CopyLimits map[string]int
+
 	// RewriteLimits is the same idea for the overwrite detector, and a SEPARATE
 	// map on purpose.
 	//
@@ -713,6 +718,7 @@ func DefaultConfig() Config {
 const (
 	DetectorBulkDeletion  = "quell.bulk_deletion"
 	DetectorBulkOverwrite = "quell.bulk_overwrite"
+	DetectorBulkCopy      = "quell.bulk_copy"
 )
 
 func Evaluate(f features.Set, cfg Config) Finding {
@@ -1181,6 +1187,88 @@ func EvaluateOverwrite(f features.Set, cfg Config) Finding {
 		out.Checks = []Check{{Name: "declared-limit", Applied: true,
 			Detail: "every relation rewritten stayed within the limit declared for it"}}
 		out.Explanation = "rows were rewritten in place, all within their declared limits"
+	}
+	return out
+}
+
+// EvaluateCopy is the third detector: rows copied INTO a relation.
+//
+// The narrowest claim of the three, and the framing matters more than the code.
+// Quell cannot see a SELECT -- the write-ahead log carries writes, so reading a
+// table leaves no trace. What it sees is the COPY LANDING: a staging table
+// filling in one transaction, which is the step that has to happen before bulk
+// data leaves a database.
+//
+// So the finding says rows were copied into a table that should not receive
+// them. It does not say data was exfiltrated, and it must not: that would be
+// the overclaim this project keeps having to correct.
+//
+// Same mechanism as the other two -- the customer names a table and a ceiling.
+// A bulk load into a table nobody declared is not a finding, because an ETL
+// reload is exactly that shape and is ordinary work.
+func EvaluateCopy(f features.Set, cfg Config) Finding {
+	out := Finding{
+		RulesetVersion: RulesetVersion,
+		FeatureVersion: FeatureVersion,
+		Detector:       DetectorBulkCopy,
+		Verdict:        VerdictNoDestruction,
+		Severity:       SeverityNone,
+	}
+	if len(f.Copied) == 0 {
+		out.Checks = []Check{{Name: "declared-copy-limit",
+			Reason: "nothing was copied into any relation in this window"}}
+		out.Explanation = "no rows were copied into any relation"
+		return out
+	}
+
+	var worst, worstRel = 0, ""
+	var breached, limitsUsed []string
+	declaredAny := false
+	for _, c := range f.Copied {
+		lim, declared := cfg.CopyLimits[c.Relation]
+		if !declared {
+			continue
+		}
+		declaredAny = true
+		if c.RowsInserted <= lim {
+			continue
+		}
+		breached = append(breached, c.Relation)
+		limitsUsed = append(limitsUsed, fmt.Sprintf("%s=%d", c.Relation, lim))
+		if over := c.RowsInserted - lim; over > worst {
+			worst, worstRel = over, c.Relation
+		}
+	}
+	sort.Strings(limitsUsed)
+	sort.Strings(breached)
+	out.DecidingLimits = limitsUsed
+
+	switch {
+	case worstRel != "":
+		var b features.RelationCopy
+		for _, c := range f.Copied {
+			if c.Relation == worstRel {
+				b = c
+			}
+		}
+		out.Relations = breached
+		out.Verdict, out.Severity = VerdictFinding, SeverityHigh
+		out.ProportionCoverage = 1
+		out.Checks = []Check{{Name: "declared-copy-limit", Applied: true, Raises: true,
+			Detail: fmt.Sprintf("%s received %d rows in %d transaction(s) against a declared "+
+				"ceiling of %d", worstRel, b.RowsInserted, b.Transactions, b.RowsInserted-worst)}}
+		out.Explanation = fmt.Sprintf(
+			"%d rows were copied into %s in %d transaction(s), against a declared limit of %d. "+
+				"Quell sees the copy land, not the read that filled it",
+			b.RowsInserted, worstRel, b.Transactions, b.RowsInserted-worst)
+	case !declaredAny:
+		out.Checks = []Check{{Name: "declared-copy-limit",
+			Reason: "no copy limit is declared for any relation that received rows"}}
+		out.Explanation = "rows were copied into relations with no declared copy limit"
+	default:
+		out.Checks = []Check{{Name: "declared-copy-limit", Applied: true,
+			Detail: "every relation that received rows stayed within its declared limit"}}
+		out.Explanation = "rows were copied in, all within their declared limits"
 	}
 	return out
 }

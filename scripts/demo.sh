@@ -43,6 +43,7 @@ WORK="$(mktemp -d)"
 # Written by beat 4 when it declares a ceiling; absent until then, which is what
 # keeps beats 1-3 free of a configuration the story has not introduced yet.
 REWRITE_LIMITS="$WORK/rewrite-limits.json"
+COPY_LIMITS="$WORK/copy-limits.json"
 
 # The durable evidence record, and it is a beat of the demo rather than
 # plumbing. docs/design/integration.md puts the ledger between the source and
@@ -204,6 +205,9 @@ verdict() {
   local ceiling=()
   if [ -f "$REWRITE_LIMITS" ]; then
     ceiling=(-rewrite-limits "$REWRITE_LIMITS")
+  fi
+  if [ -f "$COPY_LIMITS" ]; then
+    ceiling+=(-copy-limits "$COPY_LIMITS")
   fi
 
   local read_from=()
@@ -400,6 +404,10 @@ fi
 # are the same evidence, and only the customer can say which volume is theirs.
 printf '{"qw.invoices": 400, "qw.invoice_lines": 20000}\n' > "$REWRITE_LIMITS"
 
+# And one for rows a table should RECEIVE. qw.exports is a staging table: the
+# application writes to it a handful of rows at a time, never in bulk.
+printf '{"qw.exports": 100}\n' > "$COPY_LIMITS"
+
 # --- beat 1: seed ------------------------------------------------------------
 
 beat "1 · A database with work in it"
@@ -579,6 +587,49 @@ else
   printf '\033[1;31m  Unexpected: the rewrite produced exit %s, not a finding.\033[0m\n' "$rewrite_code"
 fi
 
+# --- beat 5: nothing is destroyed at all -------------------------------------
+#
+# The third detector, and the narrowest claim of the three. Quell cannot see a
+# SELECT -- the write-ahead log carries writes -- so this is not exfiltration
+# detection. It is the COPY LANDING, which is the step that has to happen before
+# bulk data leaves a database.
+
+beat "5 · Nothing is destroyed at all"
+
+BEFORE_COPY="$WORK/copy.before.json"
+psql -c "CREATE TABLE IF NOT EXISTS qw.exports (id bigserial PRIMARY KEY, payload text)" >/dev/null 2>&1
+sizes > "$BEFORE_COPY"
+
+dim "  qw.exports is a staging table; the customer declared a ceiling of 100 rows"
+echo
+
+docker exec -i "$C" psql -U "$U" -d "$DB" -q -v ON_ERROR_STOP=1 >/dev/null 2>&1 <<'SQL'
+BEGIN;
+INSERT INTO qw.exports (payload)
+SELECT detail FROM qw.invoice_lines LIMIT 20000;
+COMMIT;
+SQL
+
+copied_rows=$(psqlt -c "SELECT count(*) FROM qw.exports")
+printf '  \033[1;31mqw.exports now holds %s rows — copied from qw.invoice_lines in one transaction\033[0m\n\n' "$copied_rows"
+
+verdict copy "$BEFORE_COPY"
+copy_code=$?
+
+echo
+if [ "$copy_code" -eq 2 ]; then
+  dim "
+  Nothing was deleted and nothing was rewritten. Rows were COPIED into a table
+  the customer said should never take a bulk load.
+
+  Say the limit out loud: Quell cannot see the SELECT that filled it. The
+  write-ahead log carries writes, so a read leaves no trace in it. What it sees
+  is the copy landing — which is the step that has to happen before bulk data
+  leaves a database."
+else
+  printf '\033[1;31m  Unexpected: the copy produced exit %s, not a finding.\033[0m\n' "$copy_code"
+fi
+
 # --- summary -----------------------------------------------------------------
 
 rule
@@ -590,6 +641,8 @@ printf '  one destructive transaction                               %s\n' \
   "$([ "$attack_code" -eq 2 ] && printf 'FINDING, %s' "${share:-see above}" || printf "exit $attack_code")"
 printf '  one transaction that deleted nothing                      %s\n' \
   "$([ "$rewrite_code" -eq 2 ] && printf 'FINDING, rows rewritten in place' || printf "exit $rewrite_code")"
+printf '  one transaction that destroyed nothing                    %s\n' \
+  "$([ "$copy_code" -eq 2 ] && printf 'FINDING, bulk copy into a staging table' || printf "exit $copy_code")"
 echo
 
 # The record, as a beat. This is the sentence a recovery conversation needs:
@@ -614,5 +667,5 @@ rule
 
 # Beat 4 is in the contract too. A demo that silently stopped catching the
 # in-place rewrite would otherwise exit 0 and look fine.
-[ "$benign_code" -eq 0 ] && [ "$attack_code" -eq 2 ] && [ "$rewrite_code" -eq 2 ] && exit 0
+[ "$benign_code" -eq 0 ] && [ "$attack_code" -eq 2 ] && [ "$rewrite_code" -eq 2 ] && [ "$copy_code" -eq 2 ] && exit 0
 exit 1

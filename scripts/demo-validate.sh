@@ -142,16 +142,16 @@ sev = sorted(r.get("severity", "?") for r in rows)
 print(len(rows), ",".join(sev))
 ENDPY
 read -r board_n board_sev < "$WORK/board.txt"
-# FIVE, since the demo grew a fourth beat and a second detector: beat 1 quiet,
-# beat 2 quiet from BOTH detectors, beat 3 HIGH deletion, beat 4 HIGH rewrite.
-# The mix is asserted rather than the count alone -- five incidents of the wrong
-# severities is not the board this demo is supposed to produce.
-[ "${board_n:-0}" = "5" ] \
+# SIX, one per beat plus the second detector's quiet verdict on beat 2: beat 1
+# quiet, beat 2 quiet from both detectors, then a HIGH from each of the three
+# detectors. The mix is asserted rather than the count alone -- six incidents of
+# the wrong severities is not the board this demo is supposed to produce.
+[ "${board_n:-0}" = "6" ] \
   && ok "the dashboard holds every beat ($board_sev)" \
-  || bad "the dashboard holds ${board_n:-0} incidents, want 5" "$(cat "$WORK/board.txt")"
-[ "${board_sev:-}" = "HIGH,HIGH,INFO,INFO,INFO" ] \
-  && ok "two HIGH findings, one per detector, and three quiet beats" \
-  || bad "the severity mix is ${board_sev:-none}, want HIGH,HIGH,INFO,INFO,INFO" \
+  || bad "the dashboard holds ${board_n:-0} incidents, want 6" "$(cat "$WORK/board.txt")"
+[ "${board_sev:-}" = "HIGH,HIGH,HIGH,INFO,INFO,INFO" ] \
+  && ok "three HIGH findings, one per detector, and three quiet beats" \
+  || bad "the severity mix is ${board_sev:-none}, want HIGH,HIGH,HIGH,INFO,INFO,INFO" \
          "$(cat "$WORK/board.txt")"
 
 case "${board_sev:-}" in
@@ -262,6 +262,37 @@ else
     && ok "the rewrite signal says nothing was deleted, which is beat 4's whole point" \
     || bad "the rewrite signal does not say nothing was deleted" \
            "$(printf '%s' "$owsig" | head -c 200)"
+fi
+
+# BEAT 5, the third detector. Checked separately again, and for the category as
+# well as the finding: filing a bulk copy under EXFILTRATION rather than
+# RANSOMWARE is the claim, and a board that showed it as ransomware would be
+# telling the room the wrong thing about what it found.
+cp=$(python3 -c "
+import json,sys
+rows=[r for r in json.load(open(sys.argv[1])) if r]
+hi=[r for r in rows if r.get('severity')=='HIGH' and 'copied into' in r.get('title','')]
+print(hi[0]['id'] if hi else '')
+" "$WORK/incidents.json" 2>/dev/null)
+
+if [ -z "$cp" ]; then
+  bad "no bulk-copy incident on the board; beat 5 produced nothing to show"
+else
+  grep -q '"threat_category":"EXFILTRATION"' "$WORK/incidents.json" \
+    && ok "the copy is filed under EXFILTRATION, not ransomware" \
+    || bad "the bulk copy is not categorised as exfiltration"
+
+  curl -fsS "$UI/signals/incident/$cp" > "$WORK/cp.json" 2>/dev/null
+  grep -q '"detector_id":"quell.bulk_copy"' "$WORK/cp.json" \
+    && ok "the board names quell.bulk_copy, so all three detectors are distinguishable" \
+    || bad "the copy incident does not name its detector" "$(head -c 200 "$WORK/cp.json")"
+
+  # THE LIMIT OF THE CLAIM, on the board and not only in the runbook. Quell sees
+  # the copy land; it cannot see the read. A finding that omits that invites the
+  # overclaim.
+  grep -q "not the read" "$WORK/incidents.json" \
+    && ok "the finding says Quell sees the copy, not the read that filled it" \
+    || bad "the copy finding does not state what Quell cannot see"
 fi
 
 # --- 2. the bus path, which is the engine-abstraction story -------------------

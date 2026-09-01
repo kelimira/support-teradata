@@ -55,6 +55,10 @@ func main() {
 	// the resulting error asked for an option no flag exposed. A refusal to read
 	// evidence that was successfully captured is a coverage gap wearing a parse
 	// error, so the ceiling has to be reachable from here.
+	copyLimitsPath := flag.String("copy-limits", "",
+		`JSON {"schema.table": maxRows} — the most rows each table is expected to RECEIVE in `+
+			`one window. A staging table that should never take a bulk load is the one worth `+
+			`declaring`)
 	rewriteLimitsPath := flag.String("rewrite-limits", "",
 		`JSON {"schema.table": maxRows} — the most rows of each table expected to be REWRITTEN `+
 			`in one window. Separate from -limits, because "deleted" and "rewritten" are two `+
@@ -102,6 +106,7 @@ func main() {
 		SizesAreCounts:      *counted,
 		Limits:              readLimits(*limitsPath),
 		RewriteLimits:       readLimits(*rewriteLimitsPath),
+		CopyLimits:          readLimits(*copyLimitsPath),
 	}
 
 	finding := rules.EvaluateWithEnrichment(f, collapses, cfg).
@@ -119,6 +124,10 @@ func main() {
 		WithObserved(envelopes).
 		WithIdentity(*source)
 
+	// The third: rows copied INTO a relation. A different question again --
+	// what arrived, rather than what left or what changed.
+	copied := rules.EvaluateCopy(f, cfg).WithIdentity(*source)
+
 	if *signalPath != "" {
 		emitSignal(finding, *signalPath)
 		// A second detector is a second signal, written beside the first rather
@@ -131,6 +140,7 @@ func main() {
 		// the same defect already fixed for the first detector, reintroduced
 		// for the second by making the call conditional.
 		emitSignal(overwrite, overwriteSignalPath(*signalPath))
+		emitSignal(copied, detectorSignalPath(*signalPath, "copy"))
 	}
 
 	if *asJSON {
@@ -150,6 +160,11 @@ func main() {
 				fail("%v", err)
 			}
 		}
+		if copied.Verdict != rules.VerdictNoDestruction {
+			if err := enc.Encode(copied); err != nil {
+				fail("%v", err)
+			}
+		}
 	} else {
 		fmt.Print(rules.Report(finding))
 		// Printed only when it has something to say. A detector that reports
@@ -157,6 +172,9 @@ func main() {
 		// section it will one day need to read.
 		if overwrite.Verdict != rules.VerdictNoDestruction {
 			fmt.Print("\n" + rules.Report(overwrite))
+		}
+		if copied.Verdict != rules.VerdictNoDestruction {
+			fmt.Print("\n" + rules.Report(copied))
 		}
 	}
 
@@ -171,11 +189,13 @@ func main() {
 	// second detector the automation cannot see.
 	switch {
 	case finding.Verdict == rules.VerdictFinding,
-		overwrite.Verdict == rules.VerdictFinding:
+		overwrite.Verdict == rules.VerdictFinding,
+		copied.Verdict == rules.VerdictFinding:
 		os.Exit(2)
 	case finding.Verdict == rules.VerdictObservationWithGap,
 		finding.Verdict == rules.VerdictUndecidable,
 		overwrite.Verdict == rules.VerdictUndecidable,
+		copied.Verdict == rules.VerdictUndecidable,
 		// A gap is worth a human's attention WHATEVER the destruction verdict.
 		// Exiting 0 on a window whose tables lost thousands of rows to something
 		// the stream could not witness tells a cron there is nothing to look at.
@@ -444,7 +464,14 @@ func throughTheLedger(path string, envelopes []evidence.Envelope) ([]evidence.En
 // "signal.json" becomes "signal.overwrite.json". A single path shared by two
 // detectors would have the last one written win, which is a silent loss of
 // whichever finding came first.
-func overwriteSignalPath(path string) string {
+func overwriteSignalPath(path string) string { return detectorSignalPath(path, "overwrite") }
+
+// detectorSignalPath puts a detector's signal beside the first.
+//
+// "signal.json" becomes "signal.overwrite.json", "signal.copy.json". A single
+// path shared by several detectors would have the last one written win, which
+// is a silent loss of whichever finding came first.
+func detectorSignalPath(path, name string) string {
 	ext := filepath.Ext(path)
-	return strings.TrimSuffix(path, ext) + ".overwrite" + ext
+	return strings.TrimSuffix(path, ext) + "." + name + ext
 }

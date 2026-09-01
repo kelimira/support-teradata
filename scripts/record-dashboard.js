@@ -24,6 +24,10 @@ const BASE = process.argv[2] || 'http://localhost:8000';
 const OUT = process.argv[3] || '.';
 const WANT = Number(process.argv[4] || 2);
 
+// Time to leave each incident on screen. Long enough to read the title and the
+// detector that raised it, which is all a viewer needs from one beat.
+const DWELL_MS = 4000;
+
 // Generous, because it is a failure timeout and not a pace. The demo builds a
 // database first and that is minutes on a cold machine.
 const DEADLINE_MS = 8 * 60 * 1000;
@@ -52,18 +56,41 @@ async function main() {
 
   const rows = () => page.locator('.incident-list > div').filter({ hasText: /./ }).locator('visible=true');
 
+  // OPEN EACH INCIDENT AS IT ARRIVES, and dwell.
+  //
+  // It used to wait for every beat and click once at the end, so the detail
+  // panel -- half the screen -- sat empty for most of the recording and each
+  // incident popped in with no time to register. A viewer with no presenter
+  // could not follow it.
+  //
+  // Elapsed times are logged per beat because the narration script is written
+  // against them: a script whose timings are guessed does not line up with the
+  // film it is for.
+  const t0 = Date.now();
+  const at = () => ((Date.now() - t0) / 1000).toFixed(1);
   const started = Date.now();
   let seen = 0;
   while (Date.now() - started < DEADLINE_MS) {
     const n = await rows().count().catch(() => 0);
     if (n > seen) {
+      // Open the newest -- it is the beat that just happened.
+      for (let i = seen; i < n; i++) {
+        const row = rows().nth(i);
+        try {
+          await row.click({ timeout: 10000 });
+          const title = (await row.innerText().catch(() => '')).split('\n')[0];
+          console.log(`  ${at()}s  incident ${i + 1}: ${title}`);
+          // Signals is where the detector is named, which is the point.
+          await page.locator('button:has-text("Signals")').click({ timeout: 5000 }).catch(() => {});
+          await sleep(DWELL_MS);
+        } catch (err) {
+          console.error(`  could not open incident ${i + 1}: ${err.message}`);
+        }
+      }
       seen = n;
-      console.log(`  board now shows ${n} incident(s)`);
-      // Let a viewer read each arrival before the next one lands.
-      await sleep(2500);
     }
     if (seen >= WANT) break;
-    await sleep(500);
+    await sleep(400);
   }
 
   if (seen < WANT) {
@@ -74,27 +101,22 @@ async function main() {
     process.exit(1);
   }
 
-  await sleep(2500);
-
-  // The click-through the runbook asks for: open the finding, then Signals, so
-  // the recording shows the reasoning rather than only the verdict.
+  // END ON THE STRONGEST FRAME.
   //
-  // The IN-PLACE REWRITE specifically, not rows().first(). The first row is
-  // whichever beat landed first -- an INFO from a quiet beat -- and the panel
-  // worth filming is the one where two detectors are visible at once.
+  // The loop walks rows by index, and the list reorders as newer incidents
+  // arrive at the top -- so it finished on whichever quiet INFO happened to sit
+  // at the last index. The final seconds of a recording are what a viewer
+  // remembers; they should hold the newest finding, not a beat that said
+  // nothing.
   try {
-    const target = page.locator('.incident-list > div')
-      .filter({ hasText: /rewritten in place/ }).first();
-    const opened = (await target.count()) > 0 ? target : rows().first();
-    await opened.click({ timeout: 15000 });
-    await sleep(3500);
-    await page.locator('.detail-tab', { hasText: 'Signals' }).click({ timeout: 15000 });
-    await sleep(5000);
+    await rows().first().click({ timeout: 10000 });
+    await page.locator('button:has-text("Signals")').click({ timeout: 5000 }).catch(() => {});
+    const title = (await rows().first().innerText().catch(() => '')).replace(/\n/g, ' ');
+    console.log(`  ${at()}s  closing on: ${title.slice(0, 80)}`);
   } catch (err) {
-    // Not fatal. A recording of the board is still worth having, and saying so
-    // beats failing the whole run over a panel that did not open.
-    console.error(`  could not open the incident detail: ${err.message}`);
+    console.error(`  could not open the newest incident: ${err.message}`);
   }
+  await sleep(DWELL_MS * 2);
 
   await context.close(); // flushes the video
   await browser.close();

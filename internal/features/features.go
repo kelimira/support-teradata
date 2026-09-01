@@ -71,7 +71,11 @@ type Set struct {
 	// Overwritten is the second detector's per-relation evidence. Empty is a
 	// real answer: this window rewrote nothing.
 	Overwritten []RelationOverwrite `json:"overwritten,omitempty"`
-	Truncates   int                 `json:"truncates"`
+
+	// Copied is the third detector's per-relation evidence: rows inserted, and
+	// how many transactions carried them.
+	Copied    []RelationCopy `json:"copied,omitempty"`
+	Truncates int            `json:"truncates"`
 
 	// DestructiveShare is deletes and truncates over all changes. A migration
 	// backfill is entirely updates, and a feature that sums all operations
@@ -289,6 +293,32 @@ type RelationOverwrite struct {
 	Share float64 `json:"share"`
 }
 
+// RelationCopy is what one window COPIED INTO one relation.
+//
+// The third detector's evidence, and the narrowest claim of the three. Quell
+// cannot see a SELECT: the write-ahead log carries writes, so reading a table
+// leaves no trace in it. What it can see is the COPY LANDING -- a staging table
+// filling in one transaction, which is the step that has to happen before bulk
+// data leaves a database.
+//
+// Saying more than that would be the overclaim this project keeps having to
+// correct. "Rows were copied into a table that should not receive them" is
+// true and useful. "Data was exfiltrated" is not something this stream can
+// support.
+type RelationCopy struct {
+	Relation string `json:"relation"`
+
+	// RowsInserted counts INSERT changes into this relation. Not deduplicated
+	// by identity: an insert creates a row, so two inserts are two rows, and
+	// the hot-row problem the rewrite detector has does not exist here.
+	RowsInserted int `json:"rows_inserted"`
+
+	// Transactions is how many committed transactions carried them. One
+	// transaction carrying the whole copy is the staging signature; a trickle
+	// across hundreds is ordinary application traffic.
+	Transactions int `json:"transactions"`
+}
+
 type RelationDestruction struct {
 	Relation string `json:"relation"`
 
@@ -398,6 +428,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	days := map[string]struct{}{}
 	deletedPerRelation := map[string]int{}
 	insertedPerRelation := map[string]int{}
+	insertTxns := map[string]map[string]struct{}{}
 	truncatedPerRelation := map[string]bool{}
 
 	// Inserts counted only from a relation's FIRST destructive change onward.
@@ -535,6 +566,10 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 			case evidence.OpInsert:
 				s.Inserts++
 				insertedPerRelation[rel]++
+				if insertTxns[rel] == nil {
+					insertTxns[rel] = map[string]struct{}{}
+				}
+				insertTxns[rel][e.TransactionRef] = struct{}{}
 				if id, ok := insertIdentity(c, keyColumns[rel]); ok {
 					if insertedKeys[rel] == nil {
 						insertedKeys[rel] = map[string]struct{}{}
@@ -721,6 +756,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		s.Destroyed = append(s.Destroyed, d)
 	}
 	s.Overwritten = overwrites(rewrittenKeys, unidentifiedRewrites, tables)
+	s.Copied = copies(insertedPerRelation, insertTxns)
 	s.Proportion, s.ProportionKnown, s.ProportionCoverage = proportion(deletedPerRelation, truncatedPerRelation, tables)
 	s.KeyShapeRelation, s.PrefixExtent, s.KeyDensity, s.KeyShapeKnown, s.KeyShapeCoverage = aggregateKeyShape(s.Destroyed)
 
@@ -1178,6 +1214,22 @@ func overwrites(keys map[string]map[string]struct{}, unidentified map[string]int
 			}
 		}
 		out = append(out, o)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Relation < out[j].Relation })
+	return out
+}
+
+// copies assembles the per-relation copy records, sorted so a finding built
+// from them is byte-stable across runs.
+func copies(inserted map[string]int, txns map[string]map[string]struct{}) []RelationCopy {
+	if len(inserted) == 0 {
+		return nil
+	}
+	out := make([]RelationCopy, 0, len(inserted))
+	for rel, n := range inserted {
+		out = append(out, RelationCopy{
+			Relation: rel, RowsInserted: n, Transactions: len(txns[rel]),
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Relation < out[j].Relation })
 	return out

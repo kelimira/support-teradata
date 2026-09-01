@@ -113,7 +113,7 @@ LEAD=2
 # FIVE, since the demo grew a fourth beat and a second detector. It was 2, so
 # the recorder stopped watching two beats in and the video ended before the
 # in-place rewrite -- a recording that cuts before the new half of the story.
-node scripts/record-dashboard.js "$UI" "$OUT" 5 > "$OUT/browser.log" 2>&1 &
+node scripts/record-dashboard.js "$UI" "$OUT" 6 > "$OUT/browser.log" 2>&1 &
 NODEPID=$!
 sleep "$LEAD"
 
@@ -177,15 +177,18 @@ echo "    terminal ${dt}s · dashboard ${dd}s · composing to ${longest}s"
 # keeps a 150px strip cropped to its LAST few lines -- dimmed and desaturated so
 # the eye goes to the board. It is there to show something is running, which is
 # all a viewer needs from it. Nobody should have to read it to follow the story.
-ffmpeg -v error -y \
-  -i "$OUT/terminal.gif" -i "$OUT/dashboard.webm" \
-  -filter_complex "\
-    [1:v]scale=1920:-2,crop=1920:930:0:0,setsar=1,\
-         tpad=stop_mode=clone:stop_duration=${padd}[d]; \
-    [0:v]scale=1920:-2,crop=1920:150:0:ih-150,eq=brightness=-0.10:saturation=0.6,setsar=1,\
-         tpad=start_mode=clone:start_duration=${LEAD}:stop_mode=clone:stop_duration=${padt}[t]; \
-    [d][t]vstack=inputs=2,fps=12[v]" \
-  -map "[v]" -c:v libx264 -pix_fmt yuv420p -crf 24 -preset medium \
+# DASHBOARD ONLY.
+#
+# The terminal came out entirely. Side by side it was unreadable; as a strip it
+# showed arbitrary mid-paragraph prose and earned nothing. The audience is
+# management and the story is on the board -- and the board now opens each
+# incident as it arrives rather than sitting empty until the end.
+#
+# terminal.cast is still written for anyone technical who wants it, replayable
+# with asciinema. It is just not in the film.
+ffmpeg -v error -y -i "$OUT/dashboard.webm" \
+  -vf "scale=1920:-2,crop=1920:1080:0:0,setsar=1,fps=12" \
+  -c:v libx264 -pix_fmt yuv420p -crf 23 -preset medium \
   "$OUT/demo.mp4" || { echo "  ffmpeg failed"; exit 1; }
 
 # A file that exists is not a recording. Ask what is in it.

@@ -497,10 +497,17 @@ func severity(f finding) string {
 }
 
 func category(f finding) string {
-	if f.Verdict == "finding" {
-		return "RANSOMWARE"
+	if f.Verdict != "finding" {
+		return "POSTURE_CHANGE"
 	}
-	return "POSTURE_CHANGE"
+	// The board has had an EXFILTRATION filter since it was dbwatch's page, and
+	// nothing ever populated it. A bulk copy landing in a table that should not
+	// receive one is the staging step of an exfiltration, and is the honest
+	// category for it -- Quell sees the copy, not the read.
+	if f.Detector == "quell.bulk_copy" {
+		return "EXFILTRATION"
+	}
+	return "RANSOMWARE"
 }
 
 // score is the share of the worst-hit relation, which is the number a viewer is
