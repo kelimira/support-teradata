@@ -167,13 +167,25 @@ padt=$(python3 -c "print(max(0.0, $longest - float('${dt:-0}')))")
 padd=$(python3 -c "print(max(0.0, $longest - float('${dd:-0}')))")
 echo "    terminal ${dt}s · dashboard ${dd}s · composing to ${longest}s"
 
+# ONE SCREEN, DASHBOARD DOMINANT, TERMINAL AS A STRIP.
+#
+# It was a 50/50 hstack, and at 2560 wide that left each pane too small to read:
+# a wall of terminal prose nobody can follow beside a dashboard nobody can see.
+# The audience for this recording is management, and the message is on the BOARD.
+#
+# So the dashboard gets the full width and 930 of 1080 rows, and the terminal
+# keeps a 150px strip cropped to its LAST few lines -- dimmed and desaturated so
+# the eye goes to the board. It is there to show something is running, which is
+# all a viewer needs from it. Nobody should have to read it to follow the story.
 ffmpeg -v error -y \
   -i "$OUT/terminal.gif" -i "$OUT/dashboard.webm" \
   -filter_complex "\
-    [0:v]scale=-2:900,setsar=1,tpad=start_mode=clone:start_duration=${LEAD}:stop_mode=clone:stop_duration=${padt}[t]; \
-    [1:v]scale=-2:900,setsar=1,tpad=stop_mode=clone:stop_duration=${padd}[d]; \
-    [t][d]hstack=inputs=2,scale='min(2560,iw)':-2,fps=12[v]" \
-  -map "[v]" -c:v libx264 -pix_fmt yuv420p -crf 26 -preset medium \
+    [1:v]scale=1920:-2,crop=1920:930:0:0,setsar=1,\
+         tpad=stop_mode=clone:stop_duration=${padd}[d]; \
+    [0:v]scale=1920:-2,crop=1920:150:0:ih-150,eq=brightness=-0.10:saturation=0.6,setsar=1,\
+         tpad=start_mode=clone:start_duration=${LEAD}:stop_mode=clone:stop_duration=${padt}[t]; \
+    [d][t]vstack=inputs=2,fps=12[v]" \
+  -map "[v]" -c:v libx264 -pix_fmt yuv420p -crf 24 -preset medium \
   "$OUT/demo.mp4" || { echo "  ffmpeg failed"; exit 1; }
 
 # A file that exists is not a recording. Ask what is in it.
