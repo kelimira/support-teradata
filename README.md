@@ -15,8 +15,8 @@ work rather than in whichever backup happened to run last.
 > softening or dropping the claim is a product decision, not an engineering one.
 
 
-> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 21 packages,
-> 27 corpus scenarios and 8 commands exist, and the connector streams from a live
+> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 19 packages,
+> 27 corpus scenarios and 7 commands exist, and the connector streams from a live
 > PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,
 > and a slot-retention valve that fires: the first two hold — against a ledger
 > that now survives the process, which is what they were previously being
@@ -125,8 +125,8 @@ direct    PostgreSQL ──logical replication──► quell-stream (owns the s
                                               │  capture ledger, fsynced before ack
                                               ▼
 bus       ─────────────────── Redis event bus ───────────────────────────────►  quell
-          (dbwatch's connector publishes here in the platform deployment;         │
-           quell-publish publishes here in the demo)                              ▼
+          (quell-publish puts the capture ledger here; the platform reads it too) │
+                                                                                  ▼
                                                                      consumer ledger
                                                                             │
                                                           features ─► three detectors
@@ -175,6 +175,7 @@ See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and [`docs/design/features.md
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Diagram, stage contracts, seams, concurrency, deployment. |
 | [`docs/design/integration.md`](docs/design/integration.md) | How Quell runs inside the dbwatch platform: the event bus, signals not verdicts, and what was verified about the bus rather than assumed. |
 | [`docs/DEMO.md`](docs/DEMO.md) | Running the demo: the commands, what to say at each beat, and what to do when something breaks. |
+| [`docs/NEXT.md`](docs/NEXT.md) | The open design gaps, each with the smallest change that closes it and the test that proves it |
 | [`internal/bus`](internal/bus) | The wire format shared with the dbwatch platform: one committed transaction encoded as row events, and reassembled only when it arrives whole. |
 | [`cmd/quell-stream`](cmd/quell-stream) | The connector: committed transactions from a live PostgreSQL, decoded with `pgoutput`, accepted into the ledger, and only then acknowledged. |
 | [`internal/supervisor`](internal/supervisor) | Keeps a source running across the failures a database hands out routinely: one restart used to end monitoring permanently, while the abandoned slot filled the customer's disk. |
@@ -191,7 +192,7 @@ go run ./cmd/quell -json -sizes sizes.json < evidence.ndjson   # for a machine
 
 # straight from a live database, in one pipeline
 scripts/capture-stream.sh <container> <db> <user> <slot> \
-  | go run ./cmd/quell-capture -source db-prod-01 -out - \
+  | go run ./cmd/tools/quell-capture -source db-prod-01 -out - \
   | go run ./cmd/quell -source db-prod-01 -sizes sizes.json
 
 make check          # docs checks + test + test-race, the gate CI runs
@@ -206,7 +207,7 @@ Two measurement instruments need a live PostgreSQL and are not part of `make che
 
 ```bash
 # capture a real stream and compare it against the authored corpus
-scripts/capture-stream.sh <container> <db> <user> <slot> | go run ./cmd/quell-capture -against testdata/corpus
+scripts/capture-stream.sh <container> <db> <user> <slot> | go run ./cmd/tools/quell-capture -against testdata/corpus
 
 # does a batched job's quantisation survive being measured inside a real stream?
 scripts/probe-stream-dilution.sh <container> <db> <user>

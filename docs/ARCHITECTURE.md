@@ -1,180 +1,205 @@
 # Quell — architecture
 
 > Companion to [`MVP-DESIGN.md`](MVP-DESIGN.md), which carries the reasoning.
-> This document is the picture and the component contracts.
+> This document is the picture and the component contracts. **Everything drawn
+> here is built and runs in `scripts/demo.sh`.** Nothing is marked planned; what
+> is still open is in [`NEXT.md`](NEXT.md).
 
 ## One picture
 
-Quell runs as the detection stage inside the dbwatch platform. The platform owns
-the database connections and the acknowledgements; Quell owns evidence and
-judgement. `[planned]` marks what is designed but not yet built — see
-[`design/integration.md`](design/integration.md).
+Quell owns its replication slot. Every box below follows from that one decision.
+The platform receives evidence and signals; it is never trusted to have made the
+evidence durable, because an acknowledgement released before the evidence is on
+disk leaves a hole in the record that nobody can see — and that is the defect
+this design exists to remove.
 
 ```text
-   PostgreSQL primary                         MySQL
-        │                                       │
-        │ logical replication                   │ binlog
-        ▼                                       ▼
-  ┌──────────────────────────────────────────────────────┐
-  │  CDC CONNECTOR LAYER          (dbwatch — not Quell)  │
-  │  owns the slots · owns the acknowledgement           │
-  └───────────────────────┬──────────────────────────────┘
-                          │ DBWatchEvent
-                          ▼
-  ┌──────────────────────────────────────────────────────┐
-  │  EVENT BUS  — Redis Streams / in-process             │
-  └───────────────────────┬──────────────────────────────┘
-                          │
-        ══════════════════╪══════════════ QUELL ═════════
-                          ▼
-                  ┌───────────────┐
-                  │ 1 subscribe   │  events -> envelope,
-                  │   [planned]   │  grouped by transaction
-                  └───────┬───────┘  a FORMAT boundary, not an
-                          │          engine one — the bus is
-                          │          already neutral
-                          ▼
-                  ┌───────────────┐
-                  │ 2 ledger      │  idempotent append-only
-                  └───────┬───────┘  (durable: not yet — #102)
-                          ▼
-                  ┌───────────────┐ ◄──── table size [not built — #103]
-                  │ 3 enrich      │
-                  └───────┬───────┘
-                          ▼
-                  ┌───────────────┐
-                  │ 4 features    │  proportion, key shape, refill,
-                  └───────┬───────┘  batching, trajectory
-                          ▼
-                  ┌───────────────┐
-                  │ 5 rules       │  DESCRIBE, never decide
-                  └───────┬───────┘  no threshold · no suppression
-                          ▼
-                  ┌───────────────┐
-                  │ 6 signal      │  evidence + attributes
-                  └───────┬───────┘  NEVER silence
-        ══════════════════╪═══════════════════════════════
-                          ▼
-            Scoring Engine ─► Incident Manager
-            + attack events from the recovery side
+   PostgreSQL
+        │ logical replication — a publication and a pgoutput slot Quell owns
+        ▼
+  ┌───────────────────────────────────────────────────────────────┐
+  │  quell-stream                        owns the slot · owns the ACK
+  │                                                               │
+  │  1 decode     bytes ─► evidence.Envelope, one per commit      │
+  │  2 ledger     append-only NDJSON, fsynced — and only THEN     │
+  │               is the position acknowledged                    │
+  │               reports what the slot is holding; never drops   │
+  │               it; a lost slot is reported as a COVERAGE GAP   │
+  └──────────────┬─────────────────────────────┬──────────────────┘
+                 │ the ledger file             │ quell-publish
+                 │ (direct path)               ▼
+                 │              ┌─────────────────────────────┐
+                 │              │ Redis Streams               │
+                 │              │ dbwatch:events:<db_id>      │
+                 │              │ the platform's bus format   │
+                 │              └──────────────┬──────────────┘
+                 │                             │ quell -bus (bus path)
+                 ▼                             ▼
+  ┌───────────────────────────────────────────────────────────────┐
+  │  quell                                                        │
+  │               consumer ledger (bus path only)                 │
+  │  3 enrich     table size from -sizes, so a count has a        │
+  │               denominator                                     │
+  │  4 features   what the window did, per relation: deleted,     │
+  │               rewritten, copied, refilled, truncated          │
+  │  5 detectors  bulk deletion · bulk overwrite · bulk copy —    │
+  │               each against the ceiling the customer           │
+  │               declared for that table in -limits              │
+  │  6 finding    one per detector: verdict, evidence, every      │
+  │               check with its reason — and a Signal for each   │
+  └──────────────────────────────┬────────────────────────────────┘
+                                 │ one Signal per finding (SAD 5.3)
+                                 ▼
+                 ┌─────────────────────────────┐
+                 │ quell-ui  (demo)            │
+                 │ the platform's own page,    │
+                 │ its endpoints answered      │
+                 │ directly in place of the    │
+                 │ scoring engine and the      │
+                 │ incident manager            │
+                 └─────────────────────────────┘
 ```
 
 ```mermaid
 flowchart TD
     PG[(PostgreSQL)]
-    MY[(MySQL)]
-    PG -->|logical replication| C[CDC connector layer<br/>dbwatch · owns slot + ack]
-    MY -->|binlog| C
-    C -->|DBWatchEvent| B[Event bus<br/>Redis Streams / in-process]
-    B --> SUB[1 subscribe<br/>group by transaction<br/>PLANNED]
-    SUB --> L[2 ledger<br/>idempotent · durable pending #102]
-    L --> E[3 enrich]
-    SZ[/table size · NOT BUILT #103/] -.-> E
-    E --> F[4 features]
-    F --> R[5 rules<br/>describe, never decide]
-    R --> O[6 signal<br/>evidence + attributes<br/>never silence]
-    O --> SC[Scoring engine]
-    SC --> INC[Incident manager]
-    ATT[/attack events · recovery side/] --> SC
-    FX[/fixtures NDJSON/] -.replay.-> L
+    PG -->|logical replication<br/>a slot Quell owns| QS
+
+    subgraph QS[quell-stream — owns the slot, owns the ACK]
+        direction TB
+        D[1 decode<br/>bytes → one envelope per commit]
+        L[2 capture ledger<br/>append-only, fsynced]
+        D --> L
+        L -.->|only after fsync| ACK[acknowledge position]
+    end
+
+    L -->|the ledger file · direct path| Q
+    L -->|quell-publish| R[Redis Streams<br/>the platform's bus format]
+    R -->|quell -bus · bus path| Q
+
+    subgraph Q[quell]
+        direction TB
+        CL[consumer ledger<br/>bus path only]
+        E[3 enrich<br/>table size from -sizes]
+        F[4 features<br/>deleted · rewritten · copied · refilled, per relation]
+        DET[5 three detectors<br/>bulk deletion · bulk overwrite · bulk copy<br/>each against the customer's ceiling in -limits]
+        FIN[6 one finding per detector<br/>verdict · evidence · every check with its reason]
+        CL --> E --> F --> DET --> FIN
+    end
+
+    FIN -->|one Signal per finding| UI[quell-ui · demo<br/>the platform's own page,<br/>standing in for scoring + incidents]
+    FX[/fixtures NDJSON/] -.replay.-> CL
 ```
 
-**No stage of Quell knows which engine produced an event.** The connector layer
-normalises PostgreSQL and MySQL into one event type before the bus, so stage 1
-groups events into transactions without caring which database they came from, and
-everything downstream operates on the engine-neutral envelope. `DBWatchEvent`
-carries `source_db_type`, so a rule that genuinely needs to know can ask — neutral
-is the default, not a restriction.
+**Two paths, one evidence.** The direct path is the product: one process
+captures, one judges, and the file between them is the record. The bus path is
+the seam to the platform: `quell-publish` puts the same envelopes on Redis
+Streams in the platform's event format, and `quell -bus` consumes them the way
+the platform's components would. The demo runs both, and
+`scripts/demo-validate.sh` checks that they agree. Nothing inside Quell needs the
+bus.
 
-That is why MySQL is not a second product and, in this shape, not even a connector
-project: it is already on the bus.
+**Three detectors, one stream.** Each asks a different question of the same
+window — what was deleted, what was rewritten in place, what was copied in — and
+each finding names the detector that raised it. All three run on every window,
+and each decides against the ceiling the customer declared for that table.
+
+A finding needs no permission; silence does. The deletion detector needs a
+vouched table size or a ceiling, the overwrite detector needs a ceiling, and
+without one they say *undecidable* rather than nothing. The copy detector
+watches only the tables given a ceiling — every window inserts somewhere, and
+the ceiling is what says which table should not receive a bulk load.
+
+**What reaches the platform.** A finding is `HIGH`. A window Quell could not
+judge — no ceiling declared, no denominator vouched for — is `INFO`, never
+silence. A window inside every ceiling is recorded in full, with every check and
+its reason, and raises nothing. Silence therefore means *judged and clear*, which
+is the only thing silence is allowed to mean on a monitor.
+
+**No stage above `internal/source` knows which engine produced an event.** A
+second engine is a second decoder below that line; nothing above it changes.
+Only PostgreSQL exists.
 
 ## Code layout
 
-Every row below names a package that exists, except the two marked as not existing. The table previously
-listed `internal/source/postgres` — the decoder lives at `internal/pgoutput` and
-never had that path — and omitted six packages that had been merged, which is the
-same staleness the README's package count had. A layout table that names
-directories a reader cannot `cd` into is worse than no table.
+Every row names a package that exists. The repository's gate
+(`internal/corpus/published_test.go`) recomputes the counts in the README and
+the review brief against the tree, so a table here that names a directory a
+reader cannot `cd` into fails a test.
 
 | Path | Role | Engine-specific? |
 |---|---|---|
-| `internal/evidence` | The envelope, identity, validation, wire format | **No** — nothing here may be |
-| `internal/capture` | Recorded `test_decoding` output to envelopes. **Measurement instrument, not the connector** | Yes, deliberately |
-| `internal/features` | Feature vectors from envelopes alone; the separation report | No |
-| `internal/boundary` | Boundary-error measurement; late is a hard gate, early is graded | No |
-| `internal/declared` | Matching a run against jobs the customer told us about | No |
-| `internal/ledger` | Accepted evidence, idempotent on `logical_id`; the sole authority on what may be acknowledged | No |
-| `internal/ledger/ledgertest` | Conformance suite every ledger implementation must pass | No |
-| `internal/corpus` | Scenario builder, key distributions, expectation schema, manifest | No |
-| `internal/replay` | Runs recorded evidence through the pipeline; deterministic `Result` | No |
-| `internal/source` | The `Source` interface: the boundary between Quell and an engine | No |
-| `internal/source/fixture` | Replays recorded envelopes. Implementation #1 | No |
-| `internal/pgoutput` | `pgoutput` wire decoder and envelope assembly. Refuses any message it cannot fully consume | Yes |
-| `internal/replication` | The live replication connection, over `pgx/v5/pgconn`. The only package that opens a socket | Yes |
-| `internal/pipeline` | Joins a source to the ledger; a position is acknowledged only once the ledger durably holds it | No |
-| `internal/retention` | What a replication slot is holding, and whether that is safe. Observes; never acts | Yes |
-| `internal/enrich` | Comparing a window against what came before it | No |
-| `internal/rules` | The decision stage: findings, suppression, gaps, verdict identity | No |
-| `internal/source/dbwatch` | Subscribes to the dbwatch event bus and groups events into transactions — the third `Source`. See [`design/integration.md`](design/integration.md) | No — the bus is already engine-neutral |
-| `internal/source/mysql` | Binlog decoder — **does not exist**, and is unlikely to: MySQL reaches Quell through the dbwatch bus instead | Yes |
-| `cmd/quell-replay` | Replays a fixture file or directory, prints canonical JSON | No |
-| `testdata/envelopes` | Golden structural fixtures, generated | No |
-| `testdata/corpus` | Behavioural corpus and its manifest, generated | No |
+| `internal/evidence` | The envelope — one committed transaction, its identity, validation, wire format | **No** — nothing here may be |
+| `internal/source` | The `Source` interface, the line between Quell and an engine; `Checkpointer`, kept separate | No |
+| `internal/pgoutput` | PostgreSQL's `pgoutput` protocol → envelopes. Refuses any message it cannot fully consume | Yes |
+| `internal/replication` | The live replication connection. The only package that opens a socket | Yes |
+| `internal/retention` | What the slot is holding and whether that is safe. Observes, never acts; names a coverage gap | Yes |
+| `internal/supervisor` | Keeps a source running across ordinary database failures | No |
+| `internal/ledger`, `ledgertest` | Accepted evidence, idempotent on identity, fsynced. The sole authority on what may be acknowledged; a conformance suite every implementation passes | No |
+| `internal/pipeline` | Joins a source to a ledger; acknowledges only what the ledger durably holds | No |
+| `internal/bus` | The platform's event format on Redis Streams — publish and consume | No |
+| `internal/source/dbwatch` | The bus consumer: envelopes reassembled from row events. A `Source`, not a `Checkpointer` | No |
+| `internal/source/fixture` | Replays recorded envelopes. The first `Source` | No |
+| `internal/enrich` | Table sizes, so a count has a denominator; a window compared with what came before it | No |
+| `internal/features` | What a window did, per relation. No threshold lives here | No |
+| `internal/rules` | The three detectors, the declared ceilings, the verdicts, and the identity of a finding | No |
+| `internal/signal` | A finding in the platform's signal shape (SAD 5.3) | No |
+| `internal/replay` | Deterministic replay of recorded evidence; a `Result` with no wall clock in it | No |
+| `internal/corpus` | The labelled scenarios, benign and malicious, and the gates that keep published numbers honest | No |
+| `internal/capture` | A measurement instrument: recorded `test_decoding` output → envelopes. Not the connector | Yes, deliberately |
 
-**In deployment, that boundary is the dbwatch event bus**, which already normalises
-PostgreSQL and MySQL into one event type. Quell subscribes to it rather than
-decoding an engine directly, which makes the engine-neutrality above the source
-boundary a fact about the running system rather than an intention. What that
-integration costs and what was verified about it is in
-[`design/integration.md`](design/integration.md).
-
-Adding MySQL or MariaDB means adding one package under `internal/source`. It must
-not require a change to `evidence`, the ledger, features or rules — and if it
-does, the envelope contract is wrong rather than the engine being awkward.
+| Command | What it is |
+|---|---|
+| `cmd/quell-stream` | The connector. Owns the slot and the acknowledgement; writes the capture ledger; reports retention |
+| `cmd/quell` | The detectors. Judges a ledger — a file, or the bus with `-bus` — one finding per detector; `-json`, `-signal` |
+| `cmd/quell-publish` | Capture ledger → Redis Streams, in the platform's format |
+| `cmd/quell-ui` | The demo's incident view: the platform's own page, its endpoints answered directly |
+| `cmd/tools/*` | Lab instruments that measure and never ship — [`cmd/tools/README.md`](../cmd/tools/README.md) |
 
 `Checkpointer` is deliberately a separate interface from `Source`. A fixture
 source has no checkpoint to keep, and forcing one on it would be a method that
 exists only to return nil. A live source that acknowledges a position it has not
-durably retained creates a silent gap, so that rule is enforced where it applies.
+durably retained creates a silent gap, so that rule is enforced where it applies
+— in `quell-stream`, and nowhere downstream of it.
 
 ## Stages
 
-| # | Stage | In | Out | Engine-specific? |
-|---|---|---|---|---|
-| 1 | **decode** | replication byte stream | `TransactionEnvelope` | **Yes** |
-| 2 | **ledger** | envelope | accepted, deduplicated evidence | No |
-| 3 | **enrich** | evidence + side inputs | evidence with table size and actor | Adapters only |
-| 4 | **features** | evidence | `FeatureSnapshot` per transaction and window | No |
-| 5 | **rules** | features + `rules.yaml` | verdict with reason codes | No |
-| 6 | **finding** | verdict + evidence refs | `Finding` | No |
+| # | Stage | In | Out | Engine-specific? | Runs in |
+|---|---|---|---|---|---|
+| 1 | **decode** | replication byte stream | `evidence.Envelope`, one per commit | **Yes** | `quell-stream` |
+| 2 | **ledger** | envelope | accepted, deduplicated, durable evidence; the acknowledgement follows | No | `quell-stream`; `quell` again on the bus path |
+| 3 | **enrich** | evidence + `-sizes` | a denominator per relation | No | `quell` |
+| 4 | **features** | evidence | per-relation counts: deleted, rewritten, copied, refilled, truncated | No | `quell` |
+| 5 | **detectors** | features + `-limits` | a verdict per detector, with every check and its reason | No | `quell` |
+| 6 | **finding** | verdict + evidence refs | `Finding`; a `Signal` per finding | No | `quell` |
 
-**The extensibility test:** a new signal must land in stages 3–5 only. If it forces
-a change to the envelope or the ledger, the contract is wrong. Every roadmap item in
-`MVP-DESIGN.md` §10 is checked against this.
+**The extensibility test:** a new detector lands in stages 4–5 only. If it forces
+a change to the envelope or the ledger, the contract is wrong. The second and
+third detectors passed it: each was a feature plus an evaluator, and the ledger
+did not change.
 
-## The two side inputs
+## The one side input
 
-Both ride a single read-only SQL connection. Neither installs anything on the
-database host, which is what preserves the agentless story the product depends on.
+The stream carries no table sizes, and a proportion needs one. Sizes arrive as a
+file — `-sizes`, with `-sizes-counted` when they are exact counts rather than
+estimates — and **the decision path holds no database connection**: the same
+NDJSON in gives the same finding out, so a finding is still defensible months
+later. Sampling is the one job that must consult the outside world, so it
+happens outside `quell` and leaves behind an ordinary file that replays.
 
-That connection is `cmd/quell-sizes`, and it is a SEPARATE COMMAND rather than a
-flag on `cmd/quell` for a reason worth keeping: the decision path holds no
-database connection, so the same NDJSON in gives the same finding out, and a
-finding stays defensible months later. Sampling is the one job that must consult
-the outside world, so it happens out here and leaves behind an ordinary file that
-replays.
+No sampler is built (#103). The demo counts exactly, before and after each
+window. A production sampler would read `pg_class.reltuples` — **not**
+`n_live_tup`, for the reason measured below.
 
-For a long time this section described a connection that did not exist — the CLI
-took sizes as *input* and nothing in the tree produced them (issue #103).
+There is no attribution input. The replication protocol does not carry who ran
+a transaction, and neither Quell nor the prototype's connector can supply it
+([`design/integration.md`](design/integration.md) §12.5). Findings report the
+actor as unknown rather than guess.
 
-| Side input | Source | Answers | Failure mode |
-|---|---|---|---|
-| **Table size** | `pg_class.reltuples` — **not** `n_live_tup`, measured below | *What proportion of this table was removed?* | Estimate goes stale; an unvouched denominator may not produce an all-clear (§ below) |
-| **Attribution** | `pg_stat_activity.backend_xid` joined to the envelope's `xid` | *Who did it?* | Short transactions are missed. Report `unknown`, never guess |
-
-Proportion is the primary signal. **A row count without a denominator is not a
-signal** — 400,000 rows is 92% of one table and 0.4% of another.
+**A row count without a denominator is not a signal** — 400,000 rows is 92% of
+one table and 0.4% of another. That is why the customer's declared ceiling is the
+primary mechanism: it needs no size and no learning period, because the customer
+supplied the number.
 
 ## The replay path
 
@@ -189,14 +214,14 @@ fixtures (NDJSON envelopes)
    injected clock (commit time from the fixture, never the wall clock)
 ```
 
-Three consequences, and they are the reason the envelope is the first thing to
+Three consequences, and they are the reason the envelope was the first thing to
 freeze:
 
-1. **Detection work needs no database.** Milestones M1 and M2 run entirely on
-   fixtures, in parallel with connector work rather than behind it.
-2. **Determinism is structural, not aspirational.** The same fixtures plus the same
-   ruleset produce a byte-identical finding, because nothing downstream of stage 1
-   can read a clock or a network.
+1. **Detection work needs no database.** The corpus and its gates run entirely
+   on fixtures.
+2. **Determinism is structural, not aspirational.** The same fixtures plus the
+   same ruleset produce a byte-identical finding, because nothing downstream of
+   stage 1 can read a clock or a network.
 3. **The envelope is the contract everything else negotiates through.** Get it
    wrong and both the live path and the test path need reworking.
 
@@ -209,44 +234,28 @@ source B ──► [decode → ledger → … → finding]   independent, runs i
 
 **Single writer per source. Parallelism across sources, never within one.**
 
-Commit order is what makes the boundary meaningful and replay deterministic.
+Commit order is what makes the record meaningful and replay deterministic.
 Parallelizing inside a source destroys both, and cannot be retrofitted without a
 rewrite. This is the one constraint in the design that is not negotiable later.
 
 ## Deployment shape
 
-**Today — one process, one binary:**
+Two commands, and that is the topology, not a demo convenience:
 
 ```text
-┌──────────────────────────────────────────┐
-│  quell                                   │
-│    decode → ledger → enrich → features   │
-│           → rules → finding              │
-│                                          │
-│    ledger: SQLite (single file)          │
-│    state:  in-memory                     │
-└──────────────────────────────────────────┘
+direct   quell-stream ──── ledger file ────────────────────────────► quell
+bus      quell-stream ──── ledger ──► quell-publish ──► Redis ──► quell -bus
 ```
 
-**Later, if a network zone or a second engine instance requires it** — the seams
-already exist, so this is a substitution rather than a redesign:
+The design was specified as one process. It is two so that the
+acknowledge-after-durable rule lives in one small program that does nothing
+else — `quell-stream` cannot be made to judge, and `quell` cannot be made to
+acknowledge. The file between them is the evidence, and it replays.
 
-```text
-┌────────────┐   envelopes    ┌──────────────────────┐
-│  collector │ ─────────────► │  engine              │
-│  (zone A)  │   transport    │  ledger: PostgreSQL  │
-└────────────┘                │  state:  shared      │
-                              └──────────────────────┘
-```
-
-What makes that substitution cheap: transport is already an iterator of envelopes,
-the ledger is already behind `LedgerRepository`, and state is already behind
-`StateStore`. What makes it unnecessary today: there is one source and one process,
-so transport is a channel and state is a map.
-
-See `MVP-DESIGN.md` §2 for the full seam table and the rule that governs it — build
-the seam, put the simplest implementation behind it, and never add an interface for
-a thing that does not exist yet.
+What makes the bus path cheap: transport is already an iterator of envelopes
+behind `Source`, and the ledger is already behind an interface with a
+conformance suite. What makes it optional: nothing inside Quell reads the bus;
+only the platform does.
 
 ## State ownership
 
@@ -256,12 +265,13 @@ to describe.
 
 | State | Owner | Required property |
 |---|---|---|
-| Source position | Durable checkpoint | **Never ahead of accepted evidence** |
-| Transaction evidence | Ledger | Append-oriented, idempotent, replayable |
-| Table estimates | Enrichment | An all-clear requires a denominator the caller vouches for; otherwise undecidable |
-| Rolling window features | Window state | Deterministic and ordered, per source |
-| Detection policy | Ruleset | Versioned, and the version is stamped on every result |
-| Findings | Finding store | Traceable to evidence and to a ruleset version |
+| Source position | `quell-stream`, via the ledger | **Never ahead of accepted evidence** |
+| Transaction evidence | The ledger | Append-only, idempotent, replayable |
+| Table sizes | `-sizes` | An all-clear requires a denominator the caller vouches for; otherwise undecidable |
+| Declared ceilings | `-limits` | The customer's; a table without one is undecidable, never silently fine |
+| The window | The caller — the ledger between runs, or `-idle` on the bus path | Stated on the finding as its observed span. Its contract is open: [`NEXT.md`](NEXT.md) D-1 |
+| Detection policy | The ruleset | Versioned, and the version is stamped on every finding |
+| Findings | stdout, `-json`, `-signal` | Traceable to evidence and a ruleset version; identity hashes the detector, the evidence, and the deciding ceilings |
 
 ## What this sensor covers, and what it does not
 
@@ -271,7 +281,8 @@ coverage, which it is not.
 
 | Attack or failure path | Primary evidence source | Quell |
 |---|---|---|
-| Committed destructive DML (`DELETE`, `TRUNCATE`, overwrite) | **Quell** | **Direct coverage** |
+| Committed destructive DML — `DELETE`, `TRUNCATE`, in-place overwrite | **Quell** | **Direct coverage** — two detectors |
+| Bulk copy into a table — exfiltration staging | **Quell** | **The copy landing** — Quell sees the write, not the read that filled it |
 | Schema or permission change (`DROP TABLE`, partition drop, `GRANT`) | Database audit or catalog history | **None from the stream — measured: zero events.** Size sampling can notice the collapse and report a gap |
 | Read-only theft (`SELECT`, `COPY TO`) | Audit, proxy, or network telemetry | **None** — the log carries writes |
 | Service stopped, files encrypted externally | File and block inspection, service health | **None directly** — but supplies the last clean committed transaction before the source fell silent |
@@ -279,24 +290,25 @@ coverage, which it is not.
 
 Each row that Quell does not cover is a row where some other sensor already does.
 The design intent is that these correlate into one recovery decision — by time,
-scope and provenance — rather than that Quell grows to cover all five.
+scope and provenance — rather than that Quell grows to cover all of them. Quell
+does not correlate its own three detectors either; the platform does.
 
 ## Where the risk actually is
 
-Worth stating on the architecture page, because the diagram makes the pipeline look
-like the hard part and it is not.
+Worth stating on the architecture page, because the diagram makes the pipeline
+look like the hard part and it is not.
 
 | Component | Difficulty | Why |
 |---|---|---|
 | decode | Medium | Protocol work, well-specified, testable against fixtures |
 | ledger | Medium | Idempotency and acknowledgement ordering must be exactly right |
 | features | **Low** | Arithmetic over evidence |
-| **rules / discriminators** | **High** | Separating an attack from a DBA doing their job is the entire product |
+| **detectors / the customer's ceiling** | **High** | Separating an attack from a DBA doing their job is the entire product |
 | finding | Low | Serialization |
 
 Detecting a large deletion is roughly forty lines. **Not firing on the fifty
-legitimate ones is the work.** `MVP-DESIGN.md` §3 and `design/features.md` §6.4 are the sections that
-matter most.
+legitimate ones is the work.** `MVP-DESIGN.md` §3 and `design/features.md` §6.4
+are the sections that matter most.
 
 ### The denominator, and why silence needs one you can vouch for
 

@@ -429,8 +429,37 @@ func storedRemoved(d features.RelationDestruction) int {
 // limitBreach is one relation that removed more than the customer said it would.
 type limitBreach struct {
 	Relation string
-	Removed  int
-	Limit    int
+	Rows     int // what the window did to the relation, in the detector's own unit
+	Limit    int // what the customer allowed
+}
+
+// exceeded is the one comparison every detector with a declared ceiling makes.
+//
+// Relations past their ceiling come back biggest excess first, by name on a
+// tie, so the relation a finding leads with does not depend on the order the
+// features arrived in. Relations with no ceiling come back separately: "nobody
+// said" is a different answer from "within", and a detector turns it into
+// UNDECIDABLE rather than silence. Three detectors each carried this loop, and
+// two of them ranked the worst breach in their own way.
+func exceeded(rows map[string]int, ceilings map[string]int) (over []limitBreach, undeclared []string) {
+	for rel, n := range rows {
+		lim, ok := ceilings[rel]
+		if !ok {
+			undeclared = append(undeclared, rel)
+			continue
+		}
+		if n > lim {
+			over = append(over, limitBreach{Relation: rel, Rows: n, Limit: lim})
+		}
+	}
+	sort.Slice(over, func(i, j int) bool {
+		if ei, ej := over[i].Rows-over[i].Limit, over[j].Rows-over[j].Limit; ei != ej {
+			return ei > ej
+		}
+		return over[i].Relation < over[j].Relation
+	})
+	sort.Strings(undeclared)
+	return over, undeclared
 }
 
 // crossedLimits reports the relations that exceeded a limit declared for them.
@@ -449,27 +478,22 @@ func crossedLimits(f features.Set, limits map[string]int) []limitBreach {
 	if len(limits) == 0 {
 		return nil
 	}
-	var out []limitBreach
+	rows := make(map[string]int, len(f.Destroyed))
 	for _, d := range f.Destroyed {
 		if d.Refilled || d.Truncated {
 			continue
 		}
-		lim, ok := limits[d.Relation]
-		if !ok {
-			continue
-		}
-		if n := storedRemoved(d); n > lim {
-			out = append(out, limitBreach{Relation: d.Relation, Removed: n, Limit: lim})
-		}
+		rows[d.Relation] = storedRemoved(d)
 	}
-	return out
+	over, _ := exceeded(rows, limits)
+	return over
 }
 
 // describeBreaches renders breaches for a finding's explanation.
 func describeBreaches(bs []limitBreach) string {
 	parts := make([]string, 0, len(bs))
 	for _, b := range bs {
-		parts = append(parts, fmt.Sprintf("%s removed %d against a declared limit of %d", b.Relation, b.Removed, b.Limit))
+		parts = append(parts, fmt.Sprintf("%s removed %d against a declared limit of %d", b.Relation, b.Rows, b.Limit))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -683,6 +707,11 @@ type Config struct {
 	//
 	// The unit is the window, not the transaction. A per-transaction ceiling is
 	// the one an attacker steps under by splitting the delete.
+	//
+	// All three ceilings arrive from ONE file: cmd/quell reads
+	// {"schema.table": {"deleted": N, "rewritten": N, "copied": N}} and splits
+	// it, so the customer writes one line per table and each detector reads
+	// only the number that is its own.
 	Limits map[string]int
 
 	// CopyLimits is the same idea again, for rows copied INTO a relation: the
@@ -997,33 +1026,29 @@ func EvaluateOverwrite(f features.Set, cfg Config) Finding {
 	// So a relation nobody declared a ceiling for is UNDECIDABLE. Not silent,
 	// which would hide the attack, and not a finding, which would page someone
 	// for every nightly job.
-	var worst, worstRel = 0, ""
-	var undeclared, uncountable, breachedRels []string
-	var limitsUsed []string
+	rows := make(map[string]int, len(f.Overwritten))
 	for _, o := range f.Overwritten {
-		lim, declared := cfg.RewriteLimits[o.Relation]
-		if !declared {
-			undeclared = append(undeclared, o.Relation)
-			continue
-		}
-		if o.RowsRewritten > lim {
-			// The identified rows alone already cross the ceiling, which is
-			// sound whatever could not be counted: a floor that clears the bar
-			// clears it.
-			limitsUsed = append(limitsUsed, fmt.Sprintf("%s=%d", o.Relation, lim))
-			if over := o.RowsRewritten - lim; over > worst {
-				worst, worstRel = over, o.Relation
-			}
-			breachedRels = append(breachedRels, o.Relation)
-			continue
-		}
-		// Under the ceiling on what could be counted -- but if some updates
-		// could not be identified, the real count is unknown and "under" is not
-		// a conclusion. Uncountable is not small.
-		if o.RowsUnidentified > 0 {
+		rows[o.Relation] = o.RowsRewritten
+	}
+	over, undeclared := exceeded(rows, cfg.RewriteLimits)
+	// A floor that clears the bar clears it: the identified rows alone crossing
+	// the ceiling is sound whatever could not be counted. Under the ceiling on
+	// what could be counted is NOT a conclusion when some updates could not be
+	// identified -- the real count is unknown, and uncountable is not small.
+	var uncountable []string
+	for _, o := range f.Overwritten {
+		if lim, declared := cfg.RewriteLimits[o.Relation]; declared && o.RowsRewritten <= lim && o.RowsUnidentified > 0 {
 			uncountable = append(uncountable, o.Relation)
 		}
-		continue
+	}
+	var worst, worstRel = 0, ""
+	var breachedRels, limitsUsed []string
+	for _, b := range over {
+		breachedRels = append(breachedRels, b.Relation)
+		limitsUsed = append(limitsUsed, fmt.Sprintf("%s=%d", b.Relation, b.Limit))
+	}
+	if len(over) > 0 {
+		worst, worstRel = over[0].Rows-over[0].Limit, over[0].Relation
 	}
 	sort.Strings(limitsUsed)
 	out.DecidingLimits = limitsUsed
@@ -1221,23 +1246,20 @@ func EvaluateCopy(f features.Set, cfg Config) Finding {
 		return out
 	}
 
+	rows := make(map[string]int, len(f.Copied))
+	for _, c := range f.Copied {
+		rows[c.Relation] = c.RowsInserted
+	}
+	over, undeclared := exceeded(rows, cfg.CopyLimits)
+	declaredAny := len(undeclared) < len(rows)
 	var worst, worstRel = 0, ""
 	var breached, limitsUsed []string
-	declaredAny := false
-	for _, c := range f.Copied {
-		lim, declared := cfg.CopyLimits[c.Relation]
-		if !declared {
-			continue
-		}
-		declaredAny = true
-		if c.RowsInserted <= lim {
-			continue
-		}
-		breached = append(breached, c.Relation)
-		limitsUsed = append(limitsUsed, fmt.Sprintf("%s=%d", c.Relation, lim))
-		if over := c.RowsInserted - lim; over > worst {
-			worst, worstRel = over, c.Relation
-		}
+	for _, b := range over {
+		breached = append(breached, b.Relation)
+		limitsUsed = append(limitsUsed, fmt.Sprintf("%s=%d", b.Relation, b.Limit))
+	}
+	if len(over) > 0 {
+		worst, worstRel = over[0].Rows-over[0].Limit, over[0].Relation
 	}
 	sort.Strings(limitsUsed)
 	sort.Strings(breached)

@@ -185,19 +185,26 @@ stage is independently testable, and a new signal is a new feature plus a new ru
 never a new stage.
 
 ```text
-PostgreSQL  (pgoutput logical replication)
+PostgreSQL  (pgoutput logical replication; the slot is Quell's)
      |
- [1] decode        bytes  ->  TransactionEnvelope        engine-specific
+ [1] decode        bytes  ->  evidence.Envelope             engine-specific   quell-stream
      |
- [2] ledger        durable, idempotent, append-only      engine-neutral
+ [2] ledger        durable, idempotent, append-only.        engine-neutral    quell-stream
+     |             The position is acknowledged only after
+     |             this returns.  On the bus path the same
+     |             envelopes go out via quell-publish ->
+     |             Redis Streams -> quell -bus, into a
+     |             second ledger.
+ [3] enrich        table size, so a count has a denominator engine-neutral    quell
      |
- [3] enrich        table size, actor (best effort)       engine-specific adapters
+ [4] features      per-transaction and per-window           engine-neutral    quell
      |
- [4] features      per-transaction and per-window        engine-neutral
-     |
- [5] rules (Go)    thresholds, windows, policy           engine-neutral
-     |
- [6] finding       evidence + boundary + candidate RP    engine-neutral
+ [5] detectors     bulk deletion . bulk overwrite . bulk    engine-neutral    quell
+     |             copy, each against the customer's
+     |             declared ceiling for that table
+ [6] finding       one per detector: verdict, evidence,     engine-neutral    quell
+                   every check with its reason; a signal
+                   for the platform per finding
 ```
 
 **The extensibility test for this design:** adding any of Eon's remaining three

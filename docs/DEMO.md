@@ -1,5 +1,9 @@
 # Running the demo
 
+> The one-page version for the room — pitch, narration cues, the five beats and the
+> diagram — is `docs/Quell Demo Runbook.html`. This
+> document is the operator's side: the commands and what to do when one fails.
+
 Five minutes. Ordinary database work produces nothing; one transaction produces a
 specific, evidenced finding on the dashboard.
 
@@ -340,8 +344,9 @@ at the moment somebody asks the question out loud.
 - **Table sizes are counted exactly, not sampled.** The demo counts them before
   *and after* each window, so a wrong denominator cannot pass as silence: if a
   table went from 2000 rows to none while the stream carried 1000 deletions, the
-  missing 1000 are reported. `cmd/quell-sizes` is what a production deployment
-  would use instead, and its output is an estimate rather than a count (#103).
+  missing 1000 are reported. A production deployment would sample the catalogue's
+  estimate (`pg_class.reltuples`) instead of counting; that sampler is not built,
+  and the demo counts (#103).
 - **The dashboard is a demo surface.** It is dbwatch's own page with Quell
   answering it directly. The *bus* half of the integration is real — `--via` puts
   the evidence through Redis exactly as a deployment would — but the platform

@@ -1,4 +1,4 @@
-.PHONY: help build test test-race fixtures corpus corpus-gen separation boundary check-docs check demo demo-auto ui-test benign-check demo-validate demo-check record-demo
+.PHONY: help build test test-race fixtures corpus corpus-gen separation check-docs check demo demo-auto ui-test benign-check demo-validate demo-check record-demo
 
 help:
 	@echo "Quell - available targets"
@@ -13,7 +13,6 @@ help:
 	@echo "  corpus        replay the behavioural corpus and print the result"
 	@echo "  corpus-gen    regenerate testdata/corpus, then show the diff"
 	@echo "  separation    feature table per scenario, and whether the risky pairs differ"
-	@echo "  boundary      how far each estimator misses the transaction where an attack began"
 	@echo "  demo          narrated demo: ordinary work is silent, one transaction is not"
 	@echo "  demo-auto     the same demo without the pauses, for recording"
 	@echo "  demo-validate will the demo work? both paths, the board, and the failure modes"
@@ -46,7 +45,7 @@ fixtures:
 # Deterministic: the same fixtures always produce the same bytes, so the output
 # is usable as a regression artifact and not only as something to read.
 corpus:
-	go run ./cmd/quell-replay testdata/corpus
+	go run ./cmd/tools/quell-replay testdata/corpus
 
 # Regenerating an unchanged corpus is a no-op. Review this diff: the scenarios
 # and the committed evidence are meant to describe the same thing.
@@ -56,17 +55,15 @@ corpus-gen:
 
 # No thresholds, no verdicts. Asks only whether a signal exists.
 separation:
-	go run ./cmd/quell-separation
+	go run ./cmd/tools/quell-separation
 
 # Runs the measurement as a test rather than a separate command: the numbers
 # and the gate that judges them should not be able to drift apart.
 # The whole package, not -run TestHarness: that pattern matched two of eight
 # tests and none of the controls, so the figures the design quotes were not
 # reproducible from the command the design names.
-boundary:
-	go test ./internal/boundary -v
 
-# M2's exit gate. Same reasoning as `boundary`: the measurement and the gate that
+# M2's exit gate: the measurement and the gate that
 # judges it live in one place so they cannot drift apart. A false positive on the
 # benign corpus fails the build; a false negative is reported and does not, because
 # the two are not symmetric — see docs/MVP-DESIGN.md 6.6.

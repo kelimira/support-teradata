@@ -53,7 +53,7 @@ END \$\$;" >/dev/null &
 
   printf '%-38s ' "$label"
   bash "${here}/capture-stream.sh" "$container" "$db" "$user" "$slot" \
-    | go run "${here}/../cmd/quell-capture" 2>/dev/null \
+    | go run "${here}/../cmd/tools/quell-capture" 2>/dev/null \
     | awk '/modal_size/{ms=$2} /modal_share/{msh=$2} /max_destructive/{md=$2}
            END{printf "modal_size %2s   modal_share %-6s  max_destructive %s\n", ms, msh, md}'
 

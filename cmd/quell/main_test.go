@@ -6,7 +6,7 @@
 // stdout/stderr split, which is what makes the output pipeable; and the refusals,
 // which call os.Exit and cannot be observed any other way.
 //
-// `go run .` is deliberately not used, unlike cmd/quell-capture's precedent: it
+// `go run .` is deliberately not used, unlike cmd/tools/quell-capture's precedent: it
 // writes "exit status 3" to stderr on any non-zero exit, which would contaminate
 // every stderr assertion below with text the real binary never emits.
 //
@@ -1192,7 +1192,7 @@ func TestBothDetectorsRunOnOneWindow(t *testing.T) {
 	// undecidable by design: from this stream a legitimate 900-row migration and
 	// a 900-row encryption look identical.
 	limits := filepath.Join(dir, "limits.json")
-	if err := os.WriteFile(limits, []byte(`{"identity.users": 100}`), 0o644); err != nil {
+	if err := os.WriteFile(limits, []byte(`{"identity.users": {"rewritten": 100}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sig := filepath.Join(dir, "signal.json")
@@ -1216,7 +1216,7 @@ func TestBothDetectorsRunOnOneWindow(t *testing.T) {
 	b.WriteString(`],"actor":{"username":null,"client_addr":null}}` + "\n")
 
 	r := run(t, b.String(), "-source", "enc", "-sizes", sizes, "-sizes-counted",
-		"-rewrite-limits", limits, "-signal", sig)
+		"-limits", limits, "-signal", sig)
 	// 2 is the finding code. A cron reads one number, and this window contains
 	// a HIGH finding -- it exited 0 while printing one, because the status came
 	// from the deletion verdict alone.
@@ -1254,11 +1254,11 @@ func TestJSONOutputIsValidWithTwoDetectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	limits := filepath.Join(dir, "limits.json")
-	if err := os.WriteFile(limits, []byte(`{"identity.users": 100}`), 0o644); err != nil {
+	if err := os.WriteFile(limits, []byte(`{"identity.users": {"rewritten": 100}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	r := run(t, encryptionWindow(900), "-source", "enc", "-sizes", sizes, "-sizes-counted",
-		"-rewrite-limits", limits, "-json")
+		"-limits", limits, "-json")
 
 	lines := 0
 	dec := json.NewDecoder(strings.NewReader(r.stdout))
@@ -1289,14 +1289,14 @@ func TestAQuietRunClearsTheOverwriteSignal(t *testing.T) {
 		t.Fatal(err)
 	}
 	limits := filepath.Join(dir, "limits.json")
-	if err := os.WriteFile(limits, []byte(`{"identity.users": 100}`), 0o644); err != nil {
+	if err := os.WriteFile(limits, []byte(`{"identity.users": {"rewritten": 100}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sig := filepath.Join(dir, "s.json")
 	owSig := filepath.Join(dir, "s.overwrite.json")
 
 	run(t, encryptionWindow(900), "-source", "enc", "-sizes", sizes, "-sizes-counted",
-		"-rewrite-limits", limits, "-signal", sig)
+		"-limits", limits, "-signal", sig)
 	if _, err := os.Stat(owSig); err != nil {
 		t.Fatalf("the first run wrote no overwrite signal, so the second proves nothing: %v", err)
 	}
@@ -1307,7 +1307,7 @@ func TestAQuietRunClearsTheOverwriteSignal(t *testing.T) {
 		`"commit_time":"2026-08-31T03:00:00.000000Z","changes":[{"seq":0,"operation":"INSERT",` +
 		`"schema":"identity","table":"users","key":{"id":"1"},"new":{"id":"1"}}],` +
 		`"actor":{"username":null,"client_addr":null}}` + "\n"
-	run(t, quiet, "-source", "enc", "-sizes", sizes, "-sizes-counted", "-rewrite-limits", limits, "-signal", sig)
+	run(t, quiet, "-source", "enc", "-sizes", sizes, "-sizes-counted", "-limits", limits, "-signal", sig)
 
 	if b, err := os.ReadFile(owSig); err == nil {
 		t.Errorf("a run that rewrote nothing left the previous overwrite alert standing:\n%s", b)
@@ -1333,4 +1333,38 @@ func encryptionWindow(n int) string {
 	}
 	b.WriteString(`],"actor":{"username":null,"client_addr":null}}` + "\n")
 	return b.String()
+}
+
+// One file declares every ceiling. A table can carry all three kinds, and a
+// kind it does not carry is simply not declared: here the deletion ceiling is
+// never crossed, the rewrite ceiling is, and the copy ceiling sits unused. And
+// a misspelt kind is refused rather than read as "nothing declared", because
+// nothing-declared is UNDECIDABLE, which looks like a gap in the evidence and
+// not like a typo in a file.
+func TestOneLimitsFileDeclaresEveryKind(t *testing.T) {
+	dir := t.TempDir()
+	sizes := filepath.Join(dir, "sizes.json")
+	if err := os.WriteFile(sizes, []byte(`{"identity.users": 1000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	limits := filepath.Join(dir, "limits.json")
+	if err := os.WriteFile(limits, []byte(`{"identity.users": {"deleted": 5000, "rewritten": 100, "copied": 10}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, encryptionWindow(200), "-source", "enc", "-sizes", sizes, "-sizes-counted", "-limits", limits, "-json")
+	if r.exit != 2 {
+		t.Fatalf("exit %d, want 2 (a finding); stderr:\n%s", r.exit, r.stderr)
+	}
+	if !strings.Contains(r.stdout, `"quell.bulk_overwrite"`) || !strings.Contains(r.stdout, `identity.users=100`) {
+		t.Errorf("the rewrite ceiling in the shared file did not decide the overwrite finding:\n%s", r.stdout)
+	}
+
+	typo := filepath.Join(dir, "typo.json")
+	if err := os.WriteFile(typo, []byte(`{"identity.users": {"rewriten": 100}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = run(t, encryptionWindow(200), "-source", "enc", "-sizes", sizes, "-sizes-counted", "-limits", typo, "-json")
+	if r.exit == 0 || r.exit == 2 || r.exit == 3 || !strings.Contains(r.stderr, "rewriten") {
+		t.Errorf("a misspelt kind was read as nothing declared: exit %d, stderr:\n%s", r.exit, r.stderr)
+	}
 }

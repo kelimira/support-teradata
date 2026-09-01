@@ -180,7 +180,7 @@ capture_job() {
   # worse than one that fails, because the measurement taken from it still looks
   # like a measurement.
   local out txns rejected
-  out=$("${QUELL_CAPTURE:-go run ${here}/../cmd/quell-capture}" \
+  out=$("${QUELL_CAPTURE:-go run ${here}/../cmd/tools/quell-capture}" \
         < "${outdir}/${mode}/${job}.tsv" 2>&1)
   # Anchored to the SUMMARY line. `/^captured/` also matches every rejection
   # line -- they read "captured transaction N does not satisfy the contract" --
@@ -229,4 +229,4 @@ fi
 
 echo "captures written to ${outdir}/{isolated,stream}/"
 echo "compare one against the authored corpus:"
-echo "  go run ./cmd/quell-capture -against testdata/corpus < ${outdir}/isolated/ben-06-purge-monotonic-key.tsv"
+echo "  go run ./cmd/tools/quell-capture -against testdata/corpus < ${outdir}/isolated/ben-06-purge-monotonic-key.tsv"

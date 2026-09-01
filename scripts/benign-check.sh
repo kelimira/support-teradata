@@ -46,7 +46,7 @@ trap cleanup EXIT
 # it turns a FINDING (2) into an indistinguishable error -- which is how the
 # first version of this check could not have told a false positive from a crash.
 go build -o "$WORK/quell" ./cmd/quell || exit 1
-go build -o "$WORK/quell-capture" ./cmd/quell-capture || exit 1
+go build -o "$WORK/quell-capture" ./cmd/tools/quell-capture || exit 1
 
 # --- capture -----------------------------------------------------------------
 

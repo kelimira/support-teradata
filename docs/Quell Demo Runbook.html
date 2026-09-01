@@ -1,0 +1,205 @@
+<title>Quell Demo Runbook</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  :root{
+    --paper:#F6F8F7; --panel:#FFFFFF; --ink:#101A21; --ink-soft:#41525C;
+    --slate:#5A6B75; --rule:#DCE3E2; --rule-soft:#EAEFEE;
+    --signal:#B26206; --signal-bg:#FBF1E2;
+    --quiet:#1B6558; --quiet-bg:#E6F1EE;
+    --alarm:#9B2C1F; --alarm-bg:#F8E9E6;
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      --paper:#0C1317; --panel:#121C21; --ink:#E7EDEC; --ink-soft:#A9B8BD;
+      --slate:#8DA0A8; --rule:#243239; --rule-soft:#1B272D;
+      --signal:#E7A34B; --signal-bg:#2A1F10;
+      --quiet:#5FBFA9; --quiet-bg:#0F2621;
+      --alarm:#E08877; --alarm-bg:#2B1512;
+    }
+  }
+  :root[data-theme="dark"]{
+    --paper:#0C1317; --panel:#121C21; --ink:#E7EDEC; --ink-soft:#A9B8BD;
+    --slate:#8DA0A8; --rule:#243239; --rule-soft:#1B272D;
+    --signal:#E7A34B; --signal-bg:#2A1F10;
+    --quiet:#5FBFA9; --quiet-bg:#0F2621;
+    --alarm:#E08877; --alarm-bg:#2B1512;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--paper); color:var(--ink);
+    font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+    font-size:17px; line-height:1.65; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:820px; margin:0 auto; padding:56px 24px 96px; display:flex; flex-direction:column; gap:44px}
+  header{display:flex; flex-direction:column; gap:14px; padding-bottom:32px; border-bottom:2px solid var(--ink)}
+  .eyebrow{font:500 12px/1 "IBM Plex Mono",monospace; letter-spacing:.14em; text-transform:uppercase; color:var(--slate)}
+  h1{margin:0; font-size:clamp(34px,6vw,50px); font-weight:700; letter-spacing:-.025em; line-height:1.04; text-wrap:balance}
+  .standfirst{margin:0; max-width:60ch; font-size:19px; color:var(--ink-soft)}
+  section{display:flex; flex-direction:column; gap:18px}
+  h2{margin:0; font-size:13px; font-weight:600; letter-spacing:.13em; text-transform:uppercase;
+     color:var(--slate); padding-bottom:9px; border-bottom:1px solid var(--rule); font-family:"IBM Plex Mono",monospace}
+  h3{margin:0; font-size:21px; font-weight:600; letter-spacing:-.01em}
+  p{margin:0; max-width:68ch}
+  .lede{font-size:18px}
+  strong{font-weight:600}
+  em{font-style:italic; color:var(--ink-soft)}
+  code{font-family:"IBM Plex Mono",monospace; font-size:.88em; background:var(--rule-soft); padding:.12em .38em; border-radius:3px}
+  pre{margin:0; overflow-x:auto; background:var(--panel); border:1px solid var(--rule); border-left:3px solid var(--slate);
+      border-radius:4px; padding:16px 18px; font-family:"IBM Plex Mono",monospace; font-size:13.5px; line-height:1.6; color:var(--ink)}
+  pre code{background:none; padding:0; font-size:inherit}
+  .card{background:var(--panel); border:1px solid var(--rule); border-radius:6px; padding:22px 24px; display:flex; flex-direction:column; gap:12px}
+  .beat{border-left:4px solid var(--slate)}
+  .beat.quiet{border-left-color:var(--quiet)}
+  .beat.signal{border-left-color:var(--signal)}
+  .beat-head{display:flex; align-items:baseline; gap:14px; flex-wrap:wrap}
+  .beat-n{font:600 12px/1 "IBM Plex Mono",monospace; letter-spacing:.1em; color:var(--slate); text-transform:uppercase}
+  .verdict{font:500 11px/1 "IBM Plex Mono",monospace; letter-spacing:.09em; text-transform:uppercase;
+           padding:5px 9px; border-radius:3px; white-space:nowrap}
+  .verdict.quiet{background:var(--quiet-bg); color:var(--quiet)}
+  .verdict.signal{background:var(--signal-bg); color:var(--signal)}
+  blockquote{margin:0; padding:14px 18px; background:var(--rule-soft); border-radius:4px;
+             font-size:17px; color:var(--ink); max-width:66ch}
+  blockquote p+p{margin-top:10px}
+  .say{font:500 11px/1 "IBM Plex Mono",monospace; letter-spacing:.1em; text-transform:uppercase; color:var(--slate)}
+  ul{margin:0; padding-left:20px; display:flex; flex-direction:column; gap:9px; max-width:68ch}
+  li::marker{color:var(--slate)}
+  .grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:14px}
+  .mini{background:var(--panel); border:1px solid var(--rule); border-radius:5px; padding:15px 17px; display:flex; flex-direction:column; gap:6px}
+  .mini h4{margin:0; font-size:14px; font-weight:600}
+  .mini p{font-size:14.5px; color:var(--ink-soft)}
+  .diagram{background:var(--panel); border:1px solid var(--rule); border-radius:6px; padding:26px 20px; overflow-x:auto}
+  .caption{font-size:14.5px; color:var(--slate); max-width:68ch}
+  .warn{border-left:4px solid var(--alarm); background:var(--alarm-bg)}
+  table{border-collapse:collapse; width:100%; font-size:15.5px}
+  th,td{text-align:left; padding:10px 12px; border-bottom:1px solid var(--rule); vertical-align:top}
+  th{font:600 11px/1.4 "IBM Plex Mono",monospace; letter-spacing:.09em; text-transform:uppercase; color:var(--slate)}
+  td code{font-size:.86em}
+  .tablewrap{overflow-x:auto; border:1px solid var(--rule); border-radius:6px; background:var(--panel)}
+  footer{padding-top:26px; border-top:1px solid var(--rule); font-size:14.5px; color:var(--slate)}
+</style>
+
+<div class="wrap">
+
+<header>
+  <div class="eyebrow">Quell · internal demo</div>
+  <h1>Demo Runbook</h1>
+  <p class="standfirst">Five beats, one simple story: Quell records ordinary database work
+  without raising an alert, then raises clear findings for three different risks.</p>
+</header>
+
+<section>
+  <h2>The pitch</h2>
+  <div class="card">
+    <blockquote><p>“Quell watches database changes as they happen. It records ordinary work
+    without raising an alert, then identifies three different risks: a large deletion, a large
+    rewrite with nothing deleted, and potential data exfiltration. Each finding explains what
+    happened and which detector raised it.”</p></blockquote>
+  </div>
+</section>
+
+<section>
+  <h2>Before the demo</h2>
+  <div class="grid">
+    <div class="mini"><h4>Validate it</h4><p>Ask the engineer to run the full demo check the
+    day before.</p></div>
+    <div class="mini"><h4>Start clean</h4><p>Make sure the dashboard is empty before the room
+    joins.</p></div>
+    <div class="mini"><h4>Keep a backup</h4><p>Have the narrated recording open and ready to
+    play.</p></div>
+  </div>
+</section>
+
+<section>
+  <h2>The five beats</h2>
+
+  <div class="card beat">
+    <div class="beat-head"><span class="beat-n">Beat 1</span><h3>Quell starts watching</h3></div>
+    <p>The board starts empty while Quell connects to a real PostgreSQL database.</p>
+    <div class="say">Say</div>
+    <blockquote><p>“Quell reads PostgreSQL’s built-in change stream. Nothing is installed
+    inside the database.”</p></blockquote>
+  </div>
+
+  <div class="card beat quiet">
+    <div class="beat-head"><span class="beat-n">Beat 2</span><h3>Ordinary work</h3>
+      <span class="verdict quiet">No finding · INFO</span></div>
+    <p>A purge, a reload, a backfill, and normal application traffic run together.</p>
+    <div class="say">Say</div>
+    <blockquote><p>“Quell records this as normal activity. It stays at INFO and raises no
+    alert.”</p></blockquote>
+  </div>
+
+  <div class="card beat signal">
+    <div class="beat-head"><span class="beat-n">Beat 3</span><h3>A large deletion</h3>
+      <span class="verdict signal">Finding</span></div>
+    <p>One transaction deletes 95% of a table.</p>
+    <div class="say">Say</div>
+    <blockquote><p>“Quell raises a finding and shows the table, how much was removed, the
+    transaction, and the recovery point.”</p></blockquote>
+  </div>
+
+  <div class="card beat signal">
+    <div class="beat-head"><span class="beat-n">Beat 4</span><h3>A large rewrite</h3>
+      <span class="verdict signal">Finding</span></div>
+    <p>One transaction changes 3,600 invoice rows without deleting any of them.</p>
+    <div class="say">Say</div>
+    <blockquote><p>“Nothing was deleted, but the change exceeded the customer’s limit of 400.
+    A separate detector catches what deletion monitoring cannot.”</p></blockquote>
+  </div>
+
+  <div class="card beat signal">
+    <div class="beat-head"><span class="beat-n">Beat 5</span><h3>Potential data exfiltration</h3>
+      <span class="verdict signal">Finding</span></div>
+    <p>One transaction copies 16,000 rows into a watched staging table — a possible step
+    toward data exfiltration.</p>
+    <div class="say">Say</div>
+    <blockquote><p>“Quell raises a potential data exfiltration finding. It sees the unusual
+    copy arrive in a staging table — the step before data may leave the database.”</p></blockquote>
+  </div>
+</section>
+
+<section>
+  <h2>Likely questions</h2>
+  <div class="grid">
+    <div class="mini"><h4>Why does the customer set limits?</h4><p>A normal migration and an
+    attack can look alike. The customer tells Quell what is normal for each table.</p></div>
+    <div class="mini"><h4>Does Quell identify the attacker?</h4><p>Not yet. It reports the
+    user as unknown rather than guessing.</p></div>
+    <div class="mini"><h4>Does MySQL work?</h4><p>PostgreSQL works today. MySQL is designed
+    for, but not built yet.</p></div>
+    <div class="mini"><h4>Is this the Elastio platform?</h4><p>No. This demo shows Quell’s
+    findings. Elastio’s scoring and incident correlation come later.</p></div>
+  </div>
+</section>
+
+<section>
+  <h2>Do not overclaim</h2>
+  <div class="card warn">
+    <ul>
+      <li><strong>INFO is not silence.</strong> Say “recorded, with no alert.”</li>
+      <li><strong>The rewrite demo does not prove encryption.</strong> It proves a large
+      rewrite crossed a customer-defined limit.</li>
+      <li><strong>The copy demo flags potential data exfiltration.</strong> It sees the
+      suspicious staging step, not the data actually leaving the database.</li>
+      <li><strong>The demo is not the Elastio platform.</strong> It shows the findings that
+      platform scoring and correlation would consume.</li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <h2>If the live demo fails</h2>
+  <div class="card">
+    <p>Use the narrated recording. If the result on screen is different from the expected
+    result, stop and say so rather than trying to explain it away.</p>
+  </div>
+</section>
+
+<footer>
+  Technical setup and troubleshooting are in <code>docs/DEMO.md</code>. Greg should not need
+  them during the presentation.
+</footer>
+
+</div>

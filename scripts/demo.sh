@@ -42,8 +42,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 WORK="$(mktemp -d)"
 # Written by beat 4 when it declares a ceiling; absent until then, which is what
 # keeps beats 1-3 free of a configuration the story has not introduced yet.
-REWRITE_LIMITS="$WORK/rewrite-limits.json"
-COPY_LIMITS="$WORK/copy-limits.json"
+LIMITS="$WORK/limits.json"
 
 # The durable evidence record, and it is a beat of the demo rather than
 # plumbing. docs/design/integration.md puts the ledger between the source and
@@ -203,11 +202,8 @@ verdict() {
   # variable and kills the script, and the EXIT trap then removes $WORK so every
   # later beat fails on a missing file rather than on the real cause.
   local ceiling=()
-  if [ -f "$REWRITE_LIMITS" ]; then
-    ceiling=(-rewrite-limits "$REWRITE_LIMITS")
-  fi
-  if [ -f "$COPY_LIMITS" ]; then
-    ceiling+=(-copy-limits "$COPY_LIMITS")
+  if [ -f "$LIMITS" ]; then
+    ceiling=(-limits "$LIMITS")
   fi
 
   local read_from=()
@@ -390,7 +386,7 @@ if [ -n "$UI" ]; then
   fi
 fi
 
-# --- the customer's rewrite ceilings ------------------------------------------
+# --- the customer's ceilings ----------------------------------------------------
 #
 # Declared BEFORE anything runs, because that is when a customer declares them
 # and because a ceiling written after the fact is not a ceiling. Two tables, two
@@ -402,11 +398,17 @@ fi
 # The overwrite detector reaches no verdict without them, by design: from the
 # write-ahead log a legitimate migration and an attacker rewriting the same rows
 # are the same evidence, and only the customer can say which volume is theirs.
-printf '{"qw.invoices": 400, "qw.invoice_lines": 20000}\n' > "$REWRITE_LIMITS"
-
-# And one for rows a table should RECEIVE. qw.exports is a staging table: the
-# application writes to it a handful of rows at a time, never in bulk.
-printf '{"qw.exports": 100}\n' > "$COPY_LIMITS"
+#
+# The same file carries what a table should RECEIVE. qw.exports is a staging
+# table: the application writes to it a handful of rows at a time, never in
+# bulk. One line per table, and only the kinds the customer has an opinion on.
+cat > "$LIMITS" <<'JSON'
+{
+  "qw.invoices":      {"rewritten": 400},
+  "qw.invoice_lines": {"rewritten": 20000},
+  "qw.exports":       {"copied": 100}
+}
+JSON
 
 # --- beat 1: seed ------------------------------------------------------------
 

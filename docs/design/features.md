@@ -561,7 +561,11 @@ free on day one:
 | **Declared jobs** | **Immediately** | A five-minute conversation at onboarding |
 
 A database team already knows what their nightly jobs are. `internal/declared`
-compares a run against what they told us, and the measurement says it works:
+compared a run against what they told us, and the measurement said it worked:
+
+> **Removed 2026-09-01.** The package had no production importer — the MVP's
+> suppression is the per-table ceiling (`rules.Config.Limits`), not job matching.
+> The measurement below stands as a record; the code is in the history.
 
 ```
 ben-08 unbatched purge  vs its own declaration   [3/3]  relations=match schedule=match volume=match
@@ -678,8 +682,11 @@ inventing numbers.
 ### 6.4.3 The recovery boundary, and the asymmetry that governs it
 
 The commercial claim is not "something is wrong" but "restore to 14:32:06", so
-the boundary is the product. `internal/boundary` measures how far an estimator
-misses it. `make boundary`.
+the boundary is the product. `internal/boundary` measured how far an estimator
+missed it, and both estimators it held failed the harness (below).
+
+> **Removed 2026-09-01.** Neither estimator shipped and nothing imported the
+> package. The measurement stands as a record; the code is in the history.
 
 #### The corpus could not measure this, and claimed it could
 
@@ -756,8 +763,8 @@ Sweeping the threshold across its whole useful range shows `threshold-1`,
 *(An earlier version of this paragraph continued: "Three further families —
 baseline-max-exceeded, CUSUM, and first-purely-destructive — also reach error
 exactly 0; 15 of 20 parameterisations measured do." **None of those three families
-exists in this repository.** `internal/boundary/estimators.go` contains exactly
-two — `FirstDestructive` and `FirstThresholdCrossing` — and a tree-wide grep for
+exists in this repository.** `internal/boundary/estimators.go` contained exactly
+two (until the package was removed on 2026-09-01) — `FirstDestructive` and `FirstThresholdCrossing` — and a tree-wide grep for
 `CUSUM` finds only that sentence. The measurement was real when taken, and the
 instrument that produced it was then thrown away, leaving a figure nobody can
 reproduce and three names that resolve to nothing. It is removed rather than

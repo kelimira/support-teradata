@@ -193,10 +193,11 @@ single CRITICAL crosses alone (already commented on SAD 8.5).
 - **Cross-window merging: missing.** An attack spanning three windows gives three
   findings. Their 60-minute category window merges them into one incident. Real gap
   for a product; an analyst wants one incident, not a drip.
-- **Suppression: partly.** `internal/declared` is suppression-by-*description* — the
-  customer states what is normal and matching activity is suppressed with its
-  reasoning kept. Suppression-by-*override* ("mute this table for a week") does not
-  exist. Operator convenience, not detection risk.
+- **Suppression: by declared ceiling only.** The customer declares what each table
+  may lose, have rewritten, or receive per window (`-limits`); a window inside
+  those is recorded as below threshold with its reasoning kept, never dropped.
+  Suppression-by-*override* ("mute this table for a week") does not exist.
+  Operator convenience, not detection risk.
 
 **We build**: nothing new. Deterministic IDs and window-scoped analysis already do
 it. Cross-window merging and operator mutes are **documented limitations**, not
@@ -318,7 +319,7 @@ unrelated features.
 observed that "a rate over a window" needs a window with a duration, and nothing
 defines one — `features.Compute` analyses whatever the caller passes. The reasoning
 below still holds; the unit does not yet have an implementable meaning. Tracked as
-D-1 and D-2 in [REVIEW-RESPONSE.md](REVIEW-RESPONSE.md).
+D-1 and D-2 in [REVIEW-RESPONSE.md](reviews/REVIEW-RESPONSE.md).
 
 **MR-1 — A denominator.** A rate baseline answers "more than usual"; it cannot answer
 "how much of the table", and that is what separates a purge from destruction. The
@@ -375,7 +376,7 @@ window has no duration, so the declared limit has no fixed meaning (D-1, D-2); t
 M2 exit gate in [MVP-DESIGN.md](MVP-DESIGN.md) 10 is not met and has not been
 honestly replaced (D-6); and a `DELETE -> INSERT -> DELETE` sequence suppressed the
 finding it should have raised, which is fixed but was not caught by any of the three.
-See [REVIEW-RESPONSE.md](REVIEW-RESPONSE.md) for the full list and what each costs.
+See [REVIEW-RESPONSE.md](reviews/REVIEW-RESPONSE.md) for the full list and what each costs.
 
 | # | Gap | State |
 |---|---|---|
@@ -448,13 +449,13 @@ that difference — not about building anything.
 - **Retention is already wired**, not just a library: `cmd/quell-stream/main.go`
   imports it. Only the surfacing in G3 remains.
 
-### Not a gap: `internal/declared`
+### Removed: `internal/declared` (2026-09-01)
 
-It compares the largest transaction against a declared job's ceiling — suppression
-**by description** ("this matches my nightly job"). G1 is a different mechanism:
-a ceiling **by table** ("this exceeds what I allow here"). The MVP needs G1, not
-`declared`. It stays unwired and is not on the critical path; either finish it later
-or delete it, but stop citing it as if it runs.
+It compared the largest transaction against a declared job's ceiling — suppression
+**by description** ("this matches my nightly job"). The MVP uses a ceiling **by
+table** ("this exceeds what I allow here"), a different mechanism, and `declared`
+had no production importer. Deleted rather than left unwired; the history has it if
+job matching is ever wanted.
 
 ## Questions for Greg
 

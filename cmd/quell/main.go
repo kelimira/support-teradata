@@ -13,6 +13,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -45,7 +46,10 @@ func main() {
 	ledgerPath := flag.String("ledger", "",
 		"append accepted evidence to a durable ledger at this path, and judge what it holds")
 	limitsPath := flag.String("limits", "",
-		"JSON object of {\"schema.table\": max rows removed per window} the customer declared; needs no table size and no learning period")
+		`JSON of what the customer allows each table per window: `+
+			`{"qw.invoices": {"deleted": 500, "rewritten": 400}, "qw.exports": {"copied": 100}}. `+
+			`A kind left out is not declared, and its detector reports UNDECIDABLE rather than guess. `+
+			`A bare number still reads as "deleted". Needs no table size and no learning period`)
 	signalPath := flag.String("signal", "",
 		"also write the finding as a platform signal (SAD 5.3) to this file; silence produces no file")
 	counted := flag.Bool("sizes-counted", false,
@@ -55,14 +59,6 @@ func main() {
 	// the resulting error asked for an option no flag exposed. A refusal to read
 	// evidence that was successfully captured is a coverage gap wearing a parse
 	// error, so the ceiling has to be reachable from here.
-	copyLimitsPath := flag.String("copy-limits", "",
-		`JSON {"schema.table": maxRows} — the most rows each table is expected to RECEIVE in `+
-			`one window. A staging table that should never take a bulk load is the one worth `+
-			`declaring`)
-	rewriteLimitsPath := flag.String("rewrite-limits", "",
-		`JSON {"schema.table": maxRows} — the most rows of each table expected to be REWRITTEN `+
-			`in one window. Separate from -limits, because "deleted" and "rewritten" are two `+
-			`different sentences about one table`)
 	maxTxBytes := flag.Int("max-transaction-bytes", evidence.DefaultMaxLineBytes,
 		"largest single captured transaction that will be read")
 	flag.Parse()
@@ -101,12 +97,13 @@ func main() {
 			snapshot(sizes, 1), snapshot(readSizes(*afterPath), 2), removedPerRelation(envelopes, sizes)))
 	}
 
+	delLim, rwLim, cpLim := readLimits(*limitsPath)
 	cfg := rules.Config{
 		ProportionThreshold: *threshold,
 		SizesAreCounts:      *counted,
-		Limits:              readLimits(*limitsPath),
-		RewriteLimits:       readLimits(*rewriteLimitsPath),
-		CopyLimits:          readLimits(*copyLimitsPath),
+		Limits:              delLim,
+		RewriteLimits:       rwLim,
+		CopyLimits:          cpLim,
 	}
 
 	finding := rules.EvaluateWithEnrichment(f, collapses, cfg).
@@ -241,27 +238,86 @@ func emitSignal(f rules.Finding, path string) {
 // a different meaning: a size is a denominator we sampled, a limit is a number the
 // customer chose. They are kept apart so that neither file can be passed as the
 // other and quietly produce a verdict about the wrong thing.
-func readLimits(path string) map[string]int {
+// declared is what the customer allows one table per window, by kind. A kind
+// left out is NOT declared -- its detector reports UNDECIDABLE rather than
+// guess -- so these are pointers: zero is a real ceiling ("this table should
+// never take a bulk load"), and absence has to be told apart from it.
+type declared struct {
+	Deleted   *int `json:"deleted"`
+	Rewritten *int `json:"rewritten"`
+	Copied    *int `json:"copied"`
+}
+
+// readLimits reads the one file that declares every ceiling and splits it into
+// the per-detector maps rules.Config takes. Three flags and three files used to
+// carry these, and the demo once published a board that disagreed with its own
+// terminal because one of its runs had been handed two of the three.
+//
+// A table is either {"deleted": N, "rewritten": N, "copied": N} with any subset
+// of the kinds, or -- the older form, still read -- a bare N meaning deleted.
+// An unknown kind is an error rather than a silent nothing: "rewriten" would
+// otherwise declare no ceiling and the detector would report UNDECIDABLE,
+// which reads as a gap in the evidence rather than a typo in the file.
+func readLimits(path string) (deleted, rewritten, copied map[string]int) {
 	if path == "" {
-		return nil
+		return nil, nil, nil
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		fail("reading declared limits: %v", err)
 	}
-	var out map[string]int
-	if err := json.Unmarshal(b, &out); err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
 		fail("declared limits in %s: %v", path, err)
 	}
-	if len(out) == 0 {
+	if len(raw) == 0 {
 		fail("declared limits in %s are empty; a file that declares no limit is worse than none, because it looks like one", path)
 	}
-	for rel, n := range out {
-		if n < 0 {
-			fail("declared limit for %s is %d; a limit is a count of rows and cannot be negative", rel, n)
+	deleted, rewritten, copied = map[string]int{}, map[string]int{}, map[string]int{}
+	for rel, v := range raw {
+		var n int
+		if json.Unmarshal(v, &n) == nil {
+			deleted[rel] = n
+			continue
+		}
+		var d declared
+		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&d); err != nil {
+			fail("declared limits for %s in %s: %v; a table is {\"deleted\": N, \"rewritten\": N, \"copied\": N} with any subset of the three", rel, path, err)
+		}
+		if d.Deleted == nil && d.Rewritten == nil && d.Copied == nil {
+			fail("declared limits for %s in %s declare nothing", rel, path)
+		}
+		if d.Deleted != nil {
+			deleted[rel] = *d.Deleted
+		}
+		if d.Rewritten != nil {
+			rewritten[rel] = *d.Rewritten
+		}
+		if d.Copied != nil {
+			copied[rel] = *d.Copied
 		}
 	}
-	return out
+	for kind, m := range map[string]map[string]int{"deleted": deleted, "rewritten": rewritten, "copied": copied} {
+		for rel, n := range m {
+			if n < 0 {
+				fail("declared %s limit for %s is %d; a limit is a count of rows and cannot be negative", kind, rel, n)
+			}
+		}
+	}
+	// A kind nobody declared is nil, as it was when it had its own flag: the
+	// detectors read absence, and an empty map is absence wearing a value.
+	if len(deleted) == 0 {
+		deleted = nil
+	}
+	if len(rewritten) == 0 {
+		rewritten = nil
+	}
+	if len(copied) == 0 {
+		copied = nil
+	}
+	return deleted, rewritten, copied
 }
 
 func readSizes(path string) map[string]int {

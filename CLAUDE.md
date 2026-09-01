@@ -116,10 +116,15 @@ Each one is either unrecoverable if retrofitted, or was a defect in the prototyp
 
 **Build the seam. Put the simplest possible implementation behind it.**
 
-- Specified as one binary, one process, no agent/engine split. The reference path
-  is two commands -- `quell-stream` captures, `quell` analyses -- which is a
-  deliberate split for demonstration, not the shipped topology.
-- No Redis. Transport is a channel; window state is a map.
+- Two commands, and that IS the topology: `quell-stream` owns the replication
+  slot and acknowledges a position only after its ledger is durable; `quell`
+  judges what a ledger holds. (Specified as one process; split so that the
+  acknowledge-after-durable rule lives in one small program that does nothing
+  else.)
+- Redis only as the seam to the platform: `quell-publish` puts the capture
+  ledger on Redis Streams in the platform's own format and `quell -bus` consumes
+  it. Nothing inside Quell needs the bus; the demo runs both paths so the bus
+  path is proven against the direct one.
 - Append-only NDJSON ledger, single file, fsynced before acceptance returns.
   Behind `Ledger`. (Was specified as SQLite; NDJSON was chosen because the
   durability order is easier to prove and replay stays byte-stable.)

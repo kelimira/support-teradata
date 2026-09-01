@@ -1,7 +1,7 @@
 // Command quell-stream reads committed transactions from a live PostgreSQL and
 // writes them as evidence.
 //
-// THIS IS THE CONNECTOR. cmd/quell-capture says of itself "MEASUREMENT
+// THIS IS THE CONNECTOR. cmd/tools/quell-capture says of itself "MEASUREMENT
 // INSTRUMENT, NOT THE CONNECTOR" -- it parses recorded `test_decoding` text,
 // which is a text format that cannot distinguish an absent column from a NULL
 // one and which the demo was using as its source of evidence. This uses

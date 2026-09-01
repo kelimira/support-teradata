@@ -9,106 +9,120 @@ of them were checked rather than assumed — what was verified and how.
 
 ## 12 The shape
 
+Quell owns its replication slot. Every box below follows from that, and it is
+the one thing the prototype's connector got wrong: it acknowledged positions
+before anything was durable (§12.6.3), so the record could have holes nobody
+could see. Here the acknowledgement is released only after the evidence is on
+disk, and nothing upstream of Quell is trusted to have done that.
+
 ```
-   PostgreSQL (5435)                         MySQL (3307)
-        │                                         │
-        │ logical replication                     │ binlog
-        │                                         │
-  ┌─────▼─────────────────────────────────────────▼──────────────────────┐
-  │  CDC CONNECTOR LAYER            ── owns slots, owns ACK               │
-  │  • normalises wire events → DBWatchEvent                              │
-  │  • NEEDED: transaction_id, commit_position, commit_time               │
-  │  • existing: actor, target, change, raw_offset, source_db_type        │
-  └───────────────────────────────┬──────────────────────────────────────┘
-                                  │ DBWatchEvent
-  ┌───────────────────────────────▼──────────────────────────────────────┐
-  │  EVENT BUS — MemoryBus (dev) / RedisBus (Redis Streams)               │
-  │  topic per source: dbwatch:events:<db_id>                             │
-  └──┬──────────────────┬─────────────────────────────┬──────────────────┘
-     │                  │                             │
-┌────▼──────┐  ┌────────▼────────┐   ┌────────────────▼──────────────────┐
-│Behavioral │  │ Storage         │   │  QUELL                             │
-│Profiler   │  │ Incident/Signal │   │                                    │
-└───────────┘  └─────────────────┘   │  internal/source/dbwatch           │
-                                     │    subscribe, group by transaction,│
-                                     │    emit evidence.Envelope          │
-                                     │    (Source, NOT Checkpointer)      │
-                                     │  ══ engine-neutral above here ══   │
-                                     │  ledger ─► enrich ─► features      │
-                                     │         ─► rules (DESCRIBE only)   │
-                                     └────────────────┬───────────────────┘
-                                                      │ Signal
-                                                      │ (evidence + attributes,
-                                                      │  never silence)
-                              ┌───────────────────────▼──────────────┐
-                              │  Scoring Engine → Incident Manager   │
-                              │  + attack events from the recovery   │
-                              │    side  ◄── the fusion              │
-                              └──────────────────────────────────────┘
+   PostgreSQL
+        │ logical replication — a publication and a pgoutput slot Quell owns
+        ▼
+  ┌───────────────────────────────────────────────────────────────────┐
+  │  quell-stream                         owns the slot · owns the ACK │
+  │  decode every commit ─► evidence.Envelope                          │
+  │  capture ledger, fsynced BEFORE the position is acknowledged        │
+  └───────────────┬───────────────────────────────┬───────────────────┘
+                  │ the ledger file               │ quell-publish
+                  │ (direct path)                 ▼
+                  │                  ┌───────────────────────────────┐
+                  │                  │  Redis Streams                │
+                  │                  │  dbwatch:events:<db_id>       │
+                  │                  │  the platform's own bus format│
+                  │                  └───────────────┬───────────────┘
+                  │                                  │ quell -bus (bus path)
+                  ▼                                  ▼
+  ┌───────────────────────────────────────────────────────────────────┐
+  │  quell                                                             │
+  │  consumer ledger on the bus path — a second record, see below      │
+  │  enrich ─► features ─► three detectors, one finding each           │
+  │            bulk deletion · bulk overwrite · bulk copy              │
+  └───────────────────────────────┬───────────────────────────────────┘
+                                  │ one Signal per finding (SAD 5.3)
+                                  ▼
+                  ┌───────────────────────────────┐
+                  │  quell-ui (demo)              │
+                  │  answers the dashboard's      │
+                  │  endpoints in place of the    │
+                  │  platform's scoring engine    │
+                  │  and incident manager         │
+                  └───────────────────────────────┘
 ```
+
+Two paths into `quell`, and the demo runs both. The direct path is the product:
+one process captures, one judges, and the file between them is the evidence.
+The bus path is the seam to the platform: `quell-publish` puts the same
+envelopes on Redis Streams in the platform's event format, and `quell -bus`
+consumes them the way the platform's own components would.
 
 ### 12.0 What the demo actually runs
 
 The diagram is not aspirational. `scripts/demo.sh` runs it, and
-`scripts/demo-validate.sh` checks that it did:
+`scripts/demo-validate.sh` checks that it did, on both paths:
 
 | box | what runs it |
 |---|---|
-| CDC connector layer | `cmd/quell-stream` — `internal/replication` + `internal/pgoutput`, a publication and a `pgoutput` slot, supervised by `internal/supervisor` so a restart reconnects instead of ending monitoring |
-| event bus | `internal/bus` — Redis Streams with `--via`, the file directly without it |
-| `internal/source/dbwatch` | the bus consumer, reassembling transactions from row events |
-| ledger | `internal/ledger.OpenFile` — appended and fsynced before any position is acknowledged |
-| enrich → features → rules | `cmd/quell`, judging what the ledger holds |
-| Signal → incident view | `cmd/quell-ui`, serving dbwatch's own dashboard |
+| `quell-stream` | `internal/replication` + `internal/pgoutput`, a publication and a `pgoutput` slot, supervised by `internal/supervisor` so a restart reconnects instead of ending monitoring |
+| capture ledger | `internal/ledger.OpenFile` — appended and fsynced before any position is acknowledged |
+| Redis Streams | `cmd/quell-publish` writing `internal/bus`'s format, with `--via`; the ledger file directly without it |
+| the bus consumer | `internal/source/dbwatch`, reassembling transactions from row events |
+| enrich → features → three detectors | `cmd/quell`, judging what a ledger holds |
+| Signal → incident view | `cmd/quell-ui`, serving dbwatch's own dashboard page |
 
-**Two ledgers in the bus topology, for two reasons.** The connector keeps one
+**Two ledgers on the bus path, for two reasons.** `quell-stream` keeps one
 because it ACKNOWLEDGES, and a source may never acknowledge a position whose
-evidence is not durably accepted. Quell keeps one because it JUDGES, and a
+evidence is not durably accepted. `quell` keeps one because it JUDGES, and a
 finding computed from a buffer says "this is what I saw" where one computed from
 the record says "this is what is on file". They are different claims by
 different components, not one record written twice.
 
-The boxes still unbuilt are the platform's own — Behavioral Profiler, Storage,
-Scoring Engine, Incident Manager — and `cmd/quell-ui` stands in for the last two
-by answering the dashboard's endpoints directly.
+The platform's own components — scoring engine, incident manager, suppression —
+are not drawn. `cmd/quell-ui` stands in for them by answering the dashboard's
+endpoints directly.
 
-### 12.1 Why the bus rather than the database
+### 12.1 Why there is a bus at all
 
-Quell could read PostgreSQL directly — it has a binary `pgoutput` decoder that is
-better than the connector's text parsing (§12.5). It reads the bus anyway, and the
-reason is stated in `internal/source/source.go`:
+Quell does not need it. `quell-stream` reads PostgreSQL directly, with a binary
+`pgoutput` decoder that keeps more of each event than the prototype's text parser
+did (§12.5), and `quell` judges the capture ledger as a file. The bus exists
+because the platform reads one, in this format: the demo has to prove that what
+Quell publishes is what the platform can consume (§12.5.2), and that a consumer
+reading the bus reaches the same findings as one reading the file.
 
-> Everything above this line is engine-neutral: it reads `evidence.Envelope` and
-> nothing else. Everything below it is engine-specific and confined to one package
-> per engine.
+Everything above `internal/source` is engine-neutral: it reads `evidence.Envelope`
+and nothing else. A second engine is a second decoder below that line —
+`internal/pgoutput` has one sibling today, the fixture replayer, and a MySQL
+binlog reader would be another — and no code above it changes. MySQL is not
+built.
 
-The bus **is** that boundary, already built and already normalising two engines.
-Reading it makes `internal/source/dbwatch` the third implementation of `Source`,
-after the fixture replayer and the live PostgreSQL decoder, and no code above the
-source boundary changes. MySQL arrives for free.
-
-`DBWatchEvent` carries `source_db_type`, so a rule that genuinely needs to know
-which engine produced an event can ask. Engine-neutral is the default, not a
-restriction.
-
-### 12.2 Quell implements Source and NOT Checkpointer
+### 12.2 The bus consumer implements Source and NOT Checkpointer
 
 `internal/source` separates the two deliberately:
 
 > It is deliberately separate from `Source`: a fixture source has no checkpoint to
 > keep, and forcing one on it would be a method that exists only to return nil.
 
-A bus subscriber is exactly that case. The connector owns the replication slot and
-acknowledges it; Quell stores evidence and acknowledges nothing. `pipeline.New`
-already models this — `ack` is nil for sources with nothing to acknowledge — so
-this required no change to the pipeline at all.
+A bus consumer is exactly that case. The acknowledgement belongs to
+`quell-stream`, upstream of the bus, where the capture ledger is; the consumer
+stores evidence and acknowledges nothing. `pipeline.New` already models this —
+`ack` is nil for sources with nothing to acknowledge — so this required no change
+to the pipeline at all.
 
-The consequence is honest and stated: **Quell's completeness guarantee is capped
-by the connector's.** See §12.6.
+The consequence is stated: **the bus path's completeness is capped by
+`quell-stream`'s** — which is Quell's own, and holds the acknowledge-after-durable
+rule that §12.6.3 shows the prototype did not.
 
 ## 12.3 Quell emits signals, never silence
 
-This is the decision that shapes everything else.
+> **Superseded in part.** This is the shape the design started from, and two of
+> its claims no longer hold: rules now reach a verdict — no destruction, below
+> threshold, undecidable, or a finding — and a quiet window produces no signal
+> (§12.3.0). What survives is the rest: every finding carries its checks whole,
+> the discriminators are attributes rather than vetoes (§12.3.1), and precision
+> beyond the customer's own ceiling is the platform's to add (§12.3.2).
+
+This was the decision that shaped everything else.
 
 Quell describes; it does not decide. Every destructive transaction produces a
 signal carrying what was destroyed and every attribute that might bear on whether
@@ -116,9 +130,9 @@ it matters. There is no threshold that converts a finding into nothing, and no
 suppressor that withholds one.
 
 *Illustrative of the target output — the row count, position and time are from a
-real end-to-end run against a live server; the actor is shown as it will be
-populated once events arrive from the connector, since Quell cannot supply it
-today (§12.5).*
+real end-to-end run against a live server; the actor is shown as the design
+intended it, but the protocol does not carry one and neither Quell nor the
+prototype's connector can supply it (§12.5).*
 
     public.orders — 4,902 rows deleted in one transaction at 21:00:00 UTC,
     position 22/CC29CDE0, actor app_user@10.0.0.14.
