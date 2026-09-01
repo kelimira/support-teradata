@@ -248,3 +248,43 @@ func rows(o evidence.Operation, count int) []evidence.Change {
 
 func deletes(n int) []evidence.Change { return rows(evidence.OpDelete, n) }
 func inserts(n int) []evidence.Change { return rows(evidence.OpInsert, n) }
+
+// A ceiling crossed and explained by refill is not raised -- the refill wins,
+// because a reload looks exactly like this -- but the record says so. It used
+// to skip the relation in silence, and a customer asking why 5,000 rows past a
+// limit of 500 produced nothing had no answer outside the source code.
+func TestARefillExplainedBreachIsNamedNotRaised(t *testing.T) {
+	// Fully refilled, so the window takes the suppression path -- the one
+	// where the ceiling used to vanish without a word.
+	f := features.Set{
+		Transactions: 2, Deletes: 5000,
+		Relations:          []string{"public.orders"},
+		DestroyedRelations: []string{"public.orders"},
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.orders", RowsDeleted: 5000, TableSize: 6000, SizeKnown: true, Proportion: 0.83, Refilled: true},
+		},
+	}
+	with := rules.Evaluate(f, rules.Config{Limits: map[string]int{"public.orders": 500}})
+	without := rules.Evaluate(f, rules.Config{})
+	if with.Verdict != without.Verdict || with.Severity != without.Severity {
+		t.Fatalf("naming the overruled ceiling changed the verdict: %s/%s with, %s/%s without",
+			with.Verdict, with.Severity, without.Verdict, without.Severity)
+	}
+	var c *rules.Check
+	for i := range with.Checks {
+		if with.Checks[i].Name == "declared-limit" {
+			c = &with.Checks[i]
+		}
+	}
+	if c == nil {
+		t.Fatal("no declared-limit check on the finding")
+	}
+	if !c.Applied || c.Raises {
+		t.Errorf("applied=%v raises=%v; the ceiling was considered and must not raise", c.Applied, c.Raises)
+	}
+	for _, want := range []string{"public.orders removed 5000 against a declared limit of 500", "explained by refill, not raised"} {
+		if !strings.Contains(c.Detail, want) {
+			t.Errorf("detail %q lacks %q", c.Detail, want)
+		}
+	}
+}

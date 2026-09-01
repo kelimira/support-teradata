@@ -34,6 +34,8 @@ The labels are the ones the outside reviews used
 
 ## D-6 — The M2 gate is neither met nor replaced · 1 hour
 
+**Done 2026-09-01 (#209).**
+
 **The gap.** [`MVP-DESIGN.md`](MVP-DESIGN.md) §10 sets an exit criterion for
 milestone M2 that the corpus does not meet, and no one has written down what
 replaces it. A design document that carries a bar the product did not clear —
@@ -64,6 +66,8 @@ document stays correct because it cites the constant rather than the value.
 
 ## D-7 — `-source` is asserted, never checked · 2 hours
 
+**Done 2026-09-01 (#210).** The source is derived from the evidence; `-source` asserts it; two sources in one input are refused.
+
 **The gap.** `quell -source <id>` is a string the operator types, and it becomes
 part of every finding's identity. Nothing checks it against the evidence, so a
 ledger that mixes two databases is judged as one, under whichever name was
@@ -90,6 +94,8 @@ when given.
 ---
 
 ## D-3 — The refill pattern silently outranks the customer's ceiling · half a day
+
+**Done 2026-09-01.** The `declared-limit` check now reads *"…removed 5000 against a declared limit of 500; explained by refill, not raised"*. Verdict unchanged.
 
 **The gap.** `crossedLimits` in `internal/rules/rules.go` skips a relation the
 refill pattern has explained. So a customer who declared "no more than 500 rows

@@ -507,12 +507,22 @@ func describeBreaches(bs []limitBreach) string {
 func declaredLimitCheck(f features.Set, limits map[string]int) Check {
 	c := Check{Name: "declared-limit"}
 
+	// OVERRULED is a relation that crossed its ceiling AND was explained by
+	// refill. The refill wins -- a reload looks exactly like this -- but the
+	// customer who declared the ceiling is told, in the record, that it was
+	// crossed and why nothing was raised. It used to be skipped in silence,
+	// and "why did nothing fire?" had no answer outside the source code.
+	var overruled []limitBreach
 	judged, truncated := 0, 0
 	for _, d := range f.Destroyed {
-		if d.Refilled {
+		lim, ok := limits[d.Relation]
+		if !ok {
 			continue
 		}
-		if _, ok := limits[d.Relation]; !ok {
+		if d.Refilled {
+			if n := storedRemoved(d); !d.Truncated && n > lim {
+				overruled = append(overruled, limitBreach{Relation: d.Relation, Rows: n, Limit: lim})
+			}
 			continue
 		}
 		if d.Truncated {
@@ -521,20 +531,33 @@ func declaredLimitCheck(f features.Set, limits map[string]int) Check {
 		}
 		judged++
 	}
+	sort.Slice(overruled, func(i, j int) bool { return overruled[i].Relation < overruled[j].Relation })
 
-	switch breaches := crossedLimits(f, limits); {
-	case judged == 0 && truncated == 0:
+	breaches := crossedLimits(f, limits)
+	switch {
+	case judged == 0 && truncated == 0 && len(overruled) == 0:
 		c.Reason = "no declared limit covers any relation destroyed in this window"
-	case judged == 0:
+		return c
+	case judged == 0 && len(overruled) == 0:
 		c.Reason = fmt.Sprintf("%d relation(s) with a declared limit were truncated, and a truncate carries no row count to compare against one", truncated)
-	case len(breaches) == 0:
-		c.Applied = true
-		c.Detail = fmt.Sprintf("%d relation(s) stayed within the limit declared for them", judged)
-	default:
-		c.Applied = true
-		c.Raises = true
-		c.Detail = describeBreaches(breaches)
+		return c
 	}
+	c.Applied = true
+	var parts []string
+	switch {
+	case len(breaches) > 0:
+		c.Raises = true
+		parts = append(parts, describeBreaches(breaches))
+	case judged > 0:
+		parts = append(parts, fmt.Sprintf("%d relation(s) stayed within the limit declared for them", judged))
+	}
+	if len(overruled) > 0 {
+		parts = append(parts, describeBreaches(overruled)+"; explained by refill, not raised")
+	}
+	if truncated > 0 {
+		parts = append(parts, fmt.Sprintf("%d truncated relation(s) carry no row count to compare", truncated))
+	}
+	c.Detail = strings.Join(parts, ". ")
 	return c
 }
 
