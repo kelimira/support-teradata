@@ -15,6 +15,7 @@ the destruction is the answer to it.
 | 1 | a database with realistic volume | — |
 | 2 | retention purge, ETL truncate-and-reload, migration backfill, all with live OLTP beside them | **no finding** — recorded as `INFO`, not raised |
 | 3 | one transaction removing 95% of a table | **finding**, with the relation, the share, the transaction and the recovery point |
+| 4 | one transaction rewriting 90% of a table **in place**, deleting nothing | **finding** from the *second* detector — the first correctly reports nothing destroyed |
 
 ## What you need first
 
@@ -171,6 +172,27 @@ asking:
 > replication slot nobody consumes holds write-ahead log on your primary — a
 > tool that can fill `pg_wal` takes down the database it was hired to protect,
 > and you should not have to go looking to find out."*
+
+**Beat 4** is the reason there is more than one detector, and the line to land is
+the contrast rather than the finding:
+
+> *"Read the first verdict again — nothing was destroyed, and that is correct.
+> Every row is still there. What left is what was in them. A detector that counts
+> removals sees an idle database, so the second one asks a different question of
+> the same evidence."*
+
+The ceiling matters and is worth naming. Quell cannot tell a legitimate migration
+from an attacker rewriting the same rows — from the write-ahead log they are the
+same evidence — so the customer says which volume is theirs, per table, up front:
+
+```
+qw.invoice_lines   20000    a release rewrites these in bulk; allow it
+qw.invoices          400    we correct these one at a time; never in bulk
+```
+
+Beat 2 rewrites 90 invoices and says nothing. Beat 4 rewrites 3,600 and does not.
+If a room asks "so it only works if I configure it" — yes, for this detector, and
+the alternative is alerting on every nightly migration. Say that plainly.
 
 **Beat 2.** Let it run, then:
 

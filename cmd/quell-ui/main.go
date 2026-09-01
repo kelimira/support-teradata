@@ -78,6 +78,25 @@ type finding struct {
 	Verdict   string `json:"verdict"`
 	Severity  string `json:"severity"`
 
+	// Detector names which detector produced this finding. Empty on findings
+	// written before there was more than one, which is why the signals below
+	// fall back rather than assuming.
+	Detector string `json:"detector"`
+
+	// Overwritten is the second detector's per-relation evidence. Without it
+	// the board showed an in-place rewrite as a title and a benign-pattern
+	// check and nothing else -- no relation, no row count, and no sign of which
+	// detector had spoken.
+	Overwritten []struct {
+		Relation         string  `json:"relation"`
+		RowsRewritten    int     `json:"rows_rewritten"`
+		RowsUnidentified int     `json:"rows_unidentified"`
+		CountExact       bool    `json:"count_exact"`
+		TableSize        int     `json:"table_size"`
+		SizeKnown        bool    `json:"size_known"`
+		Share            float64 `json:"share"`
+	} `json:"overwritten"`
+
 	Tables []struct {
 		Relation    string  `json:"relation"`
 		RowsDeleted int     `json:"rows_deleted"`
@@ -377,6 +396,35 @@ func convert(f finding) (*incident, []signal) {
 		})
 	}
 
+	// One signal per rewritten relation, named by the detector that produced
+	// the finding rather than by a constant, so a reader can tell the two apart
+	// on the board and the platform can correlate them.
+	for _, o := range f.Overwritten {
+		detail := fmt.Sprintf("%d rows rewritten in place", o.RowsRewritten)
+		if !o.CountExact {
+			detail = fmt.Sprintf("at least %d rows rewritten in place, with %d update(s) that "+
+				"could not be identified to a row", o.RowsRewritten, o.RowsUnidentified)
+		}
+		switch {
+		case o.SizeKnown && o.CountExact:
+			detail += fmt.Sprintf(" — %.1f%% of a table of %d", o.Share*100, o.TableSize)
+		case o.SizeKnown:
+			detail += fmt.Sprintf(" — at least %.1f%% of a table of %d", o.Share*100, o.TableSize)
+		default:
+			detail += "; table size unknown, so the share cannot be computed"
+		}
+		detail += ". Nothing was deleted."
+		sigs = append(sigs, signal{
+			DetectorID:   detectorOf(f),
+			Title:        o.Relation,
+			Detail:       detail,
+			Severity:     severity(f),
+			Confidence:   confidence(o.SizeKnown && o.CountExact),
+			TimestampUTC: when,
+			Evidence:     o,
+		})
+	}
+
 	for _, c := range f.Checks {
 		state := "not matched"
 		switch {
@@ -472,4 +520,16 @@ func actions(f finding) []string {
 		"This is where destruction was SEEN, not where it began — no onset estimate is made.",
 		fmt.Sprintf("Confirm with the owner of source %q whether a job accounts for this.", f.SourceID),
 	}
+}
+
+// detectorOf names the detector a signal came from.
+//
+// From the finding, with a fallback: a finding written before Quell had more
+// than one detector carries no name, and inventing one would be worse than
+// saying which detector this board has always assumed.
+func detectorOf(f finding) string {
+	if f.Detector != "" {
+		return f.Detector
+	}
+	return "quell.bulk_deletion"
 }

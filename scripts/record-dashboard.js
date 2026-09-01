@@ -78,8 +78,15 @@ async function main() {
 
   // The click-through the runbook asks for: open the finding, then Signals, so
   // the recording shows the reasoning rather than only the verdict.
+  //
+  // The IN-PLACE REWRITE specifically, not rows().first(). The first row is
+  // whichever beat landed first -- an INFO from a quiet beat -- and the panel
+  // worth filming is the one where two detectors are visible at once.
   try {
-    await rows().first().click({ timeout: 15000 });
+    const target = page.locator('.incident-list > div')
+      .filter({ hasText: /rewritten in place/ }).first();
+    const opened = (await target.count()) > 0 ? target : rows().first();
+    await opened.click({ timeout: 15000 });
     await sleep(3500);
     await page.locator('.detail-tab', { hasText: 'Signals' }).click({ timeout: 15000 });
     await sleep(5000);

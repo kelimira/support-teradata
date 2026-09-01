@@ -142,9 +142,17 @@ sev = sorted(r.get("severity", "?") for r in rows)
 print(len(rows), ",".join(sev))
 ENDPY
 read -r board_n board_sev < "$WORK/board.txt"
-[ "${board_n:-0}" = "2" ] \
-  && ok "the dashboard holds both beats ($board_sev)" \
-  || bad "the dashboard holds ${board_n:-0} incidents, want 2" "$(cat "$WORK/board.txt")"
+# FIVE, since the demo grew a fourth beat and a second detector: beat 1 quiet,
+# beat 2 quiet from BOTH detectors, beat 3 HIGH deletion, beat 4 HIGH rewrite.
+# The mix is asserted rather than the count alone -- five incidents of the wrong
+# severities is not the board this demo is supposed to produce.
+[ "${board_n:-0}" = "5" ] \
+  && ok "the dashboard holds every beat ($board_sev)" \
+  || bad "the dashboard holds ${board_n:-0} incidents, want 5" "$(cat "$WORK/board.txt")"
+[ "${board_sev:-}" = "HIGH,HIGH,INFO,INFO,INFO" ] \
+  && ok "two HIGH findings, one per detector, and three quiet beats" \
+  || bad "the severity mix is ${board_sev:-none}, want HIGH,HIGH,INFO,INFO,INFO" \
+         "$(cat "$WORK/board.txt")"
 
 case "${board_sev:-}" in
   *HIGH*) ok "the destructive beat is HIGH on the board" ;;
@@ -162,7 +170,12 @@ esac
 hi=$(python3 -c "
 import json,sys
 rows=[r for r in json.load(open('$WORK/incidents.json')) if r]
-hi=[r for r in rows if r.get('severity')=='HIGH']
+# THE DELETION incident specifically. hi[0] was whichever HIGH came first, and
+# once a second detector started producing HIGHs that was the in-place rewrite --
+# whose signals carry no delete-then-refill, because that discriminator belongs
+# to the detector that counts removals. The check then failed for the right
+# reason on the wrong incident.
+hi=[r for r in rows if r.get('severity')=='HIGH' and 'rows deleted' in r.get('title','')]
 print(hi[0]['id'] if hi else '')
 " 2>/dev/null)
 
@@ -218,6 +231,37 @@ sys.exit(0 if 'Restore to immediately before commit' in acts else 1)
     && ok "the incident carries the recovery point, which is beat 3's closing line" \
     || bad "no recovery point on the incident; the demo's last sentence has nothing behind it"
 
+fi
+
+# BEAT 4, the second detector. Checked separately because it is a different
+# claim: not "destruction was found" but "destruction the FIRST detector cannot
+# see was found, and the board says which detector saw it". A demo that showed
+# both HIGHs but attributed them to one detector would prove nothing about
+# supporting more than one.
+ow=$(python3 -c "
+import json,sys
+rows=[r for r in json.load(open(sys.argv[1])) if r]
+hi=[r for r in rows if r.get('severity')=='HIGH' and 'rewritten in place' in r.get('title','')]
+print(hi[0]['id'] if hi else '')
+" "$WORK/incidents.json" 2>/dev/null)
+
+if [ -z "$ow" ]; then
+  bad "no in-place rewrite incident on the board; beat 4 produced nothing to show"
+else
+  curl -fsS "$UI/signals/incident/$ow" > "$WORK/ow.json" 2>/dev/null
+  owsig=$(cat "$WORK/ow.json" 2>/dev/null)
+
+  printf '%s' "$owsig" | grep -q '"detector_id":"quell.bulk_overwrite"' \
+    && ok "the board names quell.bulk_overwrite, so two detectors are distinguishable on it" \
+    || bad "the rewrite incident does not name its detector; the multi-detector claim is not visible" \
+           "$(printf '%s' "$owsig" | head -c 200)"
+
+  # NOTHING DELETED is the sentence beat 4 turns on. Without it the beat is just
+  # a second finding rather than a second KIND of finding.
+  printf '%s' "$owsig" | grep -q "Nothing was deleted" \
+    && ok "the rewrite signal says nothing was deleted, which is beat 4's whole point" \
+    || bad "the rewrite signal does not say nothing was deleted" \
+           "$(printf '%s' "$owsig" | head -c 200)"
 fi
 
 # --- 2. the bus path, which is the engine-abstraction story -------------------
