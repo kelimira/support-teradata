@@ -112,6 +112,23 @@ type Check struct {
 // verdict did I edit". Edit features, bump FeatureVersion; edit rules, bump
 // RulesetVersion; edit both, bump both.
 //
+// RulesetVersion 3 -> 4 on 2026-08-31: how a finding selects and publishes its
+// proportion changed, so the same evidence produces different output. Missed on
+// the change itself for the fourth time on this branch, which is the argument
+// for the rule being stated first rather than explained afterwards.
+//
+// BOTH moved AGAIN on 2026-08-31 when the overwrite detector was simplified:
+// RelationOverwrite went from ten fields to five and gained RowsUnidentified,
+// and the rule was rewritten around a separate rewrite ceiling. Missed on the
+// simplification itself and caught by review -- the third time on this branch,
+// which is why the paragraph above now says "edit both, bump both" first.
+//
+// BOTH moved on 2026-08-31 for the second detector: internal/features gained the
+// per-relation overwrite record (FeatureVersion 2 -> 3) and this package gained
+// a second evaluator and a detector field in the identity (RulesetVersion 1 ->
+// 2). Edit both, bump both -- the rule the paragraph above exists to state, and
+// missed on this branch's first two commits.
+//
 // FeatureVersion 1 -> 2 on 2026-08-31: PR #191 made refill revocable by a later
 // delete and turned churn from a set into a count, then the truncate path got
 // the same treatment. Identical evidence produces different RowsChurned,
@@ -119,8 +136,8 @@ type Check struct {
 // missed on #191 itself and found by an outside review -- exactly the case the
 // paragraph above now exists to prevent.
 const (
-	RulesetVersion = "1"
-	FeatureVersion = "2"
+	RulesetVersion = "4"
+	FeatureVersion = "4"
 )
 
 // Finding is the versioned output of the rule stage.
@@ -132,6 +149,14 @@ type Finding struct {
 
 	RulesetVersion string `json:"ruleset_version"`
 	FeatureVersion string `json:"feature_version"`
+
+	// Detector names which detector produced this finding.
+	//
+	// It was a package constant while Quell shipped one, which made "detectors
+	// are independent" a claim nothing could check: every signal named the same
+	// origin whatever produced it. A second detector is what turns the constant
+	// into data, and the field is what the platform correlates on.
+	Detector string `json:"detector"`
 
 	SourceID string `json:"source_id,omitempty"`
 
@@ -149,8 +174,18 @@ type Finding struct {
 	// Relations is what was DESTROYED. RelationsTouched is everything the window
 	// saw, and the two are different: reporting the second as the first named an
 	// attacker's own ransom-note table as a victim on mal-05.
-	Relations        []string `json:"relations"`
-	RelationsTouched []string `json:"relations_touched"`
+	Relations []string `json:"relations"`
+
+	// DecidingLimits names the customer ceilings that produced this verdict,
+	// as "relation=limit". Part of the identity, because a finding printing a
+	// different limit is a different finding.
+	DecidingLimits []string `json:"deciding_limits,omitempty"`
+
+	// Overwritten is the second detector's per-relation evidence, carried so a
+	// finding can be identified and correlated by relation rather than only by
+	// source. Empty for the deletion detector.
+	Overwritten      []features.RelationOverwrite `json:"overwritten,omitempty"`
+	RelationsTouched []string                     `json:"relations_touched"`
 
 	// Deleted rows and truncated RELATIONS are counted separately and never
 	// summed. A truncate carries no row count in the replication stream, so
@@ -204,6 +239,12 @@ type Finding struct {
 // invent them.
 func (f Finding) WithObserved(envelopes []evidence.Envelope) Finding {
 	o := Observe(envelopes)
+	if f.Detector == DetectorBulkOverwrite {
+		// Scoped to the relations this finding is about: any UPDATE at all
+		// marked an envelope interesting, so an unrelated write set the
+		// observed start of a rewrite that happened later.
+		o = ObserveRewritesOf(envelopes, f.Relations)
+	}
 	if o.Transactions > 0 {
 		f.Observed = &o
 	}
@@ -220,7 +261,24 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 	f.SourceID = sourceID
 
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00", RulesetVersion, FeatureVersion, sourceID, f.Verdict)
+	// The DETECTOR is in the identity because two detectors judging one window
+	// are two findings, not one seen twice. Without it, a deletion finding and
+	// an overwrite finding on the same source and verdict collided.
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00",
+		RulesetVersion, FeatureVersion, f.Detector, sourceID, f.Verdict)
+	// Overwrite evidence, for the same reason RowsChurned is below: it changes
+	// the verdict and the sentence. Two HIGH overwrite findings on different
+	// relations shared one id until this was hashed.
+	for _, o := range f.Overwritten {
+		// TableSize and Share are in here because they change the SENTENCE:
+		// 900 rows of 1000 and 900 of 1200 are 90% and 75%, two findings that
+		// printed different evidence and deduplicated as one.
+		fmt.Fprintf(h, "o:%s\x00%d\x00%d\x00%t\x00%d\x00%.4f\x00",
+			o.Relation, o.RowsRewritten, o.RowsUnidentified, o.SizeKnown, o.TableSize, o.Share)
+	}
+	for _, l := range f.DecidingLimits {
+		fmt.Fprintf(h, "lim:%s\x00", l)
+	}
 	for _, t := range f.Tables {
 		// RowsChurned is in the identity because it CHANGES THE VERDICT.
 		//
@@ -626,6 +684,16 @@ type Config struct {
 	// The unit is the window, not the transaction. A per-transaction ceiling is
 	// the one an attacker steps under by splitting the delete.
 	Limits map[string]int
+
+	// RewriteLimits is the same idea for the overwrite detector, and a SEPARATE
+	// map on purpose.
+	//
+	// "No more than 500 rows of orders should be deleted in a window" and "no
+	// more than 500 should be rewritten" are two different sentences about two
+	// different risks, and a table can have very different answers: a ledger
+	// nobody edits tolerates zero rewrites and routine archival deletes. One
+	// map made the customer state one number and have it mean both.
+	RewriteLimits map[string]int
 }
 
 // DefaultConfig is the fitted starting point. See Config.
@@ -638,6 +706,15 @@ func DefaultConfig() Config {
 // Prefer EvaluateWithEnrichment where table sizes were sampled: without them the
 // stream cannot distinguish "nothing happened" from "something happened that the
 // stream could not witness".
+// DetectorBulkDeletion and DetectorBulkOverwrite name the two detectors. They
+// are different questions about the same window: what left, and what was
+// rewritten in place. Encryption in place deletes nothing, so the first is blind
+// to it by construction rather than by oversight.
+const (
+	DetectorBulkDeletion  = "quell.bulk_deletion"
+	DetectorBulkOverwrite = "quell.bulk_overwrite"
+)
+
 func Evaluate(f features.Set, cfg Config) Finding {
 	return EvaluateWithEnrichment(f, nil, cfg)
 }
@@ -663,6 +740,7 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	out.ProportionCoverage = f.ProportionCoverage
 	out.Tables = f.Destroyed
 	out.RulesetVersion, out.FeatureVersion = RulesetVersion, FeatureVersion
+	out.Detector = DetectorBulkDeletion
 
 	// Gaps are recorded BEFORE anything else and survive every verdict below.
 	//
@@ -857,4 +935,252 @@ func quantisationNote(f features.Set) Check {
 			f.ModalSize, f.ModalShare*100, f.DistinctSizes)
 	}
 	return c
+}
+
+// EvaluateOverwrite is the second detector: rows rewritten in place.
+//
+// It answers a question the deletion detector cannot. Encryption in place
+// removes nothing -- every row is still present and every row's contents are
+// gone -- so a detector counting removals sees an idle database. This one counts
+// rewrites.
+//
+// THE DISCRIMINATOR IS ROW BREADTH, and it is the whole rule. A migration
+// rewrites ONE column across many rows; ben-13-migration-backfill sets
+// password_algo on 412,000 rows of identity.users and is ordinary work.
+// Encryption rewrites the ROW: several columns of each one. WidestRow separates
+// them without an entropy estimate, a model, or anything the write-ahead log
+// does not already carry -- the same standard the deletion detector is held to.
+//
+// It reuses Finding rather than inventing a shape, because a second detector
+// that needed a second envelope would be evidence the first one's shape was
+// wrong.
+func contains(xs []string, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
+}
+
+func EvaluateOverwrite(f features.Set, cfg Config) Finding {
+	out := Finding{
+		RulesetVersion: RulesetVersion,
+		FeatureVersion: FeatureVersion,
+		Detector:       DetectorBulkOverwrite,
+		Verdict:        VerdictNoDestruction,
+		Severity:       SeverityNone,
+		Overwritten:    f.Overwritten,
+	}
+	if len(f.Overwritten) == 0 {
+		out.Checks = []Check{{Name: "declared-limit",
+			Reason: "no relation was rewritten in this window"}}
+		out.Explanation = "no rows were rewritten in place"
+		return out
+	}
+
+	// THE CUSTOMER'S CEILING DECIDES, and nothing else does.
+	//
+	// Volume alone cannot separate a migration from an attack: ben-13 rewrites
+	// 412,000 rows of identity.users legitimately, and from this stream it looks
+	// exactly like an attacker rewriting 412,000 rows. The earlier attempt to
+	// tell them apart by comparing column values needed an old row image
+	// PostgreSQL does not send by default, and the scaffolding around that
+	// missing fact is where four rounds of defects lived.
+	//
+	// So a relation nobody declared a ceiling for is UNDECIDABLE. Not silent,
+	// which would hide the attack, and not a finding, which would page someone
+	// for every nightly job.
+	var worst, worstRel = 0, ""
+	var undeclared, uncountable, breachedRels []string
+	var limitsUsed []string
+	for _, o := range f.Overwritten {
+		lim, declared := cfg.RewriteLimits[o.Relation]
+		if !declared {
+			undeclared = append(undeclared, o.Relation)
+			continue
+		}
+		if o.RowsRewritten > lim {
+			// The identified rows alone already cross the ceiling, which is
+			// sound whatever could not be counted: a floor that clears the bar
+			// clears it.
+			limitsUsed = append(limitsUsed, fmt.Sprintf("%s=%d", o.Relation, lim))
+			if over := o.RowsRewritten - lim; over > worst {
+				worst, worstRel = over, o.Relation
+			}
+			breachedRels = append(breachedRels, o.Relation)
+			continue
+		}
+		// Under the ceiling on what could be counted -- but if some updates
+		// could not be identified, the real count is unknown and "under" is not
+		// a conclusion. Uncountable is not small.
+		if o.RowsUnidentified > 0 {
+			uncountable = append(uncountable, o.Relation)
+		}
+		continue
+	}
+	sort.Strings(limitsUsed)
+	out.DecidingLimits = limitsUsed
+
+	// RELATIONS ARE WHAT PRODUCED THE VERDICT, not everything the window
+	// touched. Carrying all of them put tables that stayed within their ceiling
+	// -- and tables with no ceiling at all -- into the correlation key and the
+	// observed span, so a finding about one table reported the timing of
+	// another.
+	switch {
+	case worstRel != "":
+		var breached features.RelationOverwrite
+		for _, o := range f.Overwritten {
+			if o.Relation == worstRel {
+				breached = o
+			}
+		}
+		sort.Strings(breachedRels)
+		out.Relations = breachedRels
+		// "at least", when it is at least. Used by both the structured evidence
+		// and the sentence, so they cannot disagree about the same number.
+		atLeast := ""
+		if !breached.CountExact {
+			atLeast = "at least "
+		}
+		out.Verdict, out.Severity = VerdictFinding, SeverityHigh
+		// PUBLISHED ONLY WHEN IT IS EXACT.
+		//
+		// It was published unconditionally, so a relation with no known size
+		// reported "0% of the table, and we are sure", and a count that is a
+		// floor because some updates could not be identified reported its share
+		// as measured. A proportion nobody can compute is not zero, and a lower
+		// bound is not a measurement.
+		//
+		// Confidence is unaffected and stays 1: the customer's own ceiling
+		// decided this, and no estimate entered into it. The share is context,
+		// not the basis.
+		// THE PROPORTION IS THE WORST IMPACT, NOT THE WORST BREACH.
+		//
+		// The sentence leads with the biggest breach, because that is the
+		// customer's ceiling most exceeded. The PROPORTION is what a dashboard
+		// scores, and it has to be the largest share any breached relation
+		// suffered -- otherwise a window that wiped a small table entirely and
+		// grazed a huge one published 0.05%, and a total loss rendered as
+		// trivial.
+		//
+		// Only exact, fully sized relations can contribute: a floor is not a
+		// measurement, and mixing one in would understate for the same reason.
+		// KNOWN ONLY IF EVERYTHING IS KNOWN.
+		//
+		// Three rounds found three combinations where a summary claimed more
+		// than the evidence supported: the leading relation's share standing in
+		// for the worst, a floor exceeding the best measurement, and an UNSIZED
+		// relation that could be 100% while the global figure read as measured.
+		// Each was patched in turn and the next combination appeared.
+		//
+		// So the rule is total rather than case-by-case. Every breached
+		// relation must be exactly counted AND sized for the proportion to be a
+		// measurement. One that is not makes the worst impact unknown, because
+		// it might be the worst. The per-relation evidence is published in full
+		// either way -- a consumer that wants detail reads Overwritten, and is
+		// not told a number that is not one.
+		exact := true
+		for _, o := range f.Overwritten {
+			if !contains(breachedRels, o.Relation) {
+				continue
+			}
+			if !o.SizeKnown || !o.CountExact {
+				exact = false
+				continue
+			}
+			if o.Share > out.Proportion {
+				out.Proportion = o.Share
+			}
+		}
+		if exact {
+			out.ProportionKnown = true
+		} else {
+			out.Proportion = 0
+		}
+
+		// Coverage in ONE unit. It divided distinct rows by update events,
+		// which are not the same thing and cannot be a ratio: an unidentified
+		// update cannot be resolved to a row, so no honest denominator exists.
+		// What is knowable is whether the count is exact.
+		if breached.CountExact {
+			out.ProportionCoverage = 1
+		}
+		// The check's Detail is the STRUCTURED evidence — what the platform
+		// stores and shows — so it hedges wherever the sentence does. It said
+		// "rewrote 1 rows" beside an explanation saying "at least 1", which is
+		// the same claim published twice with two different confidences.
+		detail := fmt.Sprintf("%s rewrote %s%d rows against a declared ceiling of %d",
+			worstRel, atLeast, breached.RowsRewritten, breached.RowsRewritten-worst)
+		if !breached.CountExact {
+			detail += fmt.Sprintf("; %d further update(s) could not be identified to a row",
+				breached.RowsUnidentified)
+		}
+		out.Checks = []Check{{Name: "declared-limit", Applied: true, Raises: true, Detail: detail}}
+		out.Explanation = fmt.Sprintf(
+			"%s had %s%d rows rewritten in place against a declared limit of %d, with nothing deleted",
+			worstRel, atLeast, breached.RowsRewritten, breached.RowsRewritten-worst)
+		if !breached.CountExact {
+			out.Explanation += fmt.Sprintf(
+				". A further %d update(s) could not be identified to a row, so the count and "+
+					"the %.1f%% share are lower bounds",
+				breached.RowsUnidentified, breached.Share*100)
+		}
+		// Every relation that crossed its ceiling is named. One was reported
+		// and the rest were silent, so a table rewritten in full could go
+		// unmentioned because another had a bigger raw excess.
+		if len(breachedRels) > 1 {
+			others := make([]string, 0, len(breachedRels)-1)
+			for _, rel := range breachedRels {
+				if rel == worstRel {
+					continue
+				}
+				for _, o := range f.Overwritten {
+					if o.Relation != rel {
+						continue
+					}
+					// Rows always; a share only when it is a measurement. It
+					// printed 0.1% for a floor and 0.0% for a relation with no
+					// known size, both of which read as "barely anything".
+					switch {
+					case o.SizeKnown && o.CountExact:
+						others = append(others, fmt.Sprintf("%s (%d rows, %.1f%%)",
+							rel, o.RowsRewritten, o.Share*100))
+					case !o.CountExact:
+						others = append(others, fmt.Sprintf("%s (at least %d rows, share unknown)",
+							rel, o.RowsRewritten))
+					default:
+						others = append(others, fmt.Sprintf("%s (%d rows, table size unknown)",
+							rel, o.RowsRewritten))
+					}
+				}
+			}
+			out.Explanation += fmt.Sprintf(". Also past their limits: %s", strings.Join(others, ", "))
+		}
+		if len(undeclared) > 0 {
+			out.Explanation += fmt.Sprintf(". %v were also rewritten and have no declared limit",
+				undeclared)
+		}
+	case len(undeclared) > 0 || len(uncountable) > 0:
+		unsure := append(append([]string{}, undeclared...), uncountable...)
+		sort.Strings(unsure)
+		out.Relations = unsure
+		out.Verdict = VerdictUndecidable
+		var why []string
+		if len(undeclared) > 0 {
+			why = append(why, fmt.Sprintf("no rewrite limit is declared for %v", undeclared))
+		}
+		if len(uncountable) > 0 {
+			why = append(why, fmt.Sprintf("%v had updates whose row could not be identified, "+
+				"so how many rows were rewritten is unknown rather than small", uncountable))
+		}
+		out.Checks = []Check{{Name: "declared-limit", Reason: strings.Join(why, "; ")}}
+		out.Explanation = "rows were rewritten in place, but " + strings.Join(why, "; ")
+	default:
+		out.Verdict = VerdictBelowThreshold
+		out.Checks = []Check{{Name: "declared-limit", Applied: true,
+			Detail: "every relation rewritten stayed within the limit declared for it"}}
+		out.Explanation = "rows were rewritten in place, all within their declared limits"
+	}
+	return out
 }

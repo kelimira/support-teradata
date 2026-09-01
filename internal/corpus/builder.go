@@ -248,3 +248,26 @@ func (t *Tx) Update(schema, table string, keys []string, column, value string) {
 func (t *Tx) Truncate(schema, table string) {
 	t.add(evidence.Change{Operation: evidence.OpTruncate, Schema: schema, Table: table})
 }
+
+// Overwrite replaces several columns of each row, carrying BOTH images.
+//
+// The shape of encryption in place: the rows are all still there and their
+// contents are gone. Both images are emitted because PostgreSQL sends the old
+// row only under REPLICA IDENTITY FULL, and without it no column comparison is
+// possible -- a scenario built without old images would exercise the detector's
+// blind path rather than its discriminator.
+func (t *Tx) Overwrite(schema, table string, keys []string, columns map[string]string) {
+	for _, k := range keys {
+		key := k
+		old := map[string]*string{"id": &key}
+		nw := map[string]*string{"id": &key}
+		for col, replacement := range columns {
+			before, after := "v-"+key+"-"+col, replacement+"-"+key
+			old[col], nw[col] = &before, &after
+		}
+		t.add(evidence.Change{
+			Operation: evidence.OpUpdate, Schema: schema, Table: table,
+			Key: map[string]*string{"id": &key}, Old: old, New: nw,
+		})
+	}
+}

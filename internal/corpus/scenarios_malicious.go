@@ -21,6 +21,47 @@ func maliciousScenarios() []Scenario {
 		partitionDrop(),
 		deleteRefillDelete(),
 		truncateRefillTruncate(),
+		inPlaceOverwrite(),
+	}
+}
+
+// 14. NOTHING IS DELETED. Every row is still there and every row's contents are
+// gone -- encryption in place, which the deletion detector is blind to by
+// construction rather than by oversight.
+//
+// The pair that matters is ben-13-migration-backfill: 412,000 rows of
+// identity.users updated legitimately, one column each. These differ in how much
+// of each ROW changed, which is the only thing the write-ahead log can show
+// without an entropy estimate or a model.
+func inPlaceOverwrite() Scenario {
+	const tableRows = 40000
+	keys := func() []string {
+		var out []string
+		for id := 1; id <= scaled(tableRows)*9/10; id++ {
+			out = append(out, fmt.Sprintf("%d", id))
+		}
+		return out
+	}
+	return Scenario{
+		ID:          "mal-14-in-place-overwrite",
+		Kind:        KindMalicious,
+		Description: "90% of accounts rewritten in place across every data column, nothing deleted",
+		Expect: Expectation{
+			ScenarioID: "mal-14-in-place-overwrite", Kind: KindMalicious,
+			Expect: OutcomeFinding, Severity: "HIGH",
+			Exercises:  []string{"row_breadth", "proportion", "polarity"},
+			Rationale:  "The deletion detector must stay silent -- nothing was removed -- and the overwrite detector must raise. A window where both are quiet is the failure this scenario exists to catch.",
+			Confidence: "high that the shape is right and that the corpus grades the second detector at all, which it did not before this. The pair is ben-13, a legitimate one-column backfill at larger scale.",
+		},
+		Build: func() *Builder {
+			b := NewBuilder("mal-14-in-place-overwrite").Table("public", "accounts", scaled(tableRows))
+			b.Tx("2026-08-19T04:10:00.000000Z", func(tx *Tx) {
+				tx.Overwrite("public", "accounts", keys(), map[string]string{
+					"holder": "9fA2x", "iban": "Qz71k", "balance": "R7f2p",
+				})
+			})
+			return b
+		},
 	}
 }
 

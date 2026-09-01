@@ -16,7 +16,7 @@ work rather than in whichever backup happened to run last.
 
 
 > **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 21 packages,
-> 26 corpus scenarios and 8 commands exist, and the connector streams from a live
+> 27 corpus scenarios and 8 commands exist, and the connector streams from a live
 > PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,
 > and a slot-retention valve that fires: the first two hold — against a ledger
 > that now survives the process, which is what they were previously being

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -190,21 +191,45 @@ func (s *server) listSignals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) ingest(w http.ResponseWriter, r *http.Request) {
-	var f finding
-	if err := json.NewDecoder(r.Body).Decode(&f); err != nil {
-		http.Error(w, "not a finding: "+err.Error(), http.StatusBadRequest)
+	// A LOOP, because quell now emits one document per DETECTOR.
+	//
+	// Decode reads a single value and stops, which silently dropped everything
+	// after the first -- so a window with an in-place rewrite beside a deletion
+	// showed one incident on the board and looked like the second detector had
+	// found nothing.
+	dec := json.NewDecoder(r.Body)
+	var accepted []finding
+	for {
+		var f finding
+		err := dec.Decode(&f)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			http.Error(w, "not a finding: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		accepted = append(accepted, f)
+	}
+	if len(accepted) == 0 {
+		http.Error(w, "no finding in the body", http.StatusBadRequest)
 		return
 	}
-	inc, sigs := convert(f)
 
-	s.mu.Lock()
-	if _, seen := s.byID[inc.ID]; !seen {
-		s.order = append(s.order, inc.ID)
+	var inc *incident
+	var n int
+	for _, f := range accepted {
+		i, sigs := convert(f)
+		inc = i
+		s.mu.Lock()
+		if _, seen := s.byID[i.ID]; !seen {
+			s.order = append(s.order, i.ID)
+		}
+		s.byID[i.ID] = i
+		s.signals[i.ID] = sigs
+		n = len(s.order)
+		s.mu.Unlock()
 	}
-	s.byID[inc.ID] = inc
-	s.signals[inc.ID] = sigs
-	n := len(s.order)
-	s.mu.Unlock()
 
 	log.Printf("ingested %s  %s  (%d incident(s) held)", inc.ID, inc.Severity, n)
 	writeJSON(w, map[string]string{"id": inc.ID})

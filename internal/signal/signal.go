@@ -20,8 +20,15 @@ import (
 	"github.com/kelimira/quell/internal/rules"
 )
 
-// DetectorID names the detector a signal came from. Quell ships one.
-const DetectorID = "quell.bulk_deletion"
+// DetectorID named the detector a signal came from, as a constant, while Quell
+// shipped one detector.
+//
+// That made "detectors are independent" a claim nothing could check: every
+// signal named the same origin whatever produced it, so the platform had no way
+// to correlate two detectors on one relation because it never saw two. The id
+// now travels on the finding. Kept as the deletion detector's name so existing
+// consumers keep resolving.
+const DetectorID = rules.DetectorBulkDeletion
 
 // Signal is one detector's weighted observation about one correlation key.
 //
@@ -88,8 +95,16 @@ func FromFinding(f rules.Finding) (Signal, bool) {
 	if !ok {
 		return Signal{}, false
 	}
+	// From the finding, not from a constant. A signal that names its producer
+	// only because there is one producer is not evidence that there could be
+	// two -- and correlating two detectors on one relation is the whole reason
+	// the platform wants this field.
+	detector := f.Detector
+	if detector == "" {
+		detector = DetectorID
+	}
 	s := Signal{
-		DetectorID:     DetectorID,
+		DetectorID:     detector,
 		Severity:       sev,
 		Confidence:     confidence(f),
 		CorrelationKey: correlationKey(f),
@@ -134,6 +149,11 @@ func confidence(f rules.Finding) float64 {
 	if !f.ProportionKnown {
 		return 0
 	}
+	// No detector-type shortcut. It returned 1 for every overwrite finding,
+	// which overstated a window where one relation was confirmed and another
+	// was unreadable. The overwrite detector carries real coverage now -- how
+	// much of what it judged it could decide -- so the generic path is right
+	// for both.
 	return f.ProportionCoverage
 }
 

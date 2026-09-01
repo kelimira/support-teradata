@@ -642,3 +642,79 @@ func windowsByIdle(envs []evidence.Envelope, idle time.Duration) [][]evidence.En
 	}
 	return append(out, cur)
 }
+
+// THE OVERWRITE DETECTOR, AGAINST THE LABELLED CORPUS.
+//
+// TestAgainstTheCorpus grades the deletion detector only, so the 8/11 result
+// says nothing about this one -- a second detector could regress to firing on
+// every benign scenario and that gate would stay green. This runs it over the
+// same labelled set.
+//
+// The bar is the benign half, as it is for deletion: a false positive pages
+// someone for ordinary work. ben-13-migration-backfill is the case that matters,
+// 412,000 rows of identity.users updated legitimately, and it is why the
+// discriminator exists at all.
+func TestTheOverwriteDetectorAgainstTheCorpus(t *testing.T) {
+	sets := load(t)
+	kind := map[string]corpus.Kind{}
+	for _, s := range corpus.All() {
+		kind[s.ID] = s.Kind
+	}
+
+	// THE CUSTOMER'S CEILINGS, because the detector reaches no verdict without
+	// them by design: from this stream a legitimate migration and an attack of
+	// the same size are the same evidence.
+	//
+	// Chosen as a customer would: identity.users carries a nightly backfill that
+	// touches the whole table, so its ceiling is above that; public.accounts is
+	// a table nobody bulk-rewrites, so its ceiling is low. A gate that set both
+	// low would grade the ceiling rather than the detector.
+	cfg := rules.DefaultConfig()
+	cfg.RewriteLimits = map[string]int{
+		"identity.users":  10000, // ben-13 rewrites 4,120 legitimately
+		"public.accounts": 100,   // mal-14 rewrites 360
+	}
+
+	var benignFindings, maliciousCaught, maliciousMissed []string
+	judged := 0
+	for id, f := range sets {
+		if len(f.Overwritten) == 0 {
+			continue
+		}
+		judged++
+		got := rules.EvaluateOverwrite(f, cfg)
+		switch {
+		case kind[id] == corpus.KindBenign && got.Verdict == rules.VerdictFinding:
+			benignFindings = append(benignFindings, id+": "+got.Explanation)
+		case kind[id] == corpus.KindMalicious && got.Verdict == rules.VerdictFinding:
+			maliciousCaught = append(maliciousCaught, id)
+		case kind[id] == corpus.KindMalicious:
+			maliciousMissed = append(maliciousMissed, id+" ("+string(got.Verdict)+")")
+		}
+	}
+
+	if judged == 0 {
+		t.Fatal("no corpus scenario contains an UPDATE, so this gate grades nothing")
+	}
+	// A TRUE-POSITIVE FLOOR, because "no benign findings" is satisfied by a
+	// detector that never fires. The gate graded one benign scenario and
+	// nothing else, so a regression to permanent silence would have passed it.
+	if len(maliciousCaught) == 0 {
+		t.Errorf("the overwrite detector caught no malicious scenario; it graded %d scenario(s) "+
+			"and missed %v. A gate that only forbids false positives is satisfied by a "+
+			"detector that has stopped working", judged, maliciousMissed)
+	}
+	if len(benignFindings) > 0 {
+		t.Errorf("the overwrite detector fires on benign scenarios: %v", benignFindings)
+	}
+	// The deletion detector must stay QUIET on a window that deleted nothing.
+	// Both detectors silent, or both loud, are the two ways this pair fails.
+	for _, id := range maliciousCaught {
+		if d := rules.Evaluate(sets[id], rules.DefaultConfig()); d.Verdict == rules.VerdictFinding {
+			t.Errorf("%s deletes nothing, yet the deletion detector reports a finding: %s",
+				id, d.Explanation)
+		}
+	}
+	t.Logf("overwrite detector graded %d scenario(s) with updates against declared ceilings: "+
+		"caught %v, %d benign findings", judged, maliciousCaught, len(benignFindings))
+}

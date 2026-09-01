@@ -339,7 +339,7 @@ coverage.
 
 | Milestone | Contents | Exit gate | Needs a database? |
 |---|---|---|---|
-| **M1 — Contract and harness** | Envelope, ledger schema, replay harness, the fixture corpus (26 scenarios: 13 benign, 13 malicious) | Replay is byte-stable; duplicate delivery yields one logical record | **No** |
+| **M1 — Contract and harness** | Envelope, ledger schema, replay harness, the fixture corpus (27 scenarios: 13 benign, 14 malicious) | Replay is byte-stable; duplicate delivery yields one logical record | **No** |
 | **M2 — Discrimination** | Features, rule set, the five discriminators | Corpus results table: findings on every malicious scenario, none on the benign set, boundary error within one transaction | **No** |
 | **M3 — Live ingest** | Real `pgoutput` decoder, durable acknowledgement, enrichment, health | Fault matrix passes; no loss or logical duplication; slot-retention valve fires | **Yes** |
 | **M4 — Recovery brief** | Backup metadata correlation, candidate recovery point | Fixture with backup metadata selects the expected pre-boundary candidate | Yes |

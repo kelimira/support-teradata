@@ -64,10 +64,14 @@ type Set struct {
 	// statement about half the relations.
 	ProportionCoverage float64 `json:"proportion_coverage"`
 
-	Deletes   int `json:"deletes"`
-	Inserts   int `json:"inserts"`
-	Updates   int `json:"updates"`
-	Truncates int `json:"truncates"`
+	Deletes int `json:"deletes"`
+	Inserts int `json:"inserts"`
+	Updates int `json:"updates"`
+
+	// Overwritten is the second detector's per-relation evidence. Empty is a
+	// real answer: this window rewrote nothing.
+	Overwritten []RelationOverwrite `json:"overwritten,omitempty"`
+	Truncates   int                 `json:"truncates"`
 
 	// DestructiveShare is deletes and truncates over all changes. A migration
 	// backfill is entirely updates, and a feature that sums all operations
@@ -225,6 +229,66 @@ type Set struct {
 }
 
 // RelationDestruction is what happened to one relation.
+// RelationOverwrite is what one window REWROTE in one relation.
+//
+// The second detector's evidence, and a different question from
+// RelationDestruction. Encryption in place deletes nothing: every row is still
+// there and every row's contents are gone, so a detector counting removals sees
+// an idle database.
+//
+// DELIBERATELY THIN, and it did not start that way. An earlier version compared
+// old and new column values to tell a migration from a rewrite. Four review
+// rounds found sixteen defects and nearly all were in that machinery, because
+// the fact it rested on is usually absent: PostgreSQL sends an old row image
+// only under REPLICA IDENTITY FULL. Every layer built around that missing fact
+// produced the next round's bugs.
+//
+// So this asks what the deletion detector asks, and the customer's declared
+// ceiling answers it. What is lost is separating a migration from an attack
+// WITHOUT configuration, which was never reliably possible from this stream.
+type RelationOverwrite struct {
+	Relation string `json:"relation"`
+
+	// RowsRewritten counts DISTINCT ROW IDENTITIES updated, not update events.
+	//
+	// Counting events reported one row updated nine hundred times as nine
+	// hundred rows -- 90% of a thousand-row table, a HIGH finding on the most
+	// ordinary thing an OLTP database does. A row rewritten twice is one row.
+	//
+	// It is a FLOOR when RowsUnidentified is non-zero: what could be counted.
+	RowsRewritten int `json:"rows_rewritten"`
+
+	// RowsUnidentified counts updates whose row could not be identified.
+	//
+	// Not folded into RowsRewritten, because an unidentifiable update is not a
+	// distinct row -- it is a row we cannot name, and the same row hit nine
+	// hundred times is indistinguishable from nine hundred rows. Counting them
+	// as rows put the hot-row defect straight back on any table without a
+	// usable key, which is precisely the table most likely to be running
+	// REPLICA IDENTITY FULL or NOTHING.
+	RowsUnidentified int `json:"rows_unidentified"`
+
+	// TableSize and SizeKnown carry the same three-state discipline as the
+	// deletion path: absent is not zero.
+	TableSize int  `json:"table_size,omitempty"`
+	SizeKnown bool `json:"size_known"`
+
+	// CountExact says every update in this relation could be identified, so
+	// RowsRewritten and Share are measurements rather than lower bounds.
+	//
+	// Published because the derived numbers are indistinguishable without it. A
+	// thousand-row table rewritten whole, with one usable key among the
+	// updates, produced "1 rows rewritten" and a share of 0.001 -- 0.1% for a
+	// table that lost all of it. RowsUnidentified was in the evidence and every
+	// number computed from it ignored it.
+	CountExact bool `json:"count_exact"`
+
+	// Share is RowsRewritten over TableSize, zero when SizeKnown is false. A
+	// LOWER BOUND when CountExact is false. Reported as evidence; the declared
+	// limit is what decides.
+	Share float64 `json:"share"`
+}
+
 type RelationDestruction struct {
 	Relation string `json:"relation"`
 
@@ -355,6 +419,12 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	// SUPPRESSED as a reload. Not one deleted key came back. An attacker
 	// deleting during business hours got suppression for free, from traffic
 	// they neither controlled nor needed to generate.
+	// The second detector's accumulators. Per relation: how many UPDATEs, how
+	// many of them changed a value, which columns changed at all, and the most
+	// columns changed in one row.
+	rewrittenKeys := map[string]map[string]struct{}{}
+	unidentifiedRewrites := map[string]int{}
+
 	deletedKeys := map[string]map[string]struct{}{}
 	refilledKeys := map[string]map[string]struct{}{}
 
@@ -490,6 +560,23 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 				}
 			case evidence.OpUpdate:
 				s.Updates++
+				// By identity, so a hot row updated repeatedly is one row.
+				//
+				// KeyIsWholeRow DISQUALIFIES the key. Under REPLICA IDENTITY
+				// FULL the "key" is every column, so it CHANGES when the row
+				// changes -- one row updated nine hundred times presents nine
+				// hundred different identities and the hot-row defect returns
+				// wearing a key. The field exists to say the key is not a key.
+				if id, ok := identify(c.Key); ok && !c.KeyIsWholeRow {
+					if rewrittenKeys[rel] == nil {
+						rewrittenKeys[rel] = map[string]struct{}{}
+					}
+					rewrittenKeys[rel][id] = struct{}{}
+				} else {
+					// Cannot be named, so not counted as a row. See
+					// RowsUnidentified.
+					unidentifiedRewrites[rel]++
+				}
 			case evidence.OpTruncate:
 				s.Truncates++
 				destructiveHere++
@@ -633,6 +720,7 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		}
 		s.Destroyed = append(s.Destroyed, d)
 	}
+	s.Overwritten = overwrites(rewrittenKeys, unidentifiedRewrites, tables)
 	s.Proportion, s.ProportionKnown, s.ProportionCoverage = proportion(deletedPerRelation, truncatedPerRelation, tables)
 	s.KeyShapeRelation, s.PrefixExtent, s.KeyDensity, s.KeyShapeKnown, s.KeyShapeCoverage = aggregateKeyShape(s.Destroyed)
 
@@ -1059,4 +1147,38 @@ func medianGap(envelopes []evidence.Envelope) float64 {
 // a float printed twice is the same string twice.
 func round(f float64) float64 {
 	return float64(int64(f*1000+0.5)) / 1000
+}
+
+// overwrites assembles the per-relation overwrite records, sorted so a finding
+// built from them is byte-stable across runs.
+func overwrites(keys map[string]map[string]struct{}, unidentified map[string]int,
+	tables map[string]int) []RelationOverwrite {
+	rels := map[string]struct{}{}
+	for rel := range keys {
+		rels[rel] = struct{}{}
+	}
+	for rel := range unidentified {
+		rels[rel] = struct{}{}
+	}
+	if len(rels) == 0 {
+		return nil
+	}
+	out := make([]RelationOverwrite, 0, len(rels))
+	for rel := range rels {
+		o := RelationOverwrite{Relation: rel,
+			RowsRewritten:    len(keys[rel]),
+			RowsUnidentified: unidentified[rel],
+		}
+		o.CountExact = o.RowsUnidentified == 0
+		if size, ok := tables[rel]; ok && size > 0 {
+			o.TableSize, o.SizeKnown = size, true
+			o.Share = round(float64(o.RowsRewritten) / float64(size))
+			if o.Share > 1 {
+				o.Share = 1
+			}
+		}
+		out = append(out, o)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Relation < out[j].Relation })
+	return out
 }

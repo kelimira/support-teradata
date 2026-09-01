@@ -18,6 +18,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/kelimira/quell/internal/bus"
@@ -53,6 +55,10 @@ func main() {
 	// the resulting error asked for an option no flag exposed. A refusal to read
 	// evidence that was successfully captured is a coverage gap wearing a parse
 	// error, so the ceiling has to be reachable from here.
+	rewriteLimitsPath := flag.String("rewrite-limits", "",
+		`JSON {"schema.table": maxRows} — the most rows of each table expected to be REWRITTEN `+
+			`in one window. Separate from -limits, because "deleted" and "rewritten" are two `+
+			`different sentences about one table`)
 	maxTxBytes := flag.Int("max-transaction-bytes", evidence.DefaultMaxLineBytes,
 		"largest single captured transaction that will be read")
 	flag.Parse()
@@ -91,33 +97,85 @@ func main() {
 			snapshot(sizes, 1), snapshot(readSizes(*afterPath), 2), removedPerRelation(envelopes, sizes)))
 	}
 
-	finding := rules.EvaluateWithEnrichment(f, collapses,
-		rules.Config{ProportionThreshold: *threshold, SizesAreCounts: *counted, Limits: readLimits(*limitsPath)}).
+	cfg := rules.Config{
+		ProportionThreshold: *threshold,
+		SizesAreCounts:      *counted,
+		Limits:              readLimits(*limitsPath),
+		RewriteLimits:       readLimits(*rewriteLimitsPath),
+	}
+
+	finding := rules.EvaluateWithEnrichment(f, collapses, cfg).
+		WithObserved(envelopes).
+		WithIdentity(*source)
+
+	// EVERY DETECTOR RUNS ON EVERY WINDOW.
+	//
+	// Both ask a different question about the same evidence -- what left, and
+	// what was rewritten in place -- and encryption in place deletes nothing, so
+	// the deletion detector is blind to it by construction. Running only the
+	// first meant a window containing nothing but in-place encryption produced
+	// "no destruction", which is the failure a second detector exists to fix.
+	overwrite := rules.EvaluateOverwrite(f, cfg).
 		WithObserved(envelopes).
 		WithIdentity(*source)
 
 	if *signalPath != "" {
 		emitSignal(finding, *signalPath)
+		// A second detector is a second signal, written beside the first rather
+		// than instead of it: one file per detector, because a consumer polling
+		// a path must not have two detectors overwrite each other.
+		//
+		// UNCONDITIONALLY, because emitSignal is also what CLEARS a stale
+		// artifact. Calling it only when this detector had something to say
+		// left the previous run's overwrite alert standing on a quiet run --
+		// the same defect already fixed for the first detector, reintroduced
+		// for the second by making the call conditional.
+		emitSignal(overwrite, overwriteSignalPath(*signalPath))
 	}
 
 	if *asJSON {
+		// NDJSON: one compact document per line, one per detector.
+		//
+		// Two indented documents concatenated is not JSON, and that is what two
+		// detectors produced. NDJSON is valid, is already this repository's
+		// format for evidence, and stays readable by a consumer that decodes a
+		// single value -- json.Decoder reads the first and stops, which is what
+		// the dashboard did before there was a second detector.
 		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
 		if err := enc.Encode(finding); err != nil {
 			fail("%v", err)
 		}
+		if overwrite.Verdict != rules.VerdictNoDestruction {
+			if err := enc.Encode(overwrite); err != nil {
+				fail("%v", err)
+			}
+		}
 	} else {
 		fmt.Print(rules.Report(finding))
+		// Printed only when it has something to say. A detector that reports
+		// "nothing rewritten" on every window trains a reader to skip the
+		// section it will one day need to read.
+		if overwrite.Verdict != rules.VerdictNoDestruction {
+			fmt.Print("\n" + rules.Report(overwrite))
+		}
 	}
 
 	// Exit status carries the verdict, so a CI job or a cron can act on it
 	// without parsing. Deliberately NOT "nonzero means error": an undecidable
 	// verdict and a crash are different things and must not share a code.
+	// BOTH detectors decide the status, because a cron reads one number.
+	//
+	// It read only the deletion verdict, so a window containing nothing but
+	// in-place encryption exited 0 -- "nothing to look at" -- while printing a
+	// HIGH finding. A second detector that cannot move the exit status is a
+	// second detector the automation cannot see.
 	switch {
-	case finding.Verdict == rules.VerdictFinding:
+	case finding.Verdict == rules.VerdictFinding,
+		overwrite.Verdict == rules.VerdictFinding:
 		os.Exit(2)
 	case finding.Verdict == rules.VerdictObservationWithGap,
 		finding.Verdict == rules.VerdictUndecidable,
+		overwrite.Verdict == rules.VerdictUndecidable,
 		// A gap is worth a human's attention WHATEVER the destruction verdict.
 		// Exiting 0 on a window whose tables lost thousands of rows to something
 		// the stream could not witness tells a cron there is nothing to look at.
@@ -379,4 +437,14 @@ func throughTheLedger(path string, envelopes []evidence.Envelope) ([]evidence.En
 
 	fmt.Fprintf(os.Stderr, "ledger: %d transaction(s) on the record at %s\n", led.Len(), path)
 	return out, nil
+}
+
+// overwriteSignalPath puts the second detector's signal beside the first.
+//
+// "signal.json" becomes "signal.overwrite.json". A single path shared by two
+// detectors would have the last one written win, which is a silent loss of
+// whichever finding came first.
+func overwriteSignalPath(path string) string {
+	ext := filepath.Ext(path)
+	return strings.TrimSuffix(path, ext) + ".overwrite" + ext
 }

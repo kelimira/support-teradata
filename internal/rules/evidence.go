@@ -56,11 +56,50 @@ const maxInlineEvidence = 200
 // position would make a shuffled replay report a different span. This package's
 // features already sort for the same reason.
 func Observe(envelopes []evidence.Envelope) Observed {
+	return observe(envelopes, destroys)
+}
+
+// ObserveRewrites is Observe for the overwrite detector.
+//
+// A separate predicate rather than a wider destroys(), because the deletion
+// detector's Observed reports where DESTRUCTION was seen and folding rewrites
+// into that would move first/last for every existing finding. Two detectors ask
+// two questions about one window and each is entitled to its own answer about
+// when its own evidence appeared.
+func ObserveRewrites(envelopes []evidence.Envelope) Observed {
+	return observe(envelopes, rewrites)
+}
+
+// ObserveRewritesOf is ObserveRewrites narrowed to named relations, so the span
+// a finding reports is the span of the evidence that produced it.
+func ObserveRewritesOf(envelopes []evidence.Envelope, relations []string) Observed {
+	if len(relations) == 0 {
+		return observe(envelopes, rewrites)
+	}
+	want := make(map[string]struct{}, len(relations))
+	for _, r := range relations {
+		want[r] = struct{}{}
+	}
+	return observe(envelopes, func(e evidence.Envelope) bool {
+		for _, c := range e.Changes {
+			if c.Operation != evidence.OpUpdate {
+				continue
+			}
+			if _, ok := want[c.Schema+"."+c.Table]; !ok {
+				continue
+			}
+			return true
+		}
+		return false
+	})
+}
+
+func observe(envelopes []evidence.Envelope, interesting func(evidence.Envelope) bool) Observed {
 	var out Observed
 
 	ordered := evidence.SortedByCommit(envelopes)
 	for _, e := range ordered {
-		if !destroys(e) {
+		if !interesting(e) {
 			continue
 		}
 		out.Transactions++
@@ -83,6 +122,15 @@ func Observe(envelopes []evidence.Envelope) Observed {
 func destroys(e evidence.Envelope) bool {
 	for _, c := range e.Changes {
 		if c.Operation == evidence.OpDelete || c.Operation == evidence.OpTruncate {
+			return true
+		}
+	}
+	return false
+}
+
+func rewrites(e evidence.Envelope) bool {
+	for _, c := range e.Changes {
+		if c.Operation == evidence.OpUpdate {
 			return true
 		}
 	}

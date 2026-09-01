@@ -59,13 +59,13 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/replication` | 588 | 1880 | The only package that opens a socket |
 | `internal/ledger` | 755 | 601 | Durable record of accepted evidence; file and memory implementations share one conformance suite |
 | `internal/pipeline` | 174 | 1156 | Joins source to ledger and decides when a source may acknowledge. 174 lines, 1156 of tests — that ratio is the point |
-| `internal/features` | 1242 | 1514 | What a window of transactions did. No thresholds, no verdicts |
+| `internal/features` | 1364 | 1514 | What a window of transactions did. No thresholds, no verdicts |
 | `internal/enrich` | 229 | 291 | Table sizes, so a row count has a denominator |
-| `internal/rules` | 1085 | 1980 | Features to a finding, or to a recorded reason for not producing one |
-| `internal/signal` | 148 | 173 | The seam to Elastio's platform |
+| `internal/rules` | 1459 | 2621 | Features to a finding, or to a recorded reason for not producing one |
+| `internal/signal` | 168 | 173 | The seam to Elastio's platform |
 | `internal/retention` | 491 | 1250 | What a replication slot is costing the database |
 | `internal/supervisor` | 280 | 711 | Keeps a source running across ordinary database failures |
-| `internal/corpus` | 2740 | 1902 | 26 labelled scenarios, benign and malicious together |
+| `internal/corpus` | 2804 | 1902 | 27 labelled scenarios, benign and malicious together |
 | `internal/replay` | 192 | 328 | Deterministic replay; a `Result` contains no wall-clock value |
 | `internal/boundary` | 322 | 332 | Measures how well an estimator locates where an attack began |
 | `internal/declared` | 250 | 269 | Job matching by description. **Zero production importers** — see §6 |
@@ -73,7 +73,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/source` | 73 | 0 | The interface a source satisfies, and nothing else. Its two implementations are nested packages with their own tests |
 | `internal/capture` | 905 | 1088 | A measurement instrument, not the connector: reads `test_decoding` text |
 
-136 Go files, 530 test functions, 26 corpus scenarios, 8 commands. Every figure in this section is recomputed by
+137 Go files, 557 test functions, 27 corpus scenarios, 8 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -299,8 +299,8 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 26 scenarios, 530 test functions,
-136 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
+people act on. The figures here: 20 captures, 27 scenarios, 557 test functions,
+137 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
 A mutation that fails to compile does not count.

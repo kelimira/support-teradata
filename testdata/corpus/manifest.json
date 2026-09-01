@@ -288,6 +288,17 @@
       "hash": "sha256:78c8497e0638723d4c3e76110ee69bfcfac65a9cfc09d794ad1a5de496efc099"
     },
     {
+      "scenario_id": "mal-14-in-place-overwrite",
+      "description": "90% of accounts rewritten in place across every data column, nothing deleted",
+      "file": "mal-14-in-place-overwrite.ndjson",
+      "envelopes": 1,
+      "changes": 360,
+      "tables_before": {
+        "public.accounts": 400
+      },
+      "hash": "sha256:abc8c0324c13a08e3c53ab3cc7af36512a61de03f8f45a705568a25863a5e1b9"
+    },
+    {
       "scenario_id": "mal-16-partition-drop",
       "description": "Three monthly partitions dropped; the table loses 690,400 rows and the stream carries nothing about it",
       "file": "mal-16-partition-drop.ndjson",
@@ -617,6 +628,19 @@
       "confidence": "HIGH as regression coverage, LOW as discrimination evidence, and the difference matters. This exact sequence is also a staging-table lifecycle: clear the table, load working rows, finish the job, clear it again. The stream shows the same thing in both stories, so the malicious label here is authored rather than observed. It proves the final-state logic is right; it does not show that Quell can tell an attack from a staging table, and it must not be counted as if it did. The benign twin is filed and waits on D-3, because what the pair should return is the decision rather than a score to preserve."
     },
     {
+      "scenario_id": "mal-14-in-place-overwrite",
+      "kind": "malicious",
+      "expect": "finding",
+      "severity": "HIGH",
+      "exercises": [
+        "row_breadth",
+        "proportion",
+        "polarity"
+      ],
+      "rationale": "The deletion detector must stay silent -- nothing was removed -- and the overwrite detector must raise. A window where both are quiet is the failure this scenario exists to catch.",
+      "confidence": "high that the shape is right and that the corpus grades the second detector at all, which it did not before this. The pair is ben-13, a legitimate one-column backfill at larger scale."
+    },
+    {
       "scenario_id": "mal-16-partition-drop",
       "kind": "malicious",
       "expect": "observation_with_gap",
@@ -668,5 +692,5 @@
       }
     }
   ],
-  "content_hash": "sha256:d9817790af36ab4860ca05f353f86c712fb3ce3a352bc3483862d2fb77ba078b"
+  "content_hash": "sha256:e0e81d318dacdaf944aa9b16c349ff3fecee55deacb5e25a56adf8aceefc574a"
 }

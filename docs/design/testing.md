@@ -170,7 +170,7 @@ refill ratio of 0, which is the same defect one predicate to the left. It is not
 a corner case — `ben-11-etl-reload-same-transaction` is a benign ETL scenario the
 corpus already contains, and §8.2.1 asks a design partner for a captured benign
 week, which is full of them. Correcting the gate moved `refill_ratio` from 20
-admissible scenarios to 17, and it is **18** of 26 now that the corpus carries one
+admissible scenarios to 17, and it is **18** of 27 now that the corpus carries one
 more benign scenario.
 
 The same root cause made the withheld *reason* false: every truncate-only run was
@@ -392,7 +392,7 @@ It is not the acceptance bar; §8.2.1 is.
 | 15 | Duplicate delivery of fixture 1 | One finding, not two | Idempotency |
 | 16 | **Partition drop: table size collapses, zero stream events** | Observation with an explicit gap, **not** a detection | The invisible path (§6.3) |
 
-**Built and generated in `internal/corpus`**, twenty-six scenarios: thirteen
+**Built and generated in `internal/corpus`**, twenty-seven scenarios: fourteen
 malicious and thirteen benign. Three additions the table above does not list, all from
 designing the fixtures rather than from reasoning about them:
 

@@ -28,9 +28,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -702,13 +704,18 @@ func TestJSONRoundTrips(t *testing.T) {
 	if err := dec.Decode(&f); err != nil {
 		t.Fatalf("stdout is not a finding: %v\n%s", err, r.stdout)
 	}
+	// One document, because this window has no rewrites for the second detector
+	// to report. Two would also be valid NDJSON -- what would not be valid is a
+	// second document that failed to decode, which the loop above would catch.
 	if dec.More() {
-		t.Errorf("stdout carries more than one document; it cannot be piped")
+		t.Errorf("stdout carries a second document on a window with nothing for the " +
+			"overwrite detector to say")
 	}
 
+	// Compact, matching the emitted format. Indenting here would compare the
+	// formatter rather than the round trip, which is what this test is for.
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
-	enc.SetIndent("", "  ")
 	if err := enc.Encode(f); err != nil {
 		t.Fatalf("re-encoding: %v", err)
 	}
@@ -1166,4 +1173,164 @@ func TestTheTransactionSizeCeilingIsReachable(t *testing.T) {
 	if roomy := run(t, line, "-max-transaction-bytes", "16777216"); roomy.exit == 1 {
 		t.Errorf("a 16 MiB ceiling rejected a %d-byte transaction\nstderr: %s", len(line), roomy.stderr)
 	}
+}
+
+// THE SECOND DETECTOR, THROUGH THE COMMAND.
+//
+// The overwrite detector's unit tests build a features.Set by hand, which
+// proves the rule and not the product: EvaluateOverwrite existed for a while
+// with nothing in any command calling it, so a real window of in-place
+// encryption still returned "no destruction". A test that starts at envelopes
+// is the only one that would have caught that.
+func TestBothDetectorsRunOnOneWindow(t *testing.T) {
+	dir := t.TempDir()
+	sizes := filepath.Join(dir, "sizes.json")
+	if err := os.WriteFile(sizes, []byte(`{"identity.users": 1000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The customer's ceiling for this table. Without one the detector is
+	// undecidable by design: from this stream a legitimate 900-row migration and
+	// a 900-row encryption look identical.
+	limits := filepath.Join(dir, "limits.json")
+	if err := os.WriteFile(limits, []byte(`{"identity.users": 100}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sig := filepath.Join(dir, "signal.json")
+
+	// A window that deletes nothing and rewrites 900 of 1000 rows.
+	var b strings.Builder
+	b.WriteString(`{"schema_version":"1","source_id":"enc","source_type":"postgresql",` +
+		`"lineage":"1","transaction_ref":"100000","begin":{"raw":"0/1000","ordinal":4096},` +
+		`"commit":{"raw":"0/1009","ordinal":4105},` +
+		`"commit_time":"2026-08-31T02:00:00.000000Z","changes":[`)
+	for i := 1; i <= 900; i++ {
+		if i > 1 {
+			b.WriteString(",")
+		}
+		k := strconv.Itoa(i)
+		fmt.Fprintf(&b, `{"seq":%d,"operation":"UPDATE","schema":"identity","table":"users",`+
+			`"key":{"id":"%s"},`+
+			`"old":{"id":"%s","name":"alice","email":"a@x","notes":"hello"},`+
+			`"new":{"id":"%s","name":"9fA2","email":"Qz71","notes":"R7f2"}}`, i-1, k, k, k)
+	}
+	b.WriteString(`],"actor":{"username":null,"client_addr":null}}` + "\n")
+
+	r := run(t, b.String(), "-source", "enc", "-sizes", sizes, "-sizes-counted",
+		"-rewrite-limits", limits, "-signal", sig)
+	// 2 is the finding code. A cron reads one number, and this window contains
+	// a HIGH finding -- it exited 0 while printing one, because the status came
+	// from the deletion verdict alone.
+	if r.exit != 2 {
+		t.Errorf("exit is %d, expected the finding code 2: a HIGH overwrite that exits 0 "+
+			"tells automation there is nothing to look at\nstderr: %s", r.exit, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "with nothing deleted") {
+		t.Errorf("the command reported no rewrite on a window that replaced 90%% of a table:\n%s", r.stdout)
+	}
+	if !strings.Contains(r.stdout, "nothing destroyed") {
+		t.Errorf("the deletion detector should report nothing destroyed on this window:\n%s", r.stdout)
+	}
+
+	// The overwrite signal is written beside the first, not over it.
+	owSig := filepath.Join(dir, "signal.overwrite.json")
+	raw, err := os.ReadFile(owSig)
+	if err != nil {
+		t.Fatalf("no overwrite signal was written: %v", err)
+	}
+	for _, want := range []string{"quell.bulk_overwrite", "identity.users", `"confidence": 1`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("the overwrite signal does not carry %q:\n%s", want, raw)
+		}
+	}
+}
+
+// Two detectors emit two documents, and two indented documents concatenated is
+// not JSON. NDJSON is, and a consumer that decodes a single value still reads
+// the first.
+func TestJSONOutputIsValidWithTwoDetectors(t *testing.T) {
+	dir := t.TempDir()
+	sizes := filepath.Join(dir, "sizes.json")
+	if err := os.WriteFile(sizes, []byte(`{"identity.users": 1000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	limits := filepath.Join(dir, "limits.json")
+	if err := os.WriteFile(limits, []byte(`{"identity.users": 100}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, encryptionWindow(900), "-source", "enc", "-sizes", sizes, "-sizes-counted",
+		"-rewrite-limits", limits, "-json")
+
+	lines := 0
+	dec := json.NewDecoder(strings.NewReader(r.stdout))
+	for {
+		var f map[string]any
+		err := dec.Decode(&f)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("output is not valid NDJSON after %d document(s): %v\n%s", lines, err, r.stdout)
+		}
+		lines++
+	}
+	if lines != 2 {
+		t.Errorf("decoded %d documents, expected one per detector", lines)
+	}
+}
+
+// emitSignal is also what clears a stale artifact, so the second detector has to
+// call it unconditionally. Calling it only when it had something to say left the
+// previous run's alert standing -- the defect already fixed for the first
+// detector and reintroduced for the second.
+func TestAQuietRunClearsTheOverwriteSignal(t *testing.T) {
+	dir := t.TempDir()
+	sizes := filepath.Join(dir, "sizes.json")
+	if err := os.WriteFile(sizes, []byte(`{"identity.users": 1000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	limits := filepath.Join(dir, "limits.json")
+	if err := os.WriteFile(limits, []byte(`{"identity.users": 100}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sig := filepath.Join(dir, "s.json")
+	owSig := filepath.Join(dir, "s.overwrite.json")
+
+	run(t, encryptionWindow(900), "-source", "enc", "-sizes", sizes, "-sizes-counted",
+		"-rewrite-limits", limits, "-signal", sig)
+	if _, err := os.Stat(owSig); err != nil {
+		t.Fatalf("the first run wrote no overwrite signal, so the second proves nothing: %v", err)
+	}
+
+	// A window that rewrites nothing.
+	quiet := `{"schema_version":"1","source_id":"enc","source_type":"postgresql","lineage":"1",` +
+		`"transaction_ref":"2","begin":{"raw":"0/10","ordinal":16},"commit":{"raw":"0/19","ordinal":25},` +
+		`"commit_time":"2026-08-31T03:00:00.000000Z","changes":[{"seq":0,"operation":"INSERT",` +
+		`"schema":"identity","table":"users","key":{"id":"1"},"new":{"id":"1"}}],` +
+		`"actor":{"username":null,"client_addr":null}}` + "\n"
+	run(t, quiet, "-source", "enc", "-sizes", sizes, "-sizes-counted", "-rewrite-limits", limits, "-signal", sig)
+
+	if b, err := os.ReadFile(owSig); err == nil {
+		t.Errorf("a run that rewrote nothing left the previous overwrite alert standing:\n%s", b)
+	}
+}
+
+// encryptionWindow is one committed transaction rewriting n rows whole.
+func encryptionWindow(n int) string {
+	var b strings.Builder
+	b.WriteString(`{"schema_version":"1","source_id":"enc","source_type":"postgresql",` +
+		`"lineage":"1","transaction_ref":"100000","begin":{"raw":"0/1000","ordinal":4096},` +
+		`"commit":{"raw":"0/1009","ordinal":4105},` +
+		`"commit_time":"2026-08-31T02:00:00.000000Z","changes":[`)
+	for i := 1; i <= n; i++ {
+		if i > 1 {
+			b.WriteString(",")
+		}
+		k := strconv.Itoa(i)
+		fmt.Fprintf(&b, `{"seq":%d,"operation":"UPDATE","schema":"identity","table":"users",`+
+			`"key":{"id":"%s"},`+
+			`"old":{"id":"%s","name":"alice","email":"a@x","notes":"hello"},`+
+			`"new":{"id":"%s","name":"9fA2","email":"Qz71","notes":"R7f2"}}`, i-1, k, k, k)
+	}
+	b.WriteString(`],"actor":{"username":null,"client_addr":null}}` + "\n")
+	return b.String()
 }
