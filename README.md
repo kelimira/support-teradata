@@ -117,30 +117,43 @@ characterise where the detection floor sits. See [`docs/MVP-DESIGN.md`](docs/MVP
 
 ## How it works
 
-Quell is the detection stage inside the dbwatch platform. The platform's connector
-layer subscribes to PostgreSQL logical replication and MySQL binlog — no agent, no
-plugin, nothing installed on the database host — and normalises both into one event
-stream. Quell reads that stream and runs committed transactions through six stages:
+Quell reads committed transactions and runs each analysis window through three
+detectors. It can get those transactions two ways, and the demo uses both:
 
 ```text
-subscribe → ledger → enrich → features → rules → signal
+direct    PostgreSQL ──logical replication──► quell-stream (owns the slot + ack)
+                                              │  capture ledger, fsynced before ack
+                                              ▼
+bus       ─────────────────── Redis event bus ───────────────────────────────►  quell
+          (dbwatch's connector publishes here in the platform deployment;         │
+           quell-publish publishes here in the demo)                              ▼
+                                                                     consumer ledger
+                                                                            │
+                                                          features ─► three detectors
+                                                                            │
+                                                          a finding per detector
 ```
 
-The last stage is the important one: Quell emits a **signal**, not a verdict.
-Scoring, suppression and incident folding belong to the platform,
-which can see more than one signal at a time and fuses them with attack events from
-the recovery side.
+**Three detectors, one stream of evidence.** Each asks a different question of the
+same window — what was deleted, what was rewritten in place, what was copied in —
+and each finding names the detector that raised it. All three run on every window;
+most of the time all three are quiet. The platform correlates them; Quell does not.
 
-Because the connector layer normalises engines before the bus, **no stage of Quell
-knows which database an event came from** — which is what makes MySQL free rather
-than a second product.
+**Nothing above the ledger knows which engine an event came from.** That seam is
+what makes MySQL a new capture path rather than a second product — it is not built,
+and the seam is enforced by a test rather than a convention.
 
-One side input is still missing: **table size**, because a row count without a
-denominator is weak evidence. Nothing samples it today (#103); it is supplied by
-hand at the command line.
+**Table size is a side input**, because a row count without a denominator is weak
+evidence. It is supplied at the command line (`-sizes`); nothing samples it
+automatically yet. Where no size is known, the verdict says so rather than guessing.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the diagram, the stage
-contracts, and where the seams are.
+**Quell decides, and then it says so.** Each detector produces a verdict — finding,
+undecidable, suppressed, below threshold — and every check it ran travels with it,
+including the ones that declined to explain the event away. Scoring across signals
+and opening incidents belong to the platform.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the stage contracts — its
+diagram is being redrawn for the two-path shape above.
 
 ## The hard part
 
