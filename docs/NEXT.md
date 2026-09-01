@@ -135,6 +135,8 @@ refills → verdict unchanged, check detail contains "explained by refill".
 
 ## D-1 and D-2 — The window has no contract, so the ceiling has no unit · half a day
 
+**Done 2026-09-01.** The contract is in `MVP-REQUIREMENTS.md` MR-1; every finding carries `window_closed_by` (`"end of input"` or `"idle 2s"`), flat rather than nested; the `-limits` help says "per window" and what a window is.
+
 **The gap.** A ceiling is "rows per window", and nothing says when a window
 closes. On the direct path it is whatever the ledger holds between two runs of
 `quell`; on the bus path it is a 2-second gap in *arrival* (`-idle`), which is

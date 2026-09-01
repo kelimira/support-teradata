@@ -221,6 +221,16 @@ type Finding struct {
 	// the type's own comment for why that distinction is kept sharp.
 	Observed *Observed `json:"observed,omitempty"`
 
+	// WindowClosedBy names the rule that bounded the window this finding was
+	// judged over. A ceiling is rows PER WINDOW, and for a long time nothing
+	// said what a window was -- two outside reviews found the same hole. The
+	// contract: a window is what one run judges. "end of input" on the direct
+	// path, where the operator's cadence is the window; "idle 2s" on the bus
+	// path, where the window is everything until the stream has been quiet
+	// that long. Context, not evidence: it is not part of the identity, so the
+	// same window read from the file and from the bus is still one finding.
+	WindowClosedBy string `json:"window_closed_by,omitempty"`
+
 	// Checks is every discriminator that was considered. Named
 	// benign_patterns_checked in the design: the point is that a suppressed
 	// finding explains itself.

@@ -1408,3 +1408,31 @@ func TestTheSourceComesFromTheEvidence(t *testing.T) {
 		t.Errorf("evidence from two sources was judged as one: exit %d, stderr:\n%s", r.exit, r.stderr)
 	}
 }
+
+// Every finding says which rule closed the window it was judged over, because
+// a ceiling is rows per window and the number means nothing without the
+// window. The direct path is the whole input; the bus path is an idle gap.
+func TestTheWindowSaysWhatClosedIt(t *testing.T) {
+	if got := windowClosedBy(false, 2*time.Second); got != "end of input" {
+		t.Errorf("direct path: %q", got)
+	}
+	if got := windowClosedBy(true, 2*time.Second); got != "idle 2s" {
+		t.Errorf("bus path: %q", got)
+	}
+
+	dir := t.TempDir()
+	sizes := filepath.Join(dir, "sizes.json")
+	if err := os.WriteFile(sizes, []byte(`{"identity.users": 1000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, encryptionWindow(3), "-sizes", sizes, "-sizes-counted", "-json")
+	lines := strings.Split(strings.TrimSpace(r.stdout), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected one finding per detector on stdout, got %d line(s):\n%s%s", len(lines), r.stdout, r.stderr)
+	}
+	for _, l := range lines {
+		if !strings.Contains(l, `"window_closed_by":"end of input"`) {
+			t.Errorf("a finding does not say what closed its window:\n%s", l)
+		}
+	}
+}

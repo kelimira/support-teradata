@@ -315,23 +315,26 @@ unrelated features.
 
 ## Requirements the SAD does not have, that the MVP claim needs
 
-**Status: three decided, MR-1's unit REOPENED 2026-08-31.** A second outside review
-observed that "a rate over a window" needs a window with a duration, and nothing
-defines one — `features.Compute` analyses whatever the caller passes. The reasoning
-below still holds; the unit does not yet have an implementable meaning. Tracked as
+**Status: all four decided.** MR-1's unit was reopened on 2026-08-31 — a second
+outside review observed that "a rate over a window" needs a window, and nothing
+defined one — and settled on 2026-09-01. **The contract: a window is what one run
+of `quell` judges.** On the direct path that is the whole input, so the operator's
+cadence *is* the window; on the bus path it is everything until the stream has been
+quiet for `-bus-idle`. Every finding carries `window_closed_by` naming which rule
+bounded it. Splitting by commit-time gaps was measured and rejected
+(`TestSplittingByCommitGapsChangesDetection`: two authored detections erased, one
+false positive gained), so there is no third rule until one clears that bar.
 D-1 and D-2 in [REVIEW-RESPONSE.md](reviews/REVIEW-RESPONSE.md).
 
 **MR-1 — A denominator.** A rate baseline answers "more than usual"; it cannot answer
 "how much of the table", and that is what separates a purge from destruction. The
 stream carries no table sizes. Primary mechanism is a **customer-declared per-table
 limit, expressed as a rate over a window, not per transaction** — per-transaction is
-what an attacker steps under by splitting the delete. **Not yet true of the code:**
-the implemented limit is a count over the caller's window, and that window has no
-duration, so the ceiling has no fixed meaning. Either a fixed commit-time window
-(D-1) or a per-transaction unit (D-2) makes it real; the argument above is why the
-first is preferred. Catalog-read proportion is a
-secondary signal where available, labelled as an estimate with its age, and never
-used to *suppress* a finding. **Needs work** (see below).
+what an attacker steps under by splitting the delete. The unit is rows per window,
+and the window is what one run judges (status above); the finding says which rule
+closed it. Catalog-read proportion is a secondary signal where available, labelled
+as an estimate with its age, and never used to *suppress* a finding. **Exists** —
+`rules.Config.Limits`, one `-limits` file for all three detectors.
 
 **MR-2 — The recovery point on every finding**, whether or not detection fired,
 because the recovery side consumes it either way. **Exists** — `evidence.Envelope`
@@ -371,11 +374,13 @@ Greg, 2026-08-30: *"They are investigating an alert."* Quell is a **monitor**.
 **Status, 2026-08-31.** All three gaps below are merged. **The MVP as scoped is NOT
 complete**, and the earlier claim here that it was is withdrawn.
 
-Two rounds of outside review found what the three gaps did not cover: the analysis
-window has no duration, so the declared limit has no fixed meaning (D-1, D-2); the
-M2 exit gate in [MVP-DESIGN.md](MVP-DESIGN.md) 10 is not met and has not been
-honestly replaced (D-6); and a `DELETE -> INSERT -> DELETE` sequence suppressed the
-finding it should have raised, which is fixed but was not caught by any of the three.
+Two rounds of outside review found what the three gaps did not cover, and each is
+now closed: the analysis window had no contract, so the declared limit had no fixed
+meaning (D-1, D-2 — settled 2026-09-01, status above); the M2 exit gate in
+[MVP-DESIGN.md](MVP-DESIGN.md) 10 was not met and stood unamended (D-6 — replaced by
+its measurement, 2026-09-01); and a `DELETE -> INSERT -> DELETE` sequence suppressed
+the finding it should have raised, which is fixed but was not caught by any of the
+three. What remains open is in [NEXT.md](NEXT.md).
 See [REVIEW-RESPONSE.md](reviews/REVIEW-RESPONSE.md) for the full list and what each costs.
 
 | # | Gap | State |

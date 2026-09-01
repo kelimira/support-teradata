@@ -787,3 +787,25 @@ func TestTheFindingSaysWhenDestructionWasItsOwnData(t *testing.T) {
 		t.Errorf("churn was mentioned where there was none:\n  %s", none.Explanation)
 	}
 }
+
+// The window rule is context, not evidence. The same window read from the
+// ledger file and from the bus is one finding with one id, whichever rule
+// closed it -- demo-validate compares the two paths by id, and this is why
+// that comparison still holds.
+func TestTheWindowRuleIsNotPartOfTheIdentity(t *testing.T) {
+	s := features.Set{
+		Transactions: 1, Deletes: 500,
+		Relations: []string{"public.orders"}, DestroyedRelations: []string{"public.orders"},
+		UnrefilledRelations: []string{"public.orders"},
+		Destroyed: []features.RelationDestruction{
+			{Relation: "public.orders", RowsDeleted: 500, TableSize: 526, SizeKnown: true, Proportion: 0.95},
+		},
+	}
+	a := rules.Evaluate(s, rules.DefaultConfig()).WithIdentity("db")
+	b := a
+	b.WindowClosedBy = "idle 2s"
+	b = b.WithIdentity("db")
+	if a.FindingID == "" || a.FindingID != b.FindingID {
+		t.Errorf("the window rule changed the identity: %q vs %q", a.FindingID, b.FindingID)
+	}
+}

@@ -42,7 +42,8 @@ func main() {
 	afterPath := flag.String("sizes-after", "", "JSON object of table sizes sampled AFTER the window; enables reporting destruction the stream could not witness")
 	asJSON := flag.Bool("json", false, "emit the finding as JSON instead of a report")
 	busURL := flag.String("bus", "", "redis URL to consume evidence from, instead of reading NDJSON on stdin")
-	busIdle := flag.Duration("bus-idle", 2*time.Second, "stop consuming once the bus has been quiet this long")
+	busIdle := flag.Duration("bus-idle", 2*time.Second,
+		"stop consuming once the bus has been quiet this long; on the bus path this is what closes the window")
 	threshold := flag.Float64("proportion-threshold", rules.DefaultConfig().ProportionThreshold,
 		"proportion of a relation at or above which destruction is reported")
 	ledgerPath := flag.String("ledger", "",
@@ -51,7 +52,9 @@ func main() {
 		`JSON of what the customer allows each table per window: `+
 			`{"qw.invoices": {"deleted": 500, "rewritten": 400}, "qw.exports": {"copied": 100}}. `+
 			`A kind left out is not declared, and its detector reports UNDECIDABLE rather than guess. `+
-			`A bare number still reads as "deleted". Needs no table size and no learning period`)
+			`A bare number still reads as "deleted". Needs no table size and no learning period. `+
+			`Per WINDOW, and a window is what one run judges: the whole input, or with -bus everything `+
+			`until the stream has been quiet for -bus-idle`)
 	signalPath := flag.String("signal", "",
 		"also write the finding as a platform signal (SAD 5.3) to this file; silence produces no file")
 	counted := flag.Bool("sizes-counted", false,
@@ -96,6 +99,7 @@ func main() {
 	if err != nil {
 		fail("%v", err)
 	}
+	closedBy := windowClosedBy(*busURL != "", *busIdle)
 
 	sizes := readSizes(*sizesPath)
 	f := features.Compute(envelopes, sizes)
@@ -121,6 +125,7 @@ func main() {
 	finding := rules.EvaluateWithEnrichment(f, collapses, cfg).
 		WithObserved(envelopes).
 		WithIdentity(sourceID)
+	finding.WindowClosedBy = closedBy
 
 	// EVERY DETECTOR RUNS ON EVERY WINDOW.
 	//
@@ -132,10 +137,12 @@ func main() {
 	overwrite := rules.EvaluateOverwrite(f, cfg).
 		WithObserved(envelopes).
 		WithIdentity(sourceID)
+	overwrite.WindowClosedBy = closedBy
 
 	// The third: rows copied INTO a relation. A different question again --
 	// what arrived, rather than what left or what changed.
 	copied := rules.EvaluateCopy(f, cfg).WithIdentity(sourceID)
+	copied.WindowClosedBy = closedBy
 
 	if *signalPath != "" {
 		emitSignal(finding, *signalPath)
@@ -330,6 +337,20 @@ func readLimits(path string) (deleted, rewritten, copied map[string]int) {
 		copied = nil
 	}
 	return deleted, rewritten, copied
+}
+
+// windowClosedBy is the window contract, stated on every finding. A ceiling
+// is rows per window; this is the window. The direct path judges the whole
+// input, so the operator's cadence is the window. The bus path judges
+// everything until the stream has been quiet for idle. Splitting by
+// commit-time gaps was measured and rejected -- it erased two authored
+// detections and gained a false positive -- so there is no third rule until
+// one clears that bar.
+func windowClosedBy(bus bool, idle time.Duration) string {
+	if bus {
+		return "idle " + idle.String()
+	}
+	return "end of input"
 }
 
 // oneSource is the source every envelope carries. A window is a claim about
