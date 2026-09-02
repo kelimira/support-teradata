@@ -1436,3 +1436,48 @@ func TestTheWindowSaysWhatClosedIt(t *testing.T) {
 		}
 	}
 }
+
+// A content analyser's verdict reaches the finding, and only ENCRYPTED does.
+// The whole value is the first case: no ceiling is declared, so without the
+// verdict the detector can only say it cannot judge.
+func TestAnEncryptionVerdictRaisesWithoutAnyCeiling(t *testing.T) {
+	dir := t.TempDir()
+	sizes := filepath.Join(dir, "sizes.json")
+	if err := os.WriteFile(sizes, []byte(`{"identity.users": 1000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	win := encryptionWindow(200)
+
+	// Without a verdict: undecidable, because nothing declared a ceiling.
+	r := run(t, win, "-sizes", sizes, "-sizes-counted", "-json")
+	if r.exit != 3 {
+		t.Fatalf("precondition: with no ceiling and no verdict this is undecidable (exit 3), got %d\n%s", r.exit, r.stderr)
+	}
+
+	verdicts := filepath.Join(dir, "enc.json")
+	if err := os.WriteFile(verdicts, []byte(
+		`[{"relation":"identity.users","column":"notes","rows":200,"classification":"ENCRYPTED"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = run(t, win, "-sizes", sizes, "-sizes-counted", "-encryption", verdicts, "-json")
+	if r.exit != 2 {
+		t.Fatalf("an encryption verdict did not raise a finding: exit %d\n%s%s", r.exit, r.stdout, r.stderr)
+	}
+	for _, want := range []string{`"quell.bulk_overwrite"`, "identity.users.notes", "encrypted", `"content-analysis"`} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("the finding does not carry %q:\n%s", want, r.stdout)
+		}
+	}
+
+	// Anything other than ENCRYPTED changes nothing at all.
+	quiet := filepath.Join(dir, "quiet.json")
+	if err := os.WriteFile(quiet, []byte(
+		`[{"relation":"identity.users","column":"notes","rows":200,"classification":"NOT_ENCRYPTED"},
+		  {"relation":"identity.users","column":"other","rows":200,"classification":"INCONCLUSIVE"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = run(t, win, "-sizes", sizes, "-sizes-counted", "-encryption", quiet, "-json")
+	if r.exit != 3 {
+		t.Errorf("a 'not encrypted' verdict changed the verdict: exit %d\n%s", r.exit, r.stdout)
+	}
+}

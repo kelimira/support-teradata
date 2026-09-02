@@ -113,7 +113,7 @@ LEAD=2
 # FIVE, since the demo grew a fourth beat and a second detector. It was 2, so
 # the recorder stopped watching two beats in and the video ended before the
 # in-place rewrite -- a recording that cuts before the new half of the story.
-node scripts/record-dashboard.js "$UI" "$OUT" 6 > "$OUT/browser.log" 2>&1 &
+node scripts/record-dashboard.js "$UI" "$OUT" "${WANT_INCIDENTS:-7}" > "$OUT/browser.log" 2>&1 &
 NODEPID=$!
 sleep "$LEAD"
 

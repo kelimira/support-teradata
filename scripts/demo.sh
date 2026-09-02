@@ -43,6 +43,8 @@ WORK="$(mktemp -d)"
 # Written by beat 4 when it declares a ceiling; absent until then, which is what
 # keeps beats 1-3 free of a configuration the story has not introduced yet.
 LIMITS="$WORK/limits.json"
+ENCRYPTION=""
+ED_REPO="${QUELL_ED_REPO:-$HOME/personal/greg/ed}"
 
 # The durable evidence record, and it is a beat of the demo rather than
 # plumbing. docs/design/integration.md puts the ledger between the source and
@@ -205,6 +207,12 @@ verdict() {
   if [ -f "$LIMITS" ]; then
     ceiling=(-limits "$LIMITS")
   fi
+  # A content analyser's verdicts, once beat 6 has obtained any. Same
+  # expansion guard as `ceiling` above, and for the same bash 3.2 reason.
+  local seen=()
+  if [ -n "$ENCRYPTION" ] && [ -f "$ENCRYPTION" ]; then
+    seen=(-encryption "$ENCRYPTION")
+  fi
 
   local read_from=()
   if [ -n "$VIA" ]; then
@@ -227,10 +235,10 @@ verdict() {
     # record in two places.
     "$WORK/quell" -source "demo" "${read_from[@]}" -ledger "$CONSUMER_LEDGER" \
       -sizes-counted -sizes "$before" -sizes-after "$after" ${ceiling[@]+"${ceiling[@]}"} \
-      | tee "$WORK/$label.out"
+      ${seen[@]+"${seen[@]}"} | tee "$WORK/$label.out"
   else
     "$WORK/quell" -source "demo" -sizes-counted -sizes "$before" -sizes-after "$after" ${ceiling[@]+"${ceiling[@]}"} \
-      < "$WORK/$label.ndjson" | tee "$WORK/$label.out"
+      ${seen[@]+"${seen[@]}"} < "$WORK/$label.ndjson" | tee "$WORK/$label.out"
   fi
   local code="${PIPESTATUS[0]}"
 
@@ -252,7 +260,7 @@ verdict() {
     # rewrite finding and the dashboard showed "no rewrite limit is declared",
     # from the same evidence, in the same run.
     "$WORK/quell" -source "demo" -json -sizes-counted -sizes "$before" -sizes-after "$after" \
-      ${ceiling[@]+"${ceiling[@]}"} < "$WORK/$label.ndjson" > "$WORK/$label.json" 2>/dev/null
+      ${ceiling[@]+"${ceiling[@]}"} ${seen[@]+"${seen[@]}"} < "$WORK/$label.ndjson" > "$WORK/$label.json" 2>/dev/null
     if curl -fsS -XPOST --data-binary @"$WORK/$label.json" "$UI/ingest" >/dev/null 2>&1; then
       dim "  posted to the dashboard at $UI"
     else
@@ -320,6 +328,7 @@ fi
 # program's, which turns a finding into an indistinguishable error.
 go build -o "$WORK/quell" ./cmd/quell || exit 1
 go build -o "$WORK/quell-stream" ./cmd/quell-stream || exit 1
+go build -o "$WORK/quell-classify" ./cmd/quell-classify || exit 1
 if [ -n "$VIA" ]; then
   go build -o "$WORK/quell-publish" ./cmd/quell-publish || exit 1
 fi
@@ -640,6 +649,100 @@ if [ "$copy_code" -eq 2 ]; then
 else
   printf '\033[1;31m  Unexpected: the copy produced exit %s, not a finding.\033[0m\n' "$copy_code"
 fi
+
+# --- beat 6: the ceiling nobody declared -------------------------------------
+#
+# THE BEAT THAT NEEDS SOMETHING OUTSIDE QUELL. Every beat before this one is
+# Quell alone. This one is the case Quell cannot finish by itself, shown twice:
+# the same window, judged first as Quell can judge it today and then with a
+# content analyser's answer in hand.
+#
+# qw.customers has no declared ceiling ON PURPOSE. That is the ordinary state
+# of a database nobody has finished configuring, and it is where the overwrite
+# detector is blind by construction -- from the write-ahead log a migration and
+# an attack are the same evidence, so the honest verdict is "I cannot judge
+# this". Reading the values is what separates them, and reading values is not
+# something the change log can do.
+#
+# The beat is SKIPPED, not faked, when the detector is not installed.
+
+beat "6 · The ceiling nobody declared"
+
+BEFORE_ENC="$WORK/enc.before.json"
+sizes > "$BEFORE_ENC"
+
+customers=$(psqlt -c "SELECT count(*) FROM qw.customers")
+dim "  qw.customers holds $customers rows, and no ceiling was ever declared for it"
+dim "  every table in a real database starts out like this"
+echo
+
+before_name=$(psqlt -c "SELECT name FROM qw.customers ORDER BY id LIMIT 1")
+psql -c "UPDATE qw.customers SET name = encode(gen_random_bytes(64), 'base64')" >/dev/null 2>&1
+after_name=$(psqlt -c "SELECT left(name, 44) FROM qw.customers ORDER BY id LIMIT 1")
+dim "  one customer, before and after a single transaction:"
+printf '    %s\n' "$before_name"
+printf '    \033[1;31m%s\033[0m\n\n' "$after_name"
+
+# FIRST, AS QUELL CAN JUDGE IT TODAY. Not posted to the board: the board is
+# where the finding goes, and this run is the argument for why there is not one
+# yet.
+saved_ui="$UI"; UI=""
+verdict encrypted "$BEFORE_ENC"
+UI="$saved_ui"
+
+dim "
+  That is the honest answer and it is not a good one. Nothing was deleted, the
+  rewrite is real, and Quell has no basis to call it an attack — a release
+  rewriting the same rows produces the same evidence."
+echo
+
+# SECOND, WITH THE CONTENT LOOKED AT. quell-classify gathers the values the
+# window wrote -- two gates, cheapest first: the relation was rewritten in
+# place, and one column accumulated enough for an analyser to judge -- and
+# writes them where the analyser reads. Quell itself never calls out.
+"$WORK/quell-classify" -out "$WORK/blobs" < "$WORK/encrypted.ndjson" 2>/dev/null
+if [ -d "$ED_REPO" ] && (cd "$ED_REPO" && uv run python "$HERE/ask-ed.py" \
+      "$WORK/blobs/manifest.json" > "$WORK/verdicts.json" 2>"$WORK/ask-ed.log"); then
+  cols=$(python3 -c "
+import json;d=json.load(open('$WORK/verdicts.json'))
+enc=[x for x in d if x['classification']=='ENCRYPTED']
+print(f\"{len(d)} column(s) examined, {len(enc)} encrypted: \" + ', '.join(x['relation']+'.'+x['column'] for x in enc))
+" 2>/dev/null)
+  dim "  the values were handed to Elastio's encryption detector"
+  dim "  $cols"
+  echo
+
+  ENCRYPTION="$WORK/verdicts.json"
+  "$WORK/quell" -source "demo" -sizes-counted -sizes "$BEFORE_ENC" \
+    -sizes-after "$WORK/encrypted.after.json" -encryption "$ENCRYPTION" \
+    < "$WORK/encrypted.ndjson" | tee "$WORK/encrypted2.out"
+  enc_code="${PIPESTATUS[0]}"
+  if [ -n "$UI" ]; then
+    "$WORK/quell" -source "demo" -json -sizes-counted -sizes "$BEFORE_ENC" \
+      -sizes-after "$WORK/encrypted.after.json" -encryption "$ENCRYPTION" \
+      < "$WORK/encrypted.ndjson" > "$WORK/encrypted2.json" 2>/dev/null
+    curl -fsS -XPOST --data-binary @"$WORK/encrypted2.json" "$UI/ingest" >/dev/null 2>&1 \
+      && dim "  posted to the dashboard at $UI"
+  fi
+  ENCRYPTION=""
+  echo
+  if [ "$enc_code" -eq 2 ]; then
+    dim "
+  The same window. The same evidence. Nothing was configured between the two
+  verdicts — the second one simply knows what the new values are.
+
+  This is the seam: Quell says what happened to the data, the detector says
+  what the data now is, and neither can reach that sentence alone."
+  else
+    printf '\033[1;31m  Unexpected: with the verdict in hand this produced exit %s.\033[0m\n' "$enc_code"
+  fi
+else
+  dim "  the encryption detector is not installed here, so this beat stops at
+  the honest answer above. Point QUELL_ED_REPO at a checkout to see the rest."
+  [ -s "$WORK/ask-ed.log" ] && sed 's/^/    /' "$WORK/ask-ed.log"
+fi
+
+pause
 
 # --- summary -----------------------------------------------------------------
 

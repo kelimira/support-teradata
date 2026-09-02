@@ -55,6 +55,11 @@ func main() {
 			`A bare number still reads as "deleted". Needs no table size and no learning period. `+
 			`Per WINDOW, and a window is what one run judges: the whole input, or with -bus everything `+
 			`until the stream has been quiet for -bus-idle`)
+	encryptionPath := flag.String("encryption", "",
+		"JSON verdicts from a content analyser, as produced by quell-classify and answered by the "+
+			"analyser: [{\"relation\":..,\"column\":..,\"classification\":\"ENCRYPTED\"}]. Encrypted values "+
+			"RAISE a finding whatever ceiling was declared; a verdict of anything else changes nothing, "+
+			"because \"not encrypted\" is not evidence that a window was harmless")
 	signalPath := flag.String("signal", "",
 		"also write the finding as a platform signal (SAD 5.3) to this file; silence produces no file")
 	counted := flag.Bool("sizes-counted", false,
@@ -114,12 +119,14 @@ func main() {
 	}
 
 	delLim, rwLim, cpLim := readLimits(*limitsPath)
+	encrypted := readEncryption(*encryptionPath)
 	cfg := rules.Config{
 		ProportionThreshold: *threshold,
 		SizesAreCounts:      *counted,
 		Limits:              delLim,
 		RewriteLimits:       rwLim,
 		CopyLimits:          cpLim,
+		Encrypted:           encrypted,
 	}
 
 	finding := rules.EvaluateWithEnrichment(f, collapses, cfg).
@@ -341,6 +348,47 @@ func windowClosedBy(bus bool, idle time.Duration) string {
 		return "idle " + idle.String()
 	}
 	return "end of input"
+}
+
+// readEncryption reads a content analyser's verdicts.
+//
+// ONLY "ENCRYPTED" IS CARRIED FORWARD. The other verdicts -- not encrypted,
+// inconclusive, not enough data -- are recorded in the file the analyser
+// produced and stop there, because none of them can change what Quell reports:
+// a verdict may raise a finding and may never withhold one. Reading them here
+// would create a path for "the analyser said no" to become "so this is fine",
+// which is the one thing this integration must not be able to do.
+func readEncryption(path string) []rules.EncryptedColumn {
+	if path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		fail("reading encryption verdicts: %v", err)
+	}
+	var raw []struct {
+		Relation       string `json:"relation"`
+		Column         string `json:"column"`
+		Rows           int    `json:"rows"`
+		Sampled        bool   `json:"sampled"`
+		Classification string `json:"classification"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		fail("encryption verdicts in %s: %v", path, err)
+	}
+	var out []rules.EncryptedColumn
+	for _, v := range raw {
+		if !strings.EqualFold(v.Classification, "ENCRYPTED") {
+			continue
+		}
+		if v.Relation == "" || v.Column == "" {
+			fail("encryption verdicts in %s: a verdict names no relation or column", path)
+		}
+		out = append(out, rules.EncryptedColumn{
+			Relation: v.Relation, Column: v.Column, Rows: v.Rows, Sampled: v.Sampled,
+		})
+	}
+	return out
 }
 
 // oneSource is the source every envelope carries. A window is a claim about

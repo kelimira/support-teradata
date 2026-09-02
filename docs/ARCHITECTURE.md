@@ -171,6 +171,7 @@ reader cannot `cd` into fails a test.
 | `cmd/quell` | The detectors. Judges a ledger — a file, or the bus with `-bus` — one finding per detector; `-json`, `-signal` |
 | `cmd/quell-publish` | Capture ledger → Redis Streams, in the platform's format |
 | `cmd/quell-ui` | The demo's incident view: the platform's own page, its endpoints answered directly |
+| `cmd/quell-classify` | Gathers the values a window rewrote, for a content analyser to read. Asks nothing itself — see [`design/integration.md`](design/integration.md) 12.8 |
 | `cmd/tools/*` | Lab instruments that measure and never ship — [`cmd/tools/README.md`](../cmd/tools/README.md) |
 
 `Checkpointer` is deliberately a separate interface from `Source`. A fixture
@@ -207,6 +208,13 @@ happens outside `quell` and leaves behind an ordinary file that replays.
 No sampler is built (#103). The demo counts exactly, before and after each
 window. A production sampler would read `pg_class.reltuples` — **not**
 `n_live_tup`, for the reason measured below.
+
+There is a second, optional side input of the same shape: a content analyser's
+verdict on the values a window rewrote. `quell-classify` gathers them,
+something outside Quell answers, and `quell -encryption` reads the answer as
+recorded evidence. It RAISES and never silences, and it is what lets the
+overwrite detector reach a verdict on a table nobody declared a ceiling for
+([`design/integration.md`](design/integration.md) 12.8).
 
 There is no attribution input. The replication protocol does not carry who ran
 a transaction, and neither Quell nor the prototype's connector can supply it

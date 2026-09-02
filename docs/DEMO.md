@@ -20,6 +20,8 @@ the destruction is the answer to it.
 | 2 | retention purge, ETL truncate-and-reload, migration backfill, all with live OLTP beside them | **no finding** — recorded as `INFO` for evidence, not raised as an alert |
 | 3 | one transaction removing 95% of a table | **finding**, with the relation, the share, the transaction and the recovery point |
 | 4 | one transaction **encrypting** 90% of a table in place, deleting nothing | **finding** from the *second* detector — the first correctly reports nothing destroyed |
+| 5 | one transaction copying 16,000 rows into a staging table, destroying nothing | **finding** from the *third* detector, filed as exfiltration — Quell sees the copy land, not the read that filled it |
+| 6 | one transaction encrypting a table **nobody set a limit on** | **nothing Quell can call** — then a content analyser reads the values, and the same window becomes a finding |
 
 ## What you need first
 
@@ -214,6 +216,26 @@ qw.invoices          400    we correct these one at a time; never in bulk
 Beat 2 rewrites 90 invoices and says nothing. Beat 4 rewrites 3,600 and does not.
 If a room asks "so it only works if I configure it" — yes, for this detector, and
 the alternative is alerting on every nightly migration. Say that plainly.
+
+**Beat 6** is the only beat that needs something outside Quell, and it is the one
+to slow down for. The table has no declared ceiling — the ordinary state of a
+database nobody has finished configuring — so the first verdict is *"I cannot
+judge this"*. That is the honest answer, not a failure. Then the values Quell
+captured go to Elastio's encryption detector, and the same window, with nothing
+configured in between, becomes a HIGH finding.
+
+> *"Same window. Same evidence. Nobody changed a setting between those two
+> verdicts — the second one simply knows what the new values are. Quell says what
+> happened to the data. The detector says what the data now is. Neither reaches
+> that sentence alone."*
+
+**What to be careful about.** The detector is asked about the *values*, not the
+rows: Quell gathers one column at a time, decodes whatever encoding the values
+travelled in, and sends a sample spread across the window. All three were learned
+by measurement, and each one left out makes the beat fail quietly — see
+[`design/integration.md`](design/integration.md) 12.8. If the detector is not
+installed the beat stops after the first verdict and says so, which is a
+legitimate run rather than a broken one.
 
 **Beat 2.** Let it run, then:
 

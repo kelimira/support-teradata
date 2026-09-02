@@ -292,6 +292,59 @@ the largest legitimate event from the smallest attack, and that remains true. In
 this shape it is far less painful, because "we cannot say precisely when it began"
 is an honest attribute rather than a failed exit gate.
 
+## 12.8 Content analysis, and why it is a separate step
+
+The overwrite detector cannot separate a migration from an attack by volume:
+from the write-ahead log, a release rewriting 412,000 rows and an attacker
+encrypting the same rows are the same evidence. The customer's declared ceiling
+is one way out and needs somebody to have configured it. Reading the values is
+the other, and it is the only one that works on the first day.
+
+Quell does not read them. `cmd/quell-classify` gathers what a window wrote and
+leaves it where an analyser can read it; the analyser's verdict comes back as a
+file and `quell -encryption` treats it as recorded evidence. The decision path
+holds no network connection, so the same evidence still produces the same
+finding, and a finding stays defensible months later. Table sizes are handled
+exactly this way and for exactly this reason.
+
+**Two gates, cheapest first.** The relation was rewritten in place, and one
+column accumulated at least 2 KB. The second is not a policy number: below
+roughly 2 KB an analyser answers "not enough data" whatever it is given, so a
+smaller blob spends a customer's data on an answer that cannot arrive.
+
+**It raises and never silences.** An analyser reporting nothing encrypted is not
+evidence that a window was harmless -- overwriting every row with one word
+destroys a database and is correctly not encryption -- so only ENCRYPTED is
+carried into the rule stage at all. This is the same rule the declared ceilings
+follow, and for the same reason.
+
+### 12.8.1 Three encodings that hide the content, all found by measuring
+
+None of these is visible from reading code, and each one silently costs the
+detection it was built for.
+
+| what arrives | why it hides | measured |
+|---|---|---|
+| `\xHEX` | PostgreSQL renders a binary column that way, and Quell renders any non-UTF-8 value that way. Sixteen symbols read as *less* random than prose | 200 KB of ciphertext: **not encrypted** at 80.5%; decoded, **encrypted** at 99.97% |
+| base64 padding | `=` lands at a fixed stride once values are concatenated, and pattern tests correctly call that regular | 5,000 encrypted names: **not encrypted**, at 100.65% entropy |
+| base64 line wrapping | `encode(bytea,'base64')` wraps at 76 characters, as every MIME encoder does; a decoder that does not expect the break rejects real ciphertext | the same column, still **not encrypted**, until the break was stripped |
+
+So values are decoded before they are sent, under guards strict enough that a
+wrong decode is the greater risk: a value must be long enough, a whole number of
+base64 groups, drawn only from the alphabet, and it must round-trip. Measured:
+that rejects all 4,000 values of a fixed-width identifier column that is base64
+by accident, and a column that genuinely is base64 of readable text reads
+not-encrypted before and after decoding.
+
+**One more thing the shape decides.** Ask about whole rows and the answer is
+always no: the untouched columns dilute the signal past recognition, measured at
+every mixture up to 90% of the row encrypted. Ask per column and the same data
+comes back encrypted. The row key is skipped -- ciphertext in a key would be a
+different row, not a rewritten one -- and the sample is taken at a stride across
+the window rather than from the front, because an analyser reads a bounded
+prefix and an attacker who leaves the first rows alone would otherwise be
+invisible.
+
 ## 12.4 The one hard dependency: transaction boundary
 
 `DBWatchEvent` **has** a `transaction_id` field. It is assigned by nothing: the

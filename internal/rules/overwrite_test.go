@@ -563,3 +563,112 @@ func TestSecondaryRelationsDoNotPrintUnmeasuredShares(t *testing.T) {
 			unsized.Explanation)
 	}
 }
+
+// ow builds a window that rewrote n rows of one relation.
+func ow(relation string, n int) features.Set {
+	return features.Set{Overwritten: []features.RelationOverwrite{
+		{Relation: relation, RowsRewritten: n, CountExact: true, TableSize: n * 2, SizeKnown: true, Share: 0.5},
+	}}
+}
+
+// THE POINT OF THE WHOLE INTEGRATION. With no ceiling declared the detector
+// says it cannot judge -- a migration and an attack are the same evidence by
+// volume. A content analyser saying the new values are encrypted separates
+// them, on the first day, with nothing configured by anyone.
+func TestEncryptedValuesRaiseWithNoCeilingDeclared(t *testing.T) {
+	f := ow("qw.invoices", 3600)
+
+	blind := rules.EvaluateOverwrite(f, rules.Config{})
+	if blind.Verdict != rules.VerdictUndecidable {
+		t.Fatalf("precondition: with no ceiling this must be undecidable, got %q", blind.Verdict)
+	}
+
+	seeing := rules.EvaluateOverwrite(f, rules.Config{
+		Encrypted: []rules.EncryptedColumn{{Relation: "qw.invoices", Column: "memo", Rows: 3600}},
+	})
+	if seeing.Verdict != rules.VerdictFinding || seeing.Severity != rules.SeverityHigh {
+		t.Errorf("encrypted values did not raise: %q/%q -- %s", seeing.Verdict, seeing.Severity, seeing.Explanation)
+	}
+	if !strings.Contains(seeing.Explanation, "qw.invoices.memo") || !strings.Contains(seeing.Explanation, "encrypted") {
+		t.Errorf("the explanation does not name what was found: %q", seeing.Explanation)
+	}
+	var found bool
+	for _, c := range seeing.Checks {
+		if c.Name == "content-analysis" && c.Applied && c.Raises {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no raising content-analysis check on the finding: %+v", seeing.Checks)
+	}
+}
+
+// IT MAY NEVER SILENCE. An analyser reporting nothing encrypted is not evidence
+// that a window is fine: overwriting every row with one word destroys a
+// database and is correctly not encryption. A ceiling that was crossed stays
+// crossed.
+func TestContentAnalysisCannotSilenceAFinding(t *testing.T) {
+	f := ow("qw.invoices", 3600)
+	cfg := rules.Config{RewriteLimits: map[string]int{"qw.invoices": 400}}
+	withCeiling := rules.EvaluateOverwrite(f, cfg)
+	if withCeiling.Verdict != rules.VerdictFinding {
+		t.Fatalf("precondition: the ceiling alone must raise, got %q", withCeiling.Verdict)
+	}
+	// An empty verdict list is what "the analyser found nothing" looks like.
+	cfg.Encrypted = nil
+	if got := rules.EvaluateOverwrite(f, cfg); got.Verdict != rules.VerdictFinding || got.Severity != withCeiling.Severity {
+		t.Errorf("an absent encryption verdict changed the finding: %q/%q", got.Verdict, got.Severity)
+	}
+	// And a verdict about a relation this window never rewrote changes nothing.
+	cfg.Encrypted = []rules.EncryptedColumn{{Relation: "qw.somewhere_else", Column: "blob", Rows: 10}}
+	got := rules.EvaluateOverwrite(f, cfg)
+	if len(got.Encrypted) != 0 {
+		t.Errorf("a verdict about an untouched relation was carried onto the finding: %+v", got.Encrypted)
+	}
+	for _, r := range got.Relations {
+		if r == "qw.somewhere_else" {
+			t.Errorf("an untouched relation reached the finding's relations: %v", got.Relations)
+		}
+	}
+}
+
+// A SAMPLE PROVES PRESENCE, NEVER TOTALITY. The analyser saw part of the
+// window, so the sentence says encryption was found among the values -- not
+// that every row carries it, which a sample cannot establish.
+func TestASampledVerdictClaimsPresenceNotTotality(t *testing.T) {
+	f := ow("qw.invoices", 400000)
+	whole := rules.EvaluateOverwrite(f, rules.Config{
+		Encrypted: []rules.EncryptedColumn{{Relation: "qw.invoices", Column: "memo", Rows: 400000}},
+	})
+	part := rules.EvaluateOverwrite(f, rules.Config{
+		Encrypted: []rules.EncryptedColumn{{Relation: "qw.invoices", Column: "memo", Rows: 900, Sampled: true}},
+	})
+	if !strings.Contains(whole.Explanation, "the values now held by") {
+		t.Errorf("an unsampled verdict should speak for the window: %q", whole.Explanation)
+	}
+	if !strings.Contains(part.Explanation, "were found among") {
+		t.Errorf("a sampled verdict must not speak for rows it never saw: %q", part.Explanation)
+	}
+	if whole.FindingID != "" && whole.FindingID == part.FindingID {
+		t.Error("a sampled and an unsampled verdict share an identity")
+	}
+}
+
+// The verdict is evidence, so it is part of the identity: two windows alike in
+// every other way but differing in what an analyser found are two findings.
+func TestTheEncryptionVerdictIsPartOfTheIdentity(t *testing.T) {
+	f := ow("qw.invoices", 3600)
+	base := rules.EvaluateOverwrite(f, rules.Config{}).WithIdentity("db")
+	enc := rules.EvaluateOverwrite(f, rules.Config{
+		Encrypted: []rules.EncryptedColumn{{Relation: "qw.invoices", Column: "memo", Rows: 3600}},
+	}).WithIdentity("db")
+	other := rules.EvaluateOverwrite(f, rules.Config{
+		Encrypted: []rules.EncryptedColumn{{Relation: "qw.invoices", Column: "notes", Rows: 3600}},
+	}).WithIdentity("db")
+	if base.FindingID == enc.FindingID {
+		t.Error("finding an encrypted column did not change the identity")
+	}
+	if enc.FindingID == other.FindingID {
+		t.Error("two different encrypted columns share an identity")
+	}
+}

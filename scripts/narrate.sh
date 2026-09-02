@@ -32,10 +32,12 @@ command -v ffmpeg >/dev/null  || { echo "no ffmpeg"; exit 1; }
 # than one that was imagined.
 LINES=(
   "0|8|Quell is watching one PostgreSQL database through its replication stream. Nothing is installed on it."
-  "9|6|First, ordinary work. A purge, a reload, a backfill. Nothing raised."
-  "15|8|Then one transaction deletes ninety-five percent of a table. Quell names the table, the transaction, and the recovery point."
-  "23|8|Next, nothing is deleted at all. But three thousand six hundred invoice rows are changed in place, past a limit the customer set."
-  "31|15|Finally, nothing is destroyed. Sixteen thousand rows are copied into a staging table in one transaction. Quell sees the copy land, not the read that filled it. Three detectors, three different questions, one stream of evidence."
+  "9|4|First, ordinary work. Nothing raised."
+  "14|4|Then one transaction deletes ninety-five percent of a table."
+  "18|4|Next, nothing deleted — rows encrypted in place."
+  "23|4|Then nothing destroyed. Rows copied to a staging table."
+  "27|7|Last, a table nobody set a limit on. Quell could only say it was unable to judge."
+  "35|14|Elastio's encryption detector read the values Quell captured, and found ciphertext. Same window, same evidence, nothing configured in between. Quell says what happened to the data. The detector says what the data now is."
 )
 
 dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$SRC")

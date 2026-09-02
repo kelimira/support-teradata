@@ -129,6 +129,11 @@ type Check struct {
 // 2). Edit both, bump both -- the rule the paragraph above exists to state, and
 // missed on this branch's first two commits.
 //
+// RulesetVersion 7 -> 8 on 2026-09-02: a content analyser's verdict now
+// reaches the overwrite detector, so a window whose rewritten values are
+// encrypted is a finding whatever ceiling was or was not declared. Identical
+// evidence plus a verdict publishes different output.
+//
 // RulesetVersion 6 -> 7 on 2026-09-02: the coverage record carries its
 // lineage -- a position means nothing outside one, and failover can reissue
 // a position on a new history -- and the gap's sentence is derived from the
@@ -157,9 +162,28 @@ type Check struct {
 // missed on #191 itself and found by an outside review -- exactly the case the
 // paragraph above now exists to prevent.
 const (
-	RulesetVersion = "7"
+	RulesetVersion = "8"
 	FeatureVersion = "4"
 )
+
+// EncryptedColumn is a content analyser's verdict about one column a window
+// rewrote: the values it now holds are encrypted.
+//
+// Quell does not compute this and cannot. The change log carries the bytes;
+// reading them is content analysis, which happens outside the decision path
+// and arrives here as recorded evidence -- the same treatment table sizes get,
+// and for the same reason: the finding must be reproducible from the record
+// months later.
+type EncryptedColumn struct {
+	Relation string `json:"relation"`
+	Column   string `json:"column"`
+	// Rows is how many rewritten rows contributed values to the verdict.
+	Rows int `json:"rows"`
+	// Sampled is true when the analyser saw part of the window rather than
+	// all of it. The claim is then "encryption is present", never "every row
+	// is encrypted" -- a sample can prove the first and never the second.
+	Sampled bool `json:"sampled"`
+}
 
 // Coverage is one observation of a hole in the record. Each observation is
 // its own event with its own time; grouping observations into an episode is
@@ -281,6 +305,13 @@ type Finding struct {
 	// same window read from the file and from the bus is still one finding.
 	WindowClosedBy string `json:"window_closed_by,omitempty"`
 
+	// Encrypted is what a content analyser said about the values this window
+	// wrote. It RAISES and never suppresses: an analyser reporting "not
+	// encrypted" is not evidence that a window is fine, because overwriting
+	// every row with one word destroys a database just as thoroughly and is
+	// correctly not encryption. Silence here must stay silence.
+	Encrypted []EncryptedColumn `json:"encrypted_columns,omitempty"`
+
 	// Coverage is the record's own hole, on a coverage-gap finding: which
 	// slot, why, when it was observed, and the last position acknowledged --
 	// everything after that position is unobserved. Part of the identity,
@@ -382,6 +413,9 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 	fmt.Fprint(h, "\x01gaps\x00")
 	for _, g := range f.Gaps {
 		fmt.Fprintf(h, "%s\x00%d\x00", g.Relation, g.Unexplained)
+	}
+	for _, e := range f.Encrypted {
+		fmt.Fprintf(h, "\x01enc\x00%s\x00%s\x00%d\x00%t\x00", e.Relation, e.Column, e.Rows, e.Sampled)
 	}
 	if c := f.Coverage; c != nil {
 		fmt.Fprintf(h, "\x01coverage\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
@@ -812,6 +846,11 @@ type Config struct {
 	// most a table is expected to receive in one window. A staging table a
 	// customer says should never take a bulk load is the one worth watching.
 	CopyLimits map[string]int
+
+	// Encrypted carries a content analyser's verdicts into the rule stage,
+	// keyed by relation and column. Supplied by the caller from a recorded
+	// file, never fetched here: the decision path holds no network connection.
+	Encrypted []EncryptedColumn
 
 	// RewriteLimits is the same idea for the overwrite detector, and a SEPARATE
 	// map on purpose.
@@ -1313,7 +1352,88 @@ func EvaluateOverwrite(f features.Set, cfg Config) Finding {
 			Detail: "every relation rewritten stayed within the limit declared for it"}}
 		out.Explanation = "rows were rewritten in place, all within their declared limits"
 	}
+
+	// CONTENT ANALYSIS RAISES, AND ONLY RAISES. It runs after the ceiling
+	// logic and can turn any verdict above into a finding; it can never turn a
+	// finding into silence. An analyser saying "not encrypted" is not evidence
+	// that a window is fine -- overwriting every row with a single word
+	// destroys a database and is correctly not encryption -- so a "no" here
+	// changes nothing at all.
+	//
+	// This is what lets the detector work on the first day, for a customer who
+	// has declared no ceiling: a legitimate migration writes readable values
+	// and an attacker writes ciphertext, which is the one thing that separates
+	// them and the one thing volume never could.
+	if enc := encryptedAmong(cfg.Encrypted, f.Overwritten); len(enc) > 0 {
+		out.Encrypted = enc
+		out.Verdict, out.Severity = VerdictFinding, SeverityHigh
+		rels := make([]string, 0, len(enc))
+		for _, e := range enc {
+			if !contains(rels, e.Relation) {
+				rels = append(rels, e.Relation)
+			}
+		}
+		for _, r := range out.Relations {
+			if !contains(rels, r) {
+				rels = append(rels, r)
+			}
+		}
+		sort.Strings(rels)
+		out.Relations = rels
+		out.Checks = append(out.Checks, Check{
+			Name: "content-analysis", Applied: true, Raises: true,
+			Detail: describeEncrypted(enc),
+		})
+		out.Explanation = describeEncrypted(enc) + ". " + out.Explanation
+	}
 	return out
+}
+
+// encryptedAmong keeps the verdicts that describe a relation this window
+// actually rewrote. A verdict about some other relation is not evidence about
+// this one, and carrying it would put a table the window never touched into
+// the finding's relations and its correlation key.
+func encryptedAmong(verdicts []EncryptedColumn, rewritten []features.RelationOverwrite) []EncryptedColumn {
+	if len(verdicts) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(rewritten))
+	for _, o := range rewritten {
+		seen[o.Relation] = true
+	}
+	out := make([]EncryptedColumn, 0, len(verdicts))
+	for _, v := range verdicts {
+		if seen[v.Relation] {
+			out = append(out, v)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Relation != out[j].Relation {
+			return out[i].Relation < out[j].Relation
+		}
+		return out[i].Column < out[j].Column
+	})
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// describeEncrypted is the sentence a finding leads with when an analyser found
+// ciphertext. It hedges where the evidence hedges: a sampled verdict says
+// encryption is PRESENT, never that every row carries it.
+func describeEncrypted(enc []EncryptedColumn) string {
+	parts := make([]string, 0, len(enc))
+	sampled := false
+	for _, e := range enc {
+		parts = append(parts, fmt.Sprintf("%s.%s", e.Relation, e.Column))
+		sampled = sampled || e.Sampled
+	}
+	what := "the values now held by " + strings.Join(parts, ", ") + " are encrypted"
+	if sampled {
+		what = "encrypted values were found among those now held by " + strings.Join(parts, ", ")
+	}
+	return what + ", which a legitimate rewrite does not produce"
 }
 
 // EvaluateCopy is the third detector: rows copied INTO a relation.

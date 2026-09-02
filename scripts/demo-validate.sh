@@ -142,17 +142,64 @@ sev = sorted(r.get("severity", "?") for r in rows)
 print(len(rows), ",".join(sev))
 ENDPY
 read -r board_n board_sev < "$WORK/board.txt"
-# SIX, one per beat plus the second detector's quiet verdict on beat 2: beat 1
-# quiet, beat 2 quiet from both detectors, then a HIGH from each of the three
-# detectors. The mix is asserted rather than the count alone -- six incidents of
-# the wrong severities is not the board this demo is supposed to produce.
-[ "${board_n:-0}" = "6" ] \
-  && ok "the dashboard holds every beat ($board_sev)" \
-  || bad "the dashboard holds ${board_n:-0} incidents, want 6" "$(cat "$WORK/board.txt")"
-[ "${board_sev:-}" = "HIGH,HIGH,HIGH,INFO,INFO,INFO" ] \
-  && ok "three HIGH findings, one per detector, and three quiet beats" \
-  || bad "the severity mix is ${board_sev:-none}, want HIGH,HIGH,HIGH,INFO,INFO,INFO" \
-         "$(cat "$WORK/board.txt")"
+# SEVEN: the quiet verdicts from the early beats, a HIGH from each of the three
+# detectors, and beat 6's HIGH -- the rewrite that no ceiling covered and that
+# only content analysis could call. Beat 6's FIRST verdict is deliberately not
+# posted: it is the argument for why there is not a finding yet, and the board
+# is where findings go.
+#
+# The mix is asserted rather than the count alone -- seven incidents of the
+# wrong severities is not the board this demo is supposed to produce.
+#
+# WITHOUT THE DETECTOR INSTALLED there are six, and that is a legitimate run
+# rather than a failure: scripts/ask-ed.py exits non-zero and the beat stops at
+# the honest answer. Both boards are accepted, and which one this was is said
+# out loud, because a silently-degraded demo is how the missing half goes
+# unnoticed.
+if [ "${board_n:-0}" = "7" ]; then
+  ok "the dashboard holds every beat, content analysis included ($board_sev)"
+  [ "${board_sev:-}" = "HIGH,HIGH,HIGH,HIGH,INFO,INFO,INFO" ] \
+    && ok "four HIGH findings -- three detectors plus the encrypted rewrite -- and three quiet beats" \
+    || bad "the severity mix is ${board_sev:-none}, want HIGH,HIGH,HIGH,HIGH,INFO,INFO,INFO" \
+           "$(cat "$WORK/board.txt")"
+elif [ "${board_n:-0}" = "6" ]; then
+  ok "the dashboard holds every beat ($board_sev) -- WITHOUT the encryption detector, so beat 6 stopped at its first verdict"
+  [ "${board_sev:-}" = "HIGH,HIGH,HIGH,INFO,INFO,INFO" ] \
+    && ok "three HIGH findings, one per detector, and three quiet beats" \
+    || bad "the severity mix is ${board_sev:-none}, want HIGH,HIGH,HIGH,INFO,INFO,INFO" \
+           "$(cat "$WORK/board.txt")"
+else
+  bad "the dashboard holds ${board_n:-0} incidents, want 7 (or 6 without the encryption detector)" "$(cat "$WORK/board.txt")"
+fi
+
+# BEAT 6, the one that needs something outside Quell. Checked for the sentence
+# rather than the severity: a HIGH that did not come from content analysis would
+# pass a severity check and prove nothing about the seam this beat exists to
+# show. Skipped, with a word, when the detector was not installed.
+if [ "${board_n:-0}" = "7" ]; then
+  enc=$(python3 -c "
+import json,sys
+rows=[r for r in json.load(open(sys.argv[1])) if r]
+hi=[r for r in rows if r.get('severity')=='HIGH' and 'encrypted' in (r.get('title','')+r.get('summary','')).lower()]
+print(hi[0]['id'] if hi else '')
+" "$WORK/incidents.json" 2>/dev/null)
+  if [ -z "$enc" ]; then
+    bad "no incident on the board mentions encryption; beat 6's second verdict did not reach it"
+  else
+    curl -fsS "$UI/signals/incident/$enc" > "$WORK/enc.json" 2>/dev/null
+    encsig=$(cat "$WORK/enc.json" 2>/dev/null)
+    printf '%s' "$encsig" | grep -q '"content-analysis"' \
+      && ok "the encrypted-rewrite incident names content-analysis as what raised it" \
+      || bad "the encrypted-rewrite incident does not say content analysis raised it" \
+             "$(printf '%s' "$encsig" | head -c 200)"
+    printf '%s' "$encsig" | grep -q 'no rewrite limit is declared' \
+      && ok "and still says no ceiling was declared, which is why Quell alone could not call it" \
+      || bad "the incident does not record that no ceiling covered the table" \
+             "$(printf '%s' "$encsig" | head -c 200)"
+  fi
+else
+  ok "beat 6's content analysis was not exercised (the detector is not installed here)"
+fi
 
 case "${board_sev:-}" in
   *HIGH*) ok "the destructive beat is HIGH on the board" ;;
