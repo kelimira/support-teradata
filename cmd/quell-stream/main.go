@@ -470,12 +470,21 @@ func reportRetention(ctx context.Context, dsn, slot, sourceID, lineage, signalPa
 		fmt.Fprintf(os.Stderr, "retention: could not look: %v\n", err)
 		return
 	}
-	fmt.Fprintln(os.Stderr, retentionLine(obs, slot))
+	// ONE SENTENCE FOR A GAP, on the terminal and on the signal. The terminal
+	// used to print retentionLine, which has no ledger and said the discarded
+	// range "was never read" -- false whenever the ledger was ahead of the
+	// acknowledgement -- while the signal beside it carried the boundary.
+	f, gap := gapFinding(obs, slot, sourceID, lineage, time.Now(), lastAccepted(ctx, led, sourceID, lineage))
+	if gap {
+		fmt.Fprintln(os.Stderr, "retention: COVERAGE GAP -- "+f.Explanation)
+	} else {
+		fmt.Fprintln(os.Stderr, retentionLine(obs, slot))
+	}
 	if signalPath == "" {
 		return
 	}
 	var s *qsignal.Signal
-	if f, ok := gapFinding(obs, slot, sourceID, time.Now(), lastAccepted(ctx, led, sourceID, lineage)); ok {
+	if gap {
 		if sg, ok := qsignal.FromFinding(f); ok {
 			s = &sg
 		}
@@ -505,29 +514,20 @@ func reportRetention(ctx context.Context, dsn, slot, sourceID, lineage, signalPa
 // server's position can trail what Quell holds, and it was once published as
 // "nothing after this was observed" -- false whenever the two differ. The
 // server's position is carried beside it as server state.
-func gapFinding(obs retention.Observation, slot, sourceID string, at time.Time, lastAccepted string) (rules.Finding, bool) {
-	var reason, why string
+func gapFinding(obs retention.Observation, slot, sourceID, lineage string, at time.Time, lastAccepted string) (rules.Finding, bool) {
+	var reason string
 	switch {
 	case !obs.Exists:
 		reason = "missing"
-		why = fmt.Sprintf("replication slot %q does not exist; the position it held is gone with it", slot)
 	case strings.EqualFold(obs.Status, "lost"):
 		reason = "lost"
-		why = fmt.Sprintf("the server reports replication slot %q as lost; write-ahead log it still "+
-			"required has been discarded", slot)
 	default:
 		return rules.Finding{}, false
 	}
-	cov := &rules.Coverage{Slot: slot, Reason: reason, ObservedAt: at.UTC().Format(time.RFC3339Nano),
-		LastAccepted: lastAccepted}
-	if lastAccepted != "" {
-		why += fmt.Sprintf("; Quell holds evidence through %s, and what committed after it is unknown", lastAccepted)
-	} else {
-		why += "; Quell holds no evidence for this source, so no boundary can be stated"
-	}
+	cov := &rules.Coverage{Slot: slot, Lineage: lineage, Reason: reason,
+		ObservedAt: at.UTC().Format(time.RFC3339Nano), LastAccepted: lastAccepted}
 	if obs.Exists && obs.ConfirmedFlushLSN != 0 {
 		cov.ServerConfirmed = lsn(obs.ConfirmedFlushLSN)
-		why += fmt.Sprintf(" (the server had confirmed %s)", cov.ServerConfirmed)
 	}
 	f := rules.Finding{
 		RulesetVersion: rules.RulesetVersion,
@@ -536,10 +536,59 @@ func gapFinding(obs retention.Observation, slot, sourceID string, at time.Time, 
 		Verdict:        rules.VerdictUndecidable,
 		Severity:       rules.SeverityNone,
 		Coverage:       cov,
-		Checks:         []rules.Check{{Name: "replication-slot", Applied: true, Detail: why}},
-		Explanation:    strings.TrimPrefix(retentionLine(obs, slot), "retention: "),
+		Checks:         []rules.Check{{Name: "replication-slot", Applied: true, Detail: gapDetail(cov)}},
+		Explanation:    gapExplanation(sourceID, cov),
 	}
 	return f.WithIdentity(sourceID), true
+}
+
+// gapDetail is the structured check's sentence and gapExplanation the
+// finding's, BOTH FROM THE ONE RECORD, so they cannot disagree about the same
+// boundary. The explanation had come from retentionLine, which has no ledger,
+// and said the discarded range "was never read" beside a check saying the
+// ledger holds it.
+func gapDetail(c *rules.Coverage) string {
+	var b strings.Builder
+	switch c.Reason {
+	case "missing":
+		fmt.Fprintf(&b, "replication slot %q does not exist; the position it held went with it", c.Slot)
+	default:
+		fmt.Fprintf(&b, "the server reports replication slot %q as lost; write-ahead log it still "+
+			"required has been discarded", c.Slot)
+	}
+	if c.LastAccepted != "" {
+		fmt.Fprintf(&b, "; Quell holds evidence through %s on lineage %s, and what committed after it is unknown",
+			c.LastAccepted, c.Lineage)
+	} else {
+		fmt.Fprintf(&b, "; Quell holds no evidence for lineage %s, so no boundary can be stated", c.Lineage)
+	}
+	if c.ServerConfirmed != "" {
+		fmt.Fprintf(&b, " (the server had confirmed %s)", c.ServerConfirmed)
+	}
+	return b.String()
+}
+
+func gapExplanation(sourceID string, c *rules.Coverage) string {
+	var b strings.Builder
+	switch c.Reason {
+	case "missing":
+		fmt.Fprintf(&b, "replication slot %s is gone, and the position it held went with it. ", c.Slot)
+	default:
+		fmt.Fprintf(&b, "the server reports replication slot %s as lost, so write-ahead log this slot still "+
+			"required has been discarded. ", c.Slot)
+	}
+	if c.LastAccepted != "" {
+		fmt.Fprintf(&b, "Quell holds evidence for source %s on lineage %s through %s; what committed after "+
+			"that is unknown and cannot be read from this source", sourceID, c.Lineage, c.LastAccepted)
+	} else {
+		fmt.Fprintf(&b, "Quell holds no evidence for source %s on lineage %s, so no boundary can be stated, "+
+			"and what committed cannot be read from this source", sourceID, c.Lineage)
+	}
+	if c.ServerConfirmed != "" {
+		fmt.Fprintf(&b, " (the server had confirmed %s)", c.ServerConfirmed)
+	}
+	b.WriteString(". Silence from this source is not evidence that nothing happened")
+	return b.String()
 }
 
 // lsn renders a position the way PostgreSQL prints one.
@@ -567,15 +616,21 @@ func retentionLine(obs retention.Observation, slot string) string {
 	//
 	// So a lost slot is not a status word inside a sentence about megabytes. It
 	// is the sentence.
+	// The two gap branches are the SAFE FALLBACK for a caller with no ledger
+	// in hand -- they claim no boundary and never say what was or was not
+	// read, because this function cannot know. reportRetention does not print
+	// them: it has the ledger, and prints the gap finding's own sentence. They
+	// stay so that a vanished slot is never described by the cost report
+	// below as holding 0 bytes with an empty status, which reads as healthy.
 	if !obs.Exists {
-		return fmt.Sprintf("retention: COVERAGE GAP -- slot %s is gone, so the position it held is gone with it; "+
-			"anything committed since the last acknowledgement cannot be read from this source, and silence "+
-			"from it is not evidence that nothing happened", slot)
+		return fmt.Sprintf("retention: COVERAGE GAP -- slot %s is gone, and the position it held went with it; "+
+			"what committed after Quell's last accepted evidence cannot be read from this source, and "+
+			"silence from it is not evidence that nothing happened", slot)
 	}
 	if strings.EqualFold(obs.Status, "lost") {
 		return fmt.Sprintf("retention: COVERAGE GAP -- the server reports slot %s as lost, so write-ahead log this "+
-			"slot still required has already been discarded. Whatever committed in the discarded range was never "+
-			"read and cannot be re-read; silence from this source is not evidence that nothing happened", slot)
+			"slot still required has been discarded. What the discarded range held cannot be re-read from "+
+			"this source; silence from this source is not evidence that nothing happened", slot)
 	}
 
 	// Three states, not two. "The server would not say" is not "there is no

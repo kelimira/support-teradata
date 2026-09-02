@@ -129,6 +129,13 @@ type Check struct {
 // 2). Edit both, bump both -- the rule the paragraph above exists to state, and
 // missed on this branch's first two commits.
 //
+// RulesetVersion 6 -> 7 on 2026-09-02: the coverage record carries its
+// lineage -- a position means nothing outside one, and failover can reissue
+// a position on a new history -- and the gap's sentence is derived from the
+// same record as its structured check, where it had still been the
+// terminal's server-based wording and could say "never read" beside a check
+// saying the ledger holds it. Same outside review, third round.
+//
 // RulesetVersion 5 -> 6 on 2026-09-02: the coverage record's boundary is now
 // the position Quell's ledger durably holds, with the server's confirmed
 // position carried separately; it had published the server's position as
@@ -150,7 +157,7 @@ type Check struct {
 // missed on #191 itself and found by an outside review -- exactly the case the
 // paragraph above now exists to prevent.
 const (
-	RulesetVersion = "6"
+	RulesetVersion = "7"
 	FeatureVersion = "4"
 )
 
@@ -159,6 +166,11 @@ const (
 // the platform's correlation, as it is for every other finding.
 type Coverage struct {
 	Slot string `json:"slot"`
+	// Lineage is the history the positions below belong to. A position is
+	// meaningful only within one -- a failover can reissue a position on a
+	// new history -- which is why transaction identity is (source, lineage,
+	// position) and why this record must say which one it means.
+	Lineage string `json:"lineage"`
 	// Reason is "lost" -- the server discarded write-ahead log the slot still
 	// required -- or "missing", the slot is gone.
 	Reason string `json:"reason"`
@@ -372,8 +384,8 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 		fmt.Fprintf(h, "%s\x00%d\x00", g.Relation, g.Unexplained)
 	}
 	if c := f.Coverage; c != nil {
-		fmt.Fprintf(h, "\x01coverage\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
-			c.Slot, c.Reason, c.ObservedAt, c.LastAccepted, c.ServerConfirmed)
+		fmt.Fprintf(h, "\x01coverage\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
+			c.Slot, c.Lineage, c.Reason, c.ObservedAt, c.LastAccepted, c.ServerConfirmed)
 	}
 	f.FindingID = hex.EncodeToString(h.Sum(nil))[:16]
 	return f

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -671,7 +672,7 @@ func TestACoverageGapBecomesAPlatformSignal(t *testing.T) {
 		{Slot: "s", Exists: false},
 		{Slot: "s", Exists: true, Status: "lost", HeldBytes: 1 << 20},
 	} {
-		f, ok := gapFinding(obs, "s", "db", time.Unix(0, 0), "0/200")
+		f, ok := gapFinding(obs, "s", "db", "1", time.Unix(0, 0), "0/200")
 		if !ok {
 			t.Fatalf("%+v produced no gap finding", obs)
 		}
@@ -692,7 +693,7 @@ func TestACoverageGapBecomesAPlatformSignal(t *testing.T) {
 			t.Errorf("%+v: signal file not written: %v\n%s", obs, err, b)
 		}
 	}
-	if _, ok := gapFinding(retention.Observation{Slot: "s", Exists: true, Status: "reserved"}, "s", "db", time.Unix(0, 0), "0/200"); ok {
+	if _, ok := gapFinding(retention.Observation{Slot: "s", Exists: true, Status: "reserved"}, "s", "db", "1", time.Unix(0, 0), "0/200"); ok {
 		t.Error("a healthy slot produced a gap finding")
 	}
 	if err := qsignal.Write(path, nil); err != nil {
@@ -717,10 +718,10 @@ func TestCoverageGapsAreDistinctTimedObservations(t *testing.T) {
 	missingA := retention.Observation{Slot: "slot-a", Exists: false}
 	lostB := retention.Observation{Slot: "slot-b", Exists: true, Status: "lost", ConfirmedFlushLSN: 0x1_0000_1009}
 
-	a, _ := gapFinding(missingA, "slot-a", "db", t0, "0/200")
-	b, _ := gapFinding(lostB, "slot-b", "db", t0, "0/200")
-	later, _ := gapFinding(missingA, "slot-a", "db", t1, "0/200")
-	same, _ := gapFinding(missingA, "slot-a", "db", t0, "0/200")
+	a, _ := gapFinding(missingA, "slot-a", "db", "1", t0, "0/200")
+	b, _ := gapFinding(lostB, "slot-b", "db", "1", t0, "0/200")
+	later, _ := gapFinding(missingA, "slot-a", "db", "1", t1, "0/200")
+	same, _ := gapFinding(missingA, "slot-a", "db", "1", t0, "0/200")
 
 	if a.FindingID == b.FindingID {
 		t.Errorf("a missing slot-a and a lost slot-b share id %s", a.FindingID)
@@ -755,7 +756,7 @@ func TestTheGapBoundaryIsWhatTheLedgerHoldsNotWhatTheServerConfirmed(t *testing.
 
 	// Lost slot: the server had confirmed 0/100; the ledger holds through 0/200.
 	lost := retention.Observation{Slot: "s", Exists: true, Status: "lost", ConfirmedFlushLSN: 0x100}
-	f, ok := gapFinding(lost, "s", "db", t0, "0/200")
+	f, ok := gapFinding(lost, "s", "db", "1", t0, "0/200")
 	if !ok {
 		t.Fatal("no gap finding for a lost slot")
 	}
@@ -769,14 +770,14 @@ func TestTheGapBoundaryIsWhatTheLedgerHoldsNotWhatTheServerConfirmed(t *testing.
 
 	// Missing slot: the server has nothing to say; the ledger still does.
 	missing := retention.Observation{Slot: "s", Exists: false}
-	f, _ = gapFinding(missing, "s", "db", t0, "0/200")
+	f, _ = gapFinding(missing, "s", "db", "1", t0, "0/200")
 	if f.Coverage.LastAccepted != "0/200" || f.Coverage.ServerConfirmed != "" {
 		t.Errorf("missing slot: boundary %q, server %q; want the ledger's 0/200 and no server position",
 			f.Coverage.LastAccepted, f.Coverage.ServerConfirmed)
 	}
 
 	// No evidence at all: say so, rather than an empty field that reads as "from the start".
-	f, _ = gapFinding(missing, "s", "db", t0, "")
+	f, _ = gapFinding(missing, "s", "db", "1", t0, "")
 	if f.Coverage.LastAccepted != "" || !strings.Contains(f.Checks[0].Detail, "no boundary can be stated") {
 		t.Errorf("an empty ledger did not say so: %+v %q", f.Coverage, f.Checks[0].Detail)
 	}
@@ -807,5 +808,60 @@ func TestTheGapBoundaryIsWhatTheLedgerHoldsNotWhatTheServerConfirmed(t *testing.
 	}
 	if got := lastAccepted(context.Background(), led, "db", "2"); got != "" {
 		t.Errorf("a lineage the ledger has never seen reported %q", got)
+	}
+}
+
+// THE SERIALIZED SIGNAL is what the platform reads, so it is what is pinned:
+// the boundary says which lineage it belongs to -- a position means nothing
+// outside one, and failover can reissue it on a new history -- and the
+// headline sentence tells the same story as the structured check. It had
+// still been the terminal's server-based wording, saying the discarded range
+// "was never read" beside a check saying the ledger holds it.
+func TestTheCoverageSignalNamesItsLineageAndTellsOneStory(t *testing.T) {
+	t0 := time.Date(2026, 9, 2, 10, 0, 0, 0, time.UTC)
+	lost := retention.Observation{Slot: "s", Exists: true, Status: "lost", ConfirmedFlushLSN: 0x100}
+
+	f, _ := gapFinding(lost, "s", "db", "1", t0, "0/200")
+	sg, _ := qsignal.FromFinding(f)
+	b, err := json.Marshal(sg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := string(b)
+	if !strings.Contains(wire, `"lineage":"1"`) {
+		t.Errorf("the platform cannot tell which history 0/200 belongs to:\n%s", wire)
+	}
+	for _, stale := range []string{"never read", "since the last acknowledgement"} {
+		if strings.Contains(wire, stale) {
+			t.Errorf("the signal still makes the server-based claim %q:\n%s", stale, wire)
+		}
+	}
+	for _, want := range []string{"lineage 1", "through 0/200", "unknown", "the server had confirmed 0/100"} {
+		if !strings.Contains(sg.Explanation, want) {
+			t.Errorf("the headline lacks %q: %q", want, sg.Explanation)
+		}
+	}
+
+	// Two histories that reuse a position are two records with two ids.
+	other, _ := gapFinding(lost, "s", "db", "2", t0, "0/200")
+	if other.FindingID == f.FindingID {
+		t.Errorf("lineages 1 and 2 at 0/200 share id %s", f.FindingID)
+	}
+	if other.Coverage.Lineage != "2" || f.Coverage.Lineage != "1" {
+		t.Errorf("lineage not carried: %q and %q", f.Coverage.Lineage, other.Coverage.Lineage)
+	}
+
+	// The missing-slot headline says the same thing the check does.
+	m, _ := gapFinding(retention.Observation{Slot: "s", Exists: false}, "s", "db", "1", t0, "0/200")
+	if strings.Contains(m.Explanation, "since the last acknowledgement") || !strings.Contains(m.Explanation, "through 0/200") {
+		t.Errorf("missing-slot headline: %q", m.Explanation)
+	}
+
+	// The terminal fallback, which has no ledger, claims no boundary and no reading.
+	for _, obs := range []retention.Observation{lost, {Slot: "s", Exists: false}} {
+		line := retentionLine(obs, "s")
+		if strings.Contains(line, "never read") || strings.Contains(line, "0/") {
+			t.Errorf("the ledger-less line claims what it cannot know: %q", line)
+		}
 	}
 }
