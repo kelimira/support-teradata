@@ -809,3 +809,29 @@ func TestTheWindowRuleIsNotPartOfTheIdentity(t *testing.T) {
 		t.Errorf("the window rule changed the identity: %q vs %q", a.FindingID, b.FindingID)
 	}
 }
+
+// Coverage is evidence about the record itself, so it is part of the identity:
+// which slot, why, when it was observed, and from what position. Without it
+// every gap on a source hashed to one id.
+func TestCoverageIsPartOfTheIdentity(t *testing.T) {
+	base := rules.Finding{Detector: rules.DetectorCoverageGap, Verdict: rules.VerdictUndecidable,
+		Coverage: &rules.Coverage{Slot: "s", Reason: "lost", ObservedAt: "2026-09-02T10:00:00Z", LastAcknowledged: "1/1009"}}
+	a := base.WithIdentity("db")
+	for name, mutate := range map[string]func(*rules.Coverage){
+		"slot":     func(c *rules.Coverage) { c.Slot = "t" },
+		"reason":   func(c *rules.Coverage) { c.Reason = "missing" },
+		"time":     func(c *rules.Coverage) { c.ObservedAt = "2026-09-02T11:00:00Z" },
+		"position": func(c *rules.Coverage) { c.LastAcknowledged = "1/2000" },
+	} {
+		c := *base.Coverage
+		mutate(&c)
+		b := base
+		b.Coverage = &c
+		if b.WithIdentity("db").FindingID == a.FindingID {
+			t.Errorf("changing the coverage %s did not change the identity", name)
+		}
+	}
+	if base.WithIdentity("db").FindingID != a.FindingID {
+		t.Error("the same coverage produced two ids")
+	}
+}

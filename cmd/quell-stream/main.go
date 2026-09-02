@@ -455,7 +455,7 @@ func reportRetention(ctx context.Context, dsn, slot, sourceID, signalPath string
 		return
 	}
 	var s *qsignal.Signal
-	if f, ok := gapFinding(obs, slot, sourceID); ok {
+	if f, ok := gapFinding(obs, slot, sourceID, time.Now()); ok {
 		if sg, ok := qsignal.FromFinding(f); ok {
 			s = &sg
 		}
@@ -472,16 +472,30 @@ func reportRetention(ctx context.Context, dsn, slot, sourceID, signalPath string
 // works unchanged, and UNDECIDABLE because a gap is the strongest form of
 // "Quell could not judge this span", which the platform already reads as INFO
 // rather than silence.
-func gapFinding(obs retention.Observation, slot, sourceID string) (rules.Finding, bool) {
-	var reason string
+//
+// Each call is one OBSERVATION, at a moment, of a slot, for a reason, from a
+// position -- and all four are in the identity. Without them every gap on a
+// source was one id with no time, so a new blind period after recovery would
+// have deduplicated into an old one. Repeated polling of one continuing gap
+// produces one event per look; grouping those into an episode is the
+// platform's correlation, as it is for every other finding.
+func gapFinding(obs retention.Observation, slot, sourceID string, at time.Time) (rules.Finding, bool) {
+	var reason, why string
 	switch {
 	case !obs.Exists:
-		reason = fmt.Sprintf("replication slot %q does not exist; the position it held is gone with it", slot)
+		reason = "missing"
+		why = fmt.Sprintf("replication slot %q does not exist; the position it held is gone with it", slot)
 	case strings.EqualFold(obs.Status, "lost"):
-		reason = fmt.Sprintf("the server reports replication slot %q as lost; write-ahead log it still "+
+		reason = "lost"
+		why = fmt.Sprintf("the server reports replication slot %q as lost; write-ahead log it still "+
 			"required has been discarded", slot)
 	default:
 		return rules.Finding{}, false
+	}
+	cov := &rules.Coverage{Slot: slot, Reason: reason, ObservedAt: at.UTC().Format(time.RFC3339Nano)}
+	if obs.Exists && obs.ConfirmedFlushLSN != 0 {
+		cov.LastAcknowledged = lsn(obs.ConfirmedFlushLSN)
+		why += fmt.Sprintf("; last acknowledged position %s, and nothing after it was observed", cov.LastAcknowledged)
 	}
 	f := rules.Finding{
 		RulesetVersion: rules.RulesetVersion,
@@ -489,11 +503,15 @@ func gapFinding(obs retention.Observation, slot, sourceID string) (rules.Finding
 		Detector:       rules.DetectorCoverageGap,
 		Verdict:        rules.VerdictUndecidable,
 		Severity:       rules.SeverityNone,
-		Checks:         []rules.Check{{Name: "replication-slot", Applied: true, Detail: reason}},
+		Coverage:       cov,
+		Checks:         []rules.Check{{Name: "replication-slot", Applied: true, Detail: why}},
 		Explanation:    strings.TrimPrefix(retentionLine(obs, slot), "retention: "),
 	}
 	return f.WithIdentity(sourceID), true
 }
+
+// lsn renders a position the way PostgreSQL prints one.
+func lsn(v uint64) string { return fmt.Sprintf("%X/%X", uint32(v>>32), uint32(v)) }
 
 // retentionLine is the sentence reportRetention prints, as data.
 //

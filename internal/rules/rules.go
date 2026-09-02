@@ -129,6 +129,13 @@ type Check struct {
 // 2). Edit both, bump both -- the rule the paragraph above exists to state, and
 // missed on this branch's first two commits.
 //
+// RulesetVersion 4 -> 5 on 2026-09-02: the declared-limit check names a ceiling
+// that refill overruled (#211), every finding carries the rule that closed its
+// window (#212), and a coverage gap is a rules-shaped result with its own
+// identity (#214, corrected here). Identical evidence publishes different
+// output across that boundary. Missed on all three and found by an outside
+// review -- the case the paragraph above exists to prevent, again.
+//
 // FeatureVersion 1 -> 2 on 2026-08-31: PR #191 made refill revocable by a later
 // delete and turned churn from a set into a count, then the truncate path got
 // the same treatment. Identical evidence produces different RowsChurned,
@@ -136,9 +143,25 @@ type Check struct {
 // missed on #191 itself and found by an outside review -- exactly the case the
 // paragraph above now exists to prevent.
 const (
-	RulesetVersion = "4"
+	RulesetVersion = "5"
 	FeatureVersion = "4"
 )
+
+// Coverage is one observation of a hole in the record. Each observation is
+// its own event with its own time; grouping observations into an episode is
+// the platform's correlation, as it is for every other finding.
+type Coverage struct {
+	Slot string `json:"slot"`
+	// Reason is "lost" -- the server discarded write-ahead log the slot still
+	// required -- or "missing", the slot is gone.
+	Reason string `json:"reason"`
+	// ObservedAt is when quell-stream looked, RFC 3339 in UTC. Explicit
+	// rather than borrowed from a commit time, because a gap has no commit.
+	ObservedAt string `json:"observed_at"`
+	// LastAcknowledged is the position the slot had confirmed, when it still
+	// exists to say. Empty for a vanished slot, whose position went with it.
+	LastAcknowledged string `json:"last_acknowledged,omitempty"`
+}
 
 // Finding is the versioned output of the rule stage.
 type Finding struct {
@@ -230,6 +253,13 @@ type Finding struct {
 	// that long. Context, not evidence: it is not part of the identity, so the
 	// same window read from the file and from the bus is still one finding.
 	WindowClosedBy string `json:"window_closed_by,omitempty"`
+
+	// Coverage is the record's own hole, on a coverage-gap finding: which
+	// slot, why, when it was observed, and the last position acknowledged --
+	// everything after that position is unobserved. Part of the identity,
+	// because every gap on a source hashed to one id without it, and a new
+	// blind period after recovery would have deduplicated into an old one.
+	Coverage *Coverage `json:"coverage,omitempty"`
 
 	// Checks is every discriminator that was considered. Named
 	// benign_patterns_checked in the design: the point is that a suppressed
@@ -325,6 +355,10 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 	fmt.Fprint(h, "\x01gaps\x00")
 	for _, g := range f.Gaps {
 		fmt.Fprintf(h, "%s\x00%d\x00", g.Relation, g.Unexplained)
+	}
+	if c := f.Coverage; c != nil {
+		fmt.Fprintf(h, "\x01coverage\x00%s\x00%s\x00%s\x00%s\x00",
+			c.Slot, c.Reason, c.ObservedAt, c.LastAcknowledged)
 	}
 	f.FindingID = hex.EncodeToString(h.Sum(nil))[:16]
 	return f

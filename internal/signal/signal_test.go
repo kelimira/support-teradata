@@ -171,3 +171,20 @@ func TestCorrelationKeyDoesNotDependOnRelationOrder(t *testing.T) {
 		t.Errorf("key is not the sorted relation set: %q", a)
 	}
 }
+
+// The rule that closed the window travels to the platform. A declared ceiling
+// is rows per window; a signal that carries the number without the window
+// hands the platform a quantity with no unit.
+func TestTheWindowRuleReachesThePlatform(t *testing.T) {
+	for _, closedBy := range []string{"end of input", "idle 2s"} {
+		f := rules.Finding{Detector: rules.DetectorBulkDeletion, Verdict: rules.VerdictFinding,
+			Severity: rules.SeverityHigh, WindowClosedBy: closedBy}
+		s, ok := signal.FromFinding(f)
+		if !ok {
+			t.Fatalf("%q: a HIGH finding produced no signal", closedBy)
+		}
+		if s.WindowClosedBy != closedBy {
+			t.Errorf("finding closed by %q reached the platform as %q", closedBy, s.WindowClosedBy)
+		}
+	}
+}

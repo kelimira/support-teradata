@@ -671,7 +671,7 @@ func TestACoverageGapBecomesAPlatformSignal(t *testing.T) {
 		{Slot: "s", Exists: false},
 		{Slot: "s", Exists: true, Status: "lost", HeldBytes: 1 << 20},
 	} {
-		f, ok := gapFinding(obs, "s", "db")
+		f, ok := gapFinding(obs, "s", "db", time.Unix(0, 0))
 		if !ok {
 			t.Fatalf("%+v produced no gap finding", obs)
 		}
@@ -692,7 +692,7 @@ func TestACoverageGapBecomesAPlatformSignal(t *testing.T) {
 			t.Errorf("%+v: signal file not written: %v\n%s", obs, err, b)
 		}
 	}
-	if _, ok := gapFinding(retention.Observation{Slot: "s", Exists: true, Status: "reserved"}, "s", "db"); ok {
+	if _, ok := gapFinding(retention.Observation{Slot: "s", Exists: true, Status: "reserved"}, "s", "db", time.Unix(0, 0)); ok {
 		t.Error("a healthy slot produced a gap finding")
 	}
 	if err := qsignal.Write(path, nil); err != nil {
@@ -700,5 +700,50 @@ func TestACoverageGapBecomesAPlatformSignal(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Error("a healthy slot left last time's gap signal standing")
+	}
+}
+
+// A coverage gap is an OBSERVATION with an identity of its own. Two gaps on
+// one source used to share one id and carry no time, so a new blind period
+// after recovery could be deduplicated into an old one and placed nowhere on
+// a timeline. Now the slot, the reason, the moment of observation and the
+// last acknowledged position are all part of the identity and all travel to
+// the platform -- explicitly, not borrowed from a commit time a gap does not
+// have. Each observation is its own event; grouping them into episodes is the
+// platform's correlation, as it is for every other finding.
+func TestCoverageGapsAreDistinctTimedObservations(t *testing.T) {
+	t0 := time.Date(2026, 9, 2, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+	missingA := retention.Observation{Slot: "slot-a", Exists: false}
+	lostB := retention.Observation{Slot: "slot-b", Exists: true, Status: "lost", ConfirmedFlushLSN: 0x1_0000_1009}
+
+	a, _ := gapFinding(missingA, "slot-a", "db", t0)
+	b, _ := gapFinding(lostB, "slot-b", "db", t0)
+	later, _ := gapFinding(missingA, "slot-a", "db", t1)
+	same, _ := gapFinding(missingA, "slot-a", "db", t0)
+
+	if a.FindingID == b.FindingID {
+		t.Errorf("a missing slot-a and a lost slot-b share id %s", a.FindingID)
+	}
+	if a.FindingID == later.FindingID {
+		t.Errorf("the same gap observed an hour later shares id %s: a new blind period would be deduplicated into the old one", a.FindingID)
+	}
+	if a.FindingID != same.FindingID {
+		t.Errorf("the same observation produced two ids, %s and %s", a.FindingID, same.FindingID)
+	}
+
+	s, ok := qsignal.FromFinding(b)
+	if !ok || s.Coverage == nil {
+		t.Fatalf("the lost-slot gap reached the platform without its coverage record: %+v", s)
+	}
+	if s.Coverage.Slot != "slot-b" || s.Coverage.Reason != "lost" || s.Coverage.ObservedAt != "2026-09-02T10:00:00Z" || s.Coverage.LastAcknowledged != "1/1009" {
+		t.Errorf("coverage record is %+v", *s.Coverage)
+	}
+	if s.CommitTime != "" {
+		t.Errorf("a gap has no commit; commit_time %q was borrowed for the observation", s.CommitTime)
+	}
+	sa, _ := qsignal.FromFinding(a)
+	if sa.Coverage == nil || sa.Coverage.Reason != "missing" || sa.Coverage.LastAcknowledged != "" {
+		t.Errorf("a vanished slot has no position to acknowledge from; got %+v", sa.Coverage)
 	}
 }

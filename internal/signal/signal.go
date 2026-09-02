@@ -82,6 +82,17 @@ type Signal struct {
 	// still tell "we checked and it was not a reload" from "we could not check".
 	Evidence []rules.Check `json:"evidence"`
 
+	// WindowClosedBy is the rule that bounded the window the finding was
+	// judged over. A declared ceiling is rows per window; a signal carrying
+	// the number without the window hands the platform a quantity with no
+	// unit. It was on the finding and dropped here.
+	WindowClosedBy string `json:"window_closed_by,omitempty"`
+
+	// Coverage is the record's own hole, on a coverage-gap signal: slot,
+	// reason, when it was observed, and the last acknowledged position.
+	// Explicit rather than in commit_time, because a gap has no commit.
+	Coverage *rules.Coverage `json:"coverage,omitempty"`
+
 	Explanation string `json:"explanation"`
 }
 
@@ -114,6 +125,8 @@ func FromFinding(f rules.Finding) (Signal, bool) {
 		EventRef:       f.FindingID,
 		Evidence:       f.Checks,
 		Explanation:    f.Explanation,
+		WindowClosedBy: f.WindowClosedBy,
+		Coverage:       f.Coverage,
 	}
 	if f.Observed != nil && f.Observed.FirstDestructive != nil {
 		s.CommitTime = f.Observed.FirstDestructive.CommitTime
