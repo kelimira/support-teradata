@@ -540,10 +540,11 @@ fi
 # rewrite removes nothing, so a detector that counts removals sees an idle
 # database. This beat is the one that would be invisible without it.
 #
-# What it demonstrates is a CONFIGURED CEILING CROSSED, not encryption. The
-# update sets one column on 90% of the rows; calling that "every row's contents
-# gone" would be claiming from the write-ahead log something only content
-# analysis can show.
+# The rewrite is REAL ENCRYPTION -- gen_random_bytes through the same column the
+# room just read -- so the beat can show the data becoming unreadable. What Quell
+# reports is still a CONFIGURED CEILING CROSSED, not "these values are
+# encrypted": that second sentence needs content analysis, and the change log
+# does not carry it. The gap is deliberate and is what Elastio ED would close.
 
 beat "4 · Nothing is deleted"
 
@@ -560,13 +561,21 @@ dim "  beat 2 rewrote 90 of them and said nothing"
 echo
 
 targets=$(( invoices * 9 / 10 ))
+before_memo=$(psqlt -c "SELECT left(memo, 52) FROM qw.invoices ORDER BY id LIMIT 1")
+dim "  one invoice, as it reads right now:"
+printf '    %s\n\n' "$before_memo"
+
 docker exec -i "$C" psql -U "$U" -d "$DB" -q -v ON_ERROR_STOP=1 -v n="$targets" >/dev/null 2>&1 <<'SQL'
 BEGIN;
 UPDATE qw.invoices
-   SET total = NULL
+   SET memo = encode(gen_random_bytes(96), 'base64')
  WHERE id IN (SELECT id FROM qw.invoices ORDER BY id LIMIT :n);
 COMMIT;
 SQL
+
+after_memo=$(psqlt -c "SELECT left(memo, 52) FROM qw.invoices ORDER BY id LIMIT 1")
+dim "  the same invoice, one transaction later:"
+printf '    \033[1;31m%s\033[0m\n\n' "$after_memo"
 
 still=$(psqlt -c "SELECT count(*) FROM qw.invoices")
 printf '  \033[1;31mqw.invoices still holds %s rows — every one of them\033[0m\n\n' "$still"

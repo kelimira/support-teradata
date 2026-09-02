@@ -19,7 +19,7 @@ the destruction is the answer to it.
 | 1 | a database with realistic volume | — |
 | 2 | retention purge, ETL truncate-and-reload, migration backfill, all with live OLTP beside them | **no finding** — recorded as `INFO` for evidence, not raised as an alert |
 | 3 | one transaction removing 95% of a table | **finding**, with the relation, the share, the transaction and the recovery point |
-| 4 | one transaction changing 90% of a table **in place**, deleting nothing | **finding** from the *second* detector — the first correctly reports nothing destroyed |
+| 4 | one transaction **encrypting** 90% of a table in place, deleting nothing | **finding** from the *second* detector — the first correctly reports nothing destroyed |
 
 ## What you need first
 
@@ -189,11 +189,18 @@ the contrast rather than the finding:
 > detector raised it. A detector that counts removals sees an idle database
 > here."*
 
-**Say that, and not more.** The demo sets one column on 90% of the rows. It
-demonstrates a configured ceiling being crossed; it does **not** demonstrate
-encryption, and claiming it does is an overclaim a technical room will catch.
-Proving the new contents are ciphertext is Elastio ED's job — Quell hands it the
-transaction to look at.
+**The beat now encrypts for real, and the distinction still matters.** It prints
+an invoice memo before the transaction and the same memo after, so the room reads
+ordinary business text turn into base64 ciphertext. Show that — it is true, and
+it is the most visceral second of the demo.
+
+**Then say what Quell proved, and not more.** Quell reports that 3,600 rows
+crossed a declared ceiling with nothing deleted. It does **not** report that the
+new values are encrypted, and it cannot: the change log carries the bytes but
+nothing in Quell reads them. A technical room will draw exactly this distinction,
+so draw it first. *"You can see it is encrypted. Quell cannot — proving that is
+content analysis, which is Elastio ED's job, and Quell hands it the transaction
+to look at."*
 
 The ceiling matters and is worth naming. Quell cannot tell a legitimate migration
 from an attacker rewriting the same rows — from the write-ahead log they are the

@@ -16,6 +16,10 @@ DROP SCHEMA IF EXISTS qw CASCADE;
 CREATE SCHEMA qw;
 
 -- Monotonic bigserial key: the shape ben-06 assumes a purge removes as a low
+
+-- gen_random_bytes, for the in-place encryption in beat 4.
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
 -- contiguous prefix.
 CREATE TABLE qw.events (
   id         bigserial PRIMARY KEY,
@@ -58,10 +62,15 @@ CREATE TABLE qw.accounts (
   id   bigserial PRIMARY KEY,
   name text
 );
+-- memo is the column beat 4 encrypts in place. It is ordinary business text so
+-- that the room can read it before the attack and see that it is gone after --
+-- a numeric column set to NULL demonstrates the same detection and shows the
+-- audience nothing.
 CREATE TABLE qw.invoices (
   id         bigserial PRIMARY KEY,
   account_id bigint REFERENCES qw.accounts(id) ON DELETE CASCADE,
-  total      numeric
+  total      numeric,
+  memo       text
 );
 CREATE TABLE qw.invoice_lines (
   id         bigserial PRIMARY KEY,
@@ -95,8 +104,10 @@ INSERT INTO qw.customers (name, deleted_at)
   SELECT 'cust-' || g, CASE WHEN g % 7 = 0 THEN now() - '30 days'::interval END
   FROM generate_series(1, 5000) g;
 INSERT INTO qw.accounts (name) SELECT 'acct-' || g FROM generate_series(1, 500) g;
-INSERT INTO qw.invoices (account_id, total)
-  SELECT 1 + (g % 500), (g % 900)::numeric FROM generate_series(1, 4000) g;
+INSERT INTO qw.invoices (account_id, total, memo)
+  SELECT 1 + (g % 500), (g % 900)::numeric,
+         'Net 30. Warehouse ' || (g % 40) || '. PO ' || g || '. Contact accounts payable.'
+  FROM generate_series(1, 4000) g;
 INSERT INTO qw.invoice_lines (invoice_id, detail)
   SELECT 1 + (g % 4000), 'line-' || g FROM generate_series(1, 16000) g;
 INSERT INTO qw.dim_product (id, name) SELECT g, 'prod-' || g FROM generate_series(1, 2000) g;
