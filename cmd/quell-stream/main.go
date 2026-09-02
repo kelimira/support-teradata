@@ -50,7 +50,10 @@ func main() {
 	lineage := flag.String("lineage", "1", "lineage to stamp on the evidence")
 	out := flag.String("out", "-", `write NDJSON here; "-" means stdout`)
 	idle := flag.Duration("idle", 2*time.Second, "stop once the stream has been quiet this long")
-	attempts := flag.Int("attempts", 5, "give up after this many consecutive connection failures; 0 never gives up")
+	attempts := flag.Int("attempts", 5,
+		"give up after this many consecutive connection failures; 0 never gives up -- and then a lost "+
+			"or missing slot is retried without end and the coverage-gap signal, which is written when "+
+			"the stream ends, is never written (docs/design/integration.md 12.2.1)")
 	ledgerPath := flag.String("ledger", "",
 		"durable ledger to accept evidence into before acknowledging the replication position")
 	quiet := flag.Bool("quiet", false, "stream without reporting progress")

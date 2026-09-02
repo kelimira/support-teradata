@@ -467,6 +467,16 @@ job matching is ever wanted.
 
 ## Questions for Greg
 
+**1. Will the platform hold a liveness expectation per source?** A coverage
+gap — the slot lost or gone — reaches the platform as a signal at every exit of
+`quell-stream`. But a dead process, a rebooted host or a partition produce no
+signal at all, and only the platform can see that *nothing arrived*. The
+integration assumes Elastio expects each source to speak (a heartbeat, or "no
+evidence and no signal for N minutes") and raises "Quell stopped reporting" on
+its own; and that it groups repeated gap observations into one incident.
+Decided with the outside reviewer on 2026-09-02, delegated rather than built —
+[`design/integration.md`](design/integration.md) §12.2.1. **Needs Greg's yes.**
+
 **0. Is Quell a monitor, or an evidence chain? — ANSWERED by Greg, 2026-08-30:
 "They are investigating an alert."** Quell is a monitor.
 

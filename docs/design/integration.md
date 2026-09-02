@@ -173,6 +173,30 @@ timed event) — and removes it when the slot is healthy, so a blind
 hour and a quiet hour no longer look the same to whatever reads the signals. (`cmd/quell-ui` does not ingest it: the demo has no beat that drops a
 slot, and the seam is the file, not the board.)
 
+**When it is reported, and the split with the platform (decided 2026-09-02).**
+The gap is observed when the stream ends — at every exit, which in the
+reference deployment is every window — and at a failed start. It is *not*
+observed while `quell-stream` is retrying a connection: with `-attempts 0` a
+lost or missing slot is retried without end and the reporter is never reached,
+so that combination is documented here rather than supported. Two reasons this
+is delegated rather than built. A slot being lost is one way a source goes
+silent; a dead process, a rebooted host and a partition are others, and no
+reporter inside the process can speak from any of them. And the reference
+deployment runs `quell-stream` per window, where every exit reports.
+
+| Quell | Elastio |
+|---|---|
+| observe the slot and the ledger, and report a gap at every exit and failed start, with its lineage and boundary | expect each source to speak — a **liveness expectation per source** (a heartbeat, or "no evidence and no signal for N minutes") — because only the platform can see that nothing arrived |
+| keep each observation its own timed event | group repeated observations into one incident; rank, notify, resolve; decide severity and escalation |
+| clear the signal at the next healthy exit | treat silence from a source with an open gap as blind, not quiet |
+
+Elastio cannot tell "quiet database" from "Quell is blind" if it receives
+nothing at all, and that is exactly the case a liveness expectation exists for.
+**Reporting the gap during retries — before the first backoff, and clearing it
+on reconnect without waiting for the stream to end — is deferred.** Its
+trigger: a customer running `quell-stream` as a single long-lived process
+rather than per window. Tracked in [`../NEXT.md`](../NEXT.md).
+
 Note what this does *not* do: no repair, no backfill, no re-read. The log is gone.
 The honest response is to say so.
 

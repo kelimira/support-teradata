@@ -128,7 +128,10 @@ identity;
 each look is its own event, and grouping them into an episode is the platform's
 correlation. It is removed when the slot is healthy. Silence from a source with
 a gap is not evidence, and the platform can now see that rather than take it
-from a terminal.
+from a terminal. It is reported at every exit and failed start — every window,
+in the reference deployment — not while a connection is being retried; silence
+as such is the platform's to notice, through a liveness expectation per source
+([`design/integration.md`](design/integration.md) §12.2.1).
 
 **No stage above `internal/source` knows which engine produced an event.** A
 second engine is a second decoder below that line; nothing above it changes.

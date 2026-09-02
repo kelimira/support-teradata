@@ -260,3 +260,41 @@ not see".
 **Test.** `internal/retention` already models both conditions; assert that
 each produces a signal file with that detector id, and that a healthy slot
 produces none.
+
+
+---
+
+# Deferred, with a trigger
+
+Not gaps — decisions taken to *not* build yet, each with the event that reopens it.
+
+## Gap reporting during retries · half a day to a day
+
+**Decided 2026-09-02**, with the outside reviewer's agreement, after PR #217.
+
+**What is true.** With `quell-stream -attempts 0`, a lost or missing slot is
+retried without end and the coverage reporter — which runs when the stream
+ends — is never reached, so no gap signal is written while that outage is
+active. Reproduced by the review.
+
+**Why it is deferred.** The reference deployment runs `quell-stream` per
+window, and every exit reports. And a lost slot is only one way a source goes
+silent: a dead process, a rebooted host, a partition — no reporter inside the
+process can speak from any of them. The thing that catches every cause of
+silence is the platform expecting each source to speak, and that is Elastio's
+(the split is in [`design/integration.md`](design/integration.md) §12.2.1).
+Building the in-lifecycle reporter fixes one cause of silence at the wrong
+layer.
+
+**The trigger.** A customer running `quell-stream` as a single long-lived
+process. Then: observe retention after a failed attempt and write the signal
+before the backoff; keep doing so with `-attempts 0`; clear on a healthy
+reconnect without waiting for the stream to end; leave the signal untouched
+when retention cannot be observed. Pin all three with an injected observer.
+No version bump — it changes when the signal is written, not what it says.
+
+**Cheaper first steps, if wanted before the trigger:** observe the slot once
+at startup before streaming (clears a stale gap on restart, reports a gap
+immediately when started against a lost slot), and refuse `-signal` together
+with `-attempts 0` so the combination that cannot report fails loudly at
+start. About an hour.
