@@ -217,6 +217,12 @@ Beat 2 rewrites 90 invoices and says nothing. Beat 4 rewrites 3,600 and does not
 If a room asks "so it only works if I configure it" — yes, for this detector, and
 the alternative is alerting on every nightly migration. Say that plainly.
 
+**A film of beat 6 on its own.** `bash scripts/record-ed.sh` records
+`scripts/demo-ed.sh` — the same story, standalone, in a terminal and without
+narration, because the point of that film is the mechanism rather than the
+board. It builds its own table, so it does not need the full demo to have run;
+it needs a PostgreSQL and the detector. Output: `recordings/ed-in-action.mp4`.
+
 **Beat 6** is the only beat that needs something outside Quell, and it is the one
 to slow down for. The table has no declared ceiling — the ordinary state of a
 database nobody has finished configuring — so the first verdict is *"I cannot
