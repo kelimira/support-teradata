@@ -161,6 +161,13 @@ answers a different question — what the slot is costing the database — and a
 doing its job stays a cost report. An alarm that fires on healthy slots trains an
 operator to ignore the one that matters.
 
+Since 2026-09-01 both also reach the platform: `quell-stream -signal <path>`
+writes a `quell.coverage_gap` signal in the SAD 5.3 shape — `INFO`, confidence
+1, correlated to the source — and removes it when the slot is healthy, so a
+blind hour and a quiet hour no longer look the same to whatever reads the
+signals. (`cmd/quell-ui` does not ingest it: the demo has no beat that drops a
+slot, and the seam is the file, not the board.)
+
 Note what this does *not* do: no repair, no backfill, no re-read. The log is gone.
 The honest response is to say so.
 

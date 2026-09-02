@@ -14,6 +14,9 @@
 package signal
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -139,6 +142,11 @@ func severity(f rules.Finding) (string, bool) {
 
 // confidence is the share of the destruction we could judge. See Signal.
 func confidence(f rules.Finding) float64 {
+	// A coverage gap is observed, not estimated: the server said the slot is
+	// lost or gone, and nothing about that is a proportion.
+	if f.Detector == rules.DetectorCoverageGap {
+		return 1
+	}
 	for _, c := range f.Checks {
 		if c.Raises {
 			// A declared limit needs no denominator: the customer supplied the
@@ -165,4 +173,28 @@ func correlationKey(f rules.Finding) string {
 	rels := append([]string(nil), f.Relations...)
 	sort.Strings(rels)
 	return f.SourceID + "/" + strings.Join(rels, ",")
+}
+
+// Write puts s at path, or removes whatever is there when s is nil. Absence is
+// the signal: a consumer polling a fixed path reads a file as current, so a
+// stale one from a previous run cannot be told from this run's alert and has
+// to go. A path that never held one is not an error. A file, never stdout --
+// the report owns stdout, and two documents on one stream is a parse error
+// waiting for whoever consumes this.
+func Write(path string, s *Signal) error {
+	if s == nil {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("clearing stale signal at %s: %w", path, err)
+		}
+		return nil
+	}
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encoding signal: %w", err)
+	}
+	b = append(b, '\n')
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		return fmt.Errorf("writing signal to %s: %w", path, err)
+	}
+	return nil
 }

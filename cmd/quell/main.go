@@ -230,26 +230,16 @@ func main() {
 // the contract (SAD 5.3), and a file that always has content would make "no
 // signal" indistinguishable from "the run did not happen".
 func emitSignal(f rules.Finding, path string) {
-	s, ok := signal.FromFinding(f)
-	if !ok {
-		// Absence is the signal, so a stale artifact from a previous run is not
-		// merely untidy -- a consumer polling a fixed path reads it as current
-		// and cannot tell "nothing this run" from "the last run's alert". Remove
-		// it. A path that never held one is not an error.
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			fail("clearing stale signal at %s: %v", path, err)
-		}
-		return
+	var s *signal.Signal
+	if sg, ok := signal.FromFinding(f); ok {
+		s = &sg
 	}
-	b, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		fail("encoding signal: %v", err)
-	}
-	b = append(b, '\n')
-	// A file, never stdout: the report already owns stdout, and two documents on
-	// one stream is a parse error waiting for whoever consumes this.
-	if err := os.WriteFile(path, b, 0o644); err != nil {
-		fail("writing signal to %s: %v", path, err)
+	// Absence is the signal, so a stale artifact from a previous run is not
+	// merely untidy -- a consumer polling a fixed path reads it as current and
+	// cannot tell "nothing this run" from "the last run's alert". signal.Write
+	// removes it, and is the one writer for every command that emits one.
+	if err := signal.Write(path, s); err != nil {
+		fail("%v", err)
 	}
 }
 

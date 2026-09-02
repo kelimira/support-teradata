@@ -36,6 +36,8 @@ import (
 	"github.com/kelimira/quell/internal/pgoutput"
 	"github.com/kelimira/quell/internal/replication"
 	"github.com/kelimira/quell/internal/retention"
+	"github.com/kelimira/quell/internal/rules"
+	qsignal "github.com/kelimira/quell/internal/signal"
 	"github.com/kelimira/quell/internal/source"
 	"github.com/kelimira/quell/internal/supervisor"
 )
@@ -52,6 +54,9 @@ func main() {
 	ledgerPath := flag.String("ledger", "",
 		"durable ledger to accept evidence into before acknowledging the replication position")
 	quiet := flag.Bool("quiet", false, "stream without reporting progress")
+	signalPath := flag.String("signal", "",
+		"write a coverage-gap signal (SAD 5.3) here when the slot is lost or gone, and remove it "+
+			"when the slot is healthy; absence means no gap")
 	flag.Parse()
 
 	switch {
@@ -101,7 +106,7 @@ func main() {
 		// fails during START_REPLICATION -- so the old order guaranteed that the
 		// one report written to explain a vanished slot could not be reached by
 		// the failure a vanished slot causes.
-		reportRetention(ctx, *dsn, *slot)
+		reportRetention(ctx, *dsn, *slot, *sourceID, *signalPath)
 		fail("%v", err)
 	}
 	w := os.Stdout
@@ -130,7 +135,7 @@ func main() {
 	// source is no longer evidence that nothing happened. Reporting it only when
 	// the operator wanted a running commentary made the quietest deployment --
 	// the scripted one -- the blindest.
-	reportRetention(ctx, *dsn, *slot)
+	reportRetention(ctx, *dsn, *slot, *sourceID, *signalPath)
 }
 
 // stream runs the pipeline over the live source and returns this window's
@@ -429,7 +434,10 @@ func fail(format string, args ...any) {
 // Failing to observe is not failing to stream. The evidence is already written
 // and acknowledged by the time this runs, so a broken observation must not turn
 // a successful capture into an error.
-func reportRetention(ctx context.Context, dsn, slot string) {
+func reportRetention(ctx context.Context, dsn, slot, sourceID, signalPath string) {
+	// On either "could not look" the signal file is left exactly as it was.
+	// Nothing is known, and removing it would say "healthy" about a slot
+	// nobody saw.
 	mon, err := retention.Connect(ctx, dsn)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "retention: could not look: %v\n", err)
@@ -443,6 +451,48 @@ func reportRetention(ctx context.Context, dsn, slot string) {
 		return
 	}
 	fmt.Fprintln(os.Stderr, retentionLine(obs, slot))
+	if signalPath == "" {
+		return
+	}
+	var s *qsignal.Signal
+	if f, ok := gapFinding(obs, slot, sourceID); ok {
+		if sg, ok := qsignal.FromFinding(f); ok {
+			s = &sg
+		}
+	}
+	if err := qsignal.Write(signalPath, s); err != nil {
+		fmt.Fprintf(os.Stderr, "coverage gap signal: %v\n", err)
+	}
+}
+
+// gapFinding is a coverage gap in the shape the platform consumes. A lost or
+// vanished slot used to reach a terminal and nothing else, so on the board a
+// blind hour and a quiet hour looked the same -- the one confusion a monitor
+// cannot afford. It is a Finding so that everything downstream of a finding
+// works unchanged, and UNDECIDABLE because a gap is the strongest form of
+// "Quell could not judge this span", which the platform already reads as INFO
+// rather than silence.
+func gapFinding(obs retention.Observation, slot, sourceID string) (rules.Finding, bool) {
+	var reason string
+	switch {
+	case !obs.Exists:
+		reason = fmt.Sprintf("replication slot %q does not exist; the position it held is gone with it", slot)
+	case strings.EqualFold(obs.Status, "lost"):
+		reason = fmt.Sprintf("the server reports replication slot %q as lost; write-ahead log it still "+
+			"required has been discarded", slot)
+	default:
+		return rules.Finding{}, false
+	}
+	f := rules.Finding{
+		RulesetVersion: rules.RulesetVersion,
+		FeatureVersion: rules.FeatureVersion,
+		Detector:       rules.DetectorCoverageGap,
+		Verdict:        rules.VerdictUndecidable,
+		Severity:       rules.SeverityNone,
+		Checks:         []rules.Check{{Name: "replication-slot", Applied: true, Detail: reason}},
+		Explanation:    strings.TrimPrefix(retentionLine(obs, slot), "retention: "),
+	}
+	return f.WithIdentity(sourceID), true
 }
 
 // retentionLine is the sentence reportRetention prints, as data.

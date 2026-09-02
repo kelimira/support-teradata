@@ -371,8 +371,11 @@ Greg, 2026-08-30: *"They are investigating an alert."* Quell is a **monitor**.
 
 ## What is left to build
 
-**Status, 2026-08-31.** All three gaps below are merged. **The MVP as scoped is NOT
-complete**, and the earlier claim here that it was is withdrawn.
+**Status, 2026-09-01.** All three gaps below are merged, and the six items two
+rounds of outside review left open are closed ([NEXT.md](NEXT.md), each with its
+test). The 2026-08-31 claim that the MVP was complete is withdrawn as premature
+*at the time*; whether it is complete now is a judgement against the FR status,
+and this page does not make it.
 
 Two rounds of outside review found what the three gaps did not cover, and each is
 now closed: the analysis window had no contract, so the declared limit had no fixed

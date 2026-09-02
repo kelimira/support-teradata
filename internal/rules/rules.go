@@ -781,6 +781,12 @@ const (
 	DetectorBulkDeletion  = "quell.bulk_deletion"
 	DetectorBulkOverwrite = "quell.bulk_overwrite"
 	DetectorBulkCopy      = "quell.bulk_copy"
+	// DetectorCoverageGap is not a detector of destruction but of blindness:
+	// the replication slot is lost or gone, so silence from this source is no
+	// longer evidence that nothing happened. Emitted by quell-stream, where the
+	// slot is watched; a Finding so that the signal seam, the identity and the
+	// board treat it like everything else.
+	DetectorCoverageGap = "quell.coverage_gap"
 )
 
 func Evaluate(f features.Set, cfg Config) Finding {

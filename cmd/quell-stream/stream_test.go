@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/kelimira/quell/internal/evidence"
 	"github.com/kelimira/quell/internal/ledger"
 	"github.com/kelimira/quell/internal/retention"
+	qsignal "github.com/kelimira/quell/internal/signal"
 	"github.com/kelimira/quell/internal/source"
 	"github.com/kelimira/quell/internal/supervisor"
 )
@@ -655,5 +657,48 @@ func TestAHealthySlotIsNotACoverageGap(t *testing.T) {
 		if !strings.Contains(line, "holds") {
 			t.Errorf("status %q lost its cost report: %q", st, line)
 		}
+	}
+}
+
+// A coverage gap reaches the platform as a signal, not only a terminal. Lost
+// and vanished both produce one -- INFO, confidence 1 because the server said
+// it, correlated to the source -- and a healthy slot removes a stale one,
+// because absence is the signal and a file left over from last time would be
+// read as current.
+func TestACoverageGapBecomesAPlatformSignal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gap.json")
+	for _, obs := range []retention.Observation{
+		{Slot: "s", Exists: false},
+		{Slot: "s", Exists: true, Status: "lost", HeldBytes: 1 << 20},
+	} {
+		f, ok := gapFinding(obs, "s", "db")
+		if !ok {
+			t.Fatalf("%+v produced no gap finding", obs)
+		}
+		s, ok := qsignal.FromFinding(f)
+		if !ok {
+			t.Fatalf("%+v: the gap finding produced no signal", obs)
+		}
+		if s.DetectorID != "quell.coverage_gap" || s.Severity != "INFO" || s.Confidence != 1 || s.CorrelationKey != "db" || s.EventRef == "" {
+			t.Errorf("%+v: signal is %s/%s/%.0f/%s/%q", obs, s.DetectorID, s.Severity, s.Confidence, s.CorrelationKey, s.EventRef)
+		}
+		if !strings.Contains(s.Explanation, "not evidence that nothing happened") {
+			t.Errorf("%+v: the signal does not say silence is untrustworthy: %q", obs, s.Explanation)
+		}
+		if err := qsignal.Write(path, &s); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(path); err != nil || !strings.Contains(string(b), `"quell.coverage_gap"`) {
+			t.Errorf("%+v: signal file not written: %v\n%s", obs, err, b)
+		}
+	}
+	if _, ok := gapFinding(retention.Observation{Slot: "s", Exists: true, Status: "reserved"}, "s", "db"); ok {
+		t.Error("a healthy slot produced a gap finding")
+	}
+	if err := qsignal.Write(path, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("a healthy slot left last time's gap signal standing")
 	}
 }

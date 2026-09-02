@@ -16,6 +16,9 @@ read the code before.
 Recommended order: D-6, D-7, D-3, D-1 with D-2, the corpus gate, D-5. About
 three working days in total, and every step ships on its own.
 
+**All six closed on 2026-09-01**, each with the test named below; the status
+line under each heading says what landed.
+
 The labels are the ones the outside reviews used
 ([`reviews/REVIEW-RESPONSE.md`](reviews/REVIEW-RESPONSE.md)).
 
@@ -216,6 +219,8 @@ known. Any drift then fails a test rather than a demo.
 ---
 
 ## D-5 — A coverage gap never reaches the platform · 1 day
+
+**Done 2026-09-01.** `quell-stream -signal <path>` writes `quell.coverage_gap` (INFO, confidence 1) when the slot is lost or gone and removes it when healthy; `signal.Write` is now the one writer for both commands. Not wired to the demo board — no beat drops a slot.
 
 **The gap.** When the server discards write-ahead log the slot still needed, or
 the slot disappears, `quell-stream` prints `COVERAGE GAP` and says silence is no
