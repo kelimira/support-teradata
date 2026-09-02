@@ -178,7 +178,10 @@ The gap is observed when the stream ends — at every exit, which in the
 reference deployment is every window — and at a failed start. It is *not*
 observed while `quell-stream` is retrying a connection: with `-attempts 0` a
 lost or missing slot is retried without end and the reporter is never reached,
-so that combination is documented here rather than supported. Two reasons this
+so that combination is documented here rather than supported — and
+`quell-stream` says so on the terminal at the first failed connection of every
+run of failures, naming the platform's liveness expectation as what notices
+the silence. Two reasons this
 is delegated rather than built. A slot being lost is one way a source goes
 silent; a dead process, a rebooted host and a partition are others, and no
 reporter inside the process can speak from any of them. And the reference

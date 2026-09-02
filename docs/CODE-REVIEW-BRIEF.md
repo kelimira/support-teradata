@@ -71,7 +71,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/source` | 73 | 0 | The interface a source satisfies, and nothing else. Its two implementations are nested packages with their own tests |
 | `internal/capture` | 905 | 1088 | A measurement instrument, not the connector: reads `test_decoding` text |
 
-130 Go files, 552 test functions, 27 corpus scenarios, 7 commands. Every figure in this section is recomputed by
+130 Go files, 553 test functions, 27 corpus scenarios, 7 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -298,7 +298,7 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 552 test functions,
+people act on. The figures here: 20 captures, 27 scenarios, 553 test functions,
 130 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.

@@ -33,3 +33,9 @@ combination that cannot report.
 
 The trigger for building it: a customer running `quell-stream` as a single
 long-lived process.
+
+## Addendum (#219)
+
+The limitation is also said on the terminal, once per run of failures, at the
+first failed connection when a retry is coming: no gap signal is written while
+reconnecting, and Elastio's liveness expectation is what notices the silence.

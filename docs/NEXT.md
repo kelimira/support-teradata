@@ -277,6 +277,11 @@ retried without end and the coverage reporter — which runs when the stream
 ends — is never reached, so no gap signal is written while that outage is
 active. Reproduced by the review.
 
+**What exists instead.** At the first failed connection of a run of failures,
+`quell-stream` prints that no gap signal is written while reconnecting and that
+Elastio's liveness expectation is what notices the silence
+(`TestRetryingSaysThePlatformMustNoticeTheSilence`).
+
 **Why it is deferred.** The reference deployment runs `quell-stream` per
 window, and every exit reports. And a lost slot is only one way a source goes
 silent: a dead process, a rebooted host, a partition — no reporter inside the

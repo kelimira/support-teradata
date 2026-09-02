@@ -307,6 +307,19 @@ func supervisionLines(e supervisor.Event) []string {
 		lines = append(lines, fmt.Sprintf("  reconnecting in %s. The replication slot keeps "+
 			"its write-ahead log for the whole gap, on the server's disk.", e.Backoff))
 	}
+	// SAID ONCE PER RUN OF FAILURES, at the first one, and only when a retry
+	// is coming: the coverage-gap signal is written when the stream ends, so
+	// while this process is reconnecting it cannot report a lost or vanished
+	// slot, and the only thing that can notice the silence is the platform.
+	// A limitation an operator learns from a document is a surprise; this is
+	// where it stops being one. The last attempt before giving up says
+	// nothing here, because the stream is about to end and the reporter to run.
+	if e.Backoff > 0 && e.Consecutive <= 1 {
+		lines = append(lines, "  NO COVERAGE-GAP SIGNAL IS WRITTEN WHILE RECONNECTING. If the slot is lost or "+
+			"gone, the record has a hole from here that this process cannot report until the stream "+
+			"ends. Only the platform's liveness expectation per source can notice the silence -- "+
+			"Elastio must hold one (docs/design/integration.md 12.2.1).")
+	}
 	return lines
 }
 

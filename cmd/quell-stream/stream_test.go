@@ -865,3 +865,38 @@ func TestTheCoverageSignalNamesItsLineageAndTellsOneStory(t *testing.T) {
 		}
 	}
 }
+
+// The moment the limitation starts to matter, the terminal says so: at the
+// first failed connection of a run of failures, when a retry is coming, the
+// operator is told that no gap signal is written while reconnecting and that
+// the platform's liveness expectation is what notices the silence. Once per
+// run of failures -- not on every retry, and not on the last attempt, after
+// which the stream ends and the reporter runs.
+func TestRetryingSaysThePlatformMustNoticeTheSilence(t *testing.T) {
+	failing := errors.New(`replication slot "s" does not exist`)
+	notice := "NO COVERAGE-GAP SIGNAL IS WRITTEN WHILE RECONNECTING"
+
+	first := strings.Join(supervisionLines(supervisor.Event{Attempt: 1, Consecutive: 1, Err: failing, Backoff: time.Second}), "\n")
+	for _, want := range []string{notice, "Elastio", "liveness"} {
+		if !strings.Contains(first, want) {
+			t.Errorf("the first failed connection does not say %q:\n%s", want, first)
+		}
+	}
+
+	again := strings.Join(supervisionLines(supervisor.Event{Attempt: 2, Consecutive: 2, Err: failing, Backoff: 2 * time.Second}), "\n")
+	if strings.Contains(again, notice) {
+		t.Errorf("the notice repeats on every retry:\n%s", again)
+	}
+
+	// A stream that ran for an hour and then lost its slot is a NEW run of
+	// failures, and the operator is told again.
+	midRun := strings.Join(supervisionLines(supervisor.Event{Attempt: 9, Consecutive: 1, Ran: time.Hour, Err: failing, Backoff: time.Second}), "\n")
+	if !strings.Contains(midRun, notice) {
+		t.Errorf("a slot lost mid-run did not warn:\n%s", midRun)
+	}
+
+	last := strings.Join(supervisionLines(supervisor.Event{Attempt: 5, Consecutive: 5, Err: failing}), "\n")
+	if strings.Contains(last, notice) {
+		t.Errorf("the last attempt warns about a retry that is not coming; the reporter runs next:\n%s", last)
+	}
+}
