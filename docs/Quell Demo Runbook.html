@@ -1,3 +1,4 @@
+<meta charset="utf-8">
 <title>Quell Demo Runbook</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -85,121 +86,420 @@
 <header>
   <div class="eyebrow">Quell · internal demo</div>
   <h1>Demo Runbook</h1>
-  <p class="standfirst">Five beats, one simple story: Quell records ordinary database work
-  without raising an alert, then raises clear findings for three different risks.</p>
+  <p class="standfirst">Twenty minutes, one real PostgreSQL, six beats. The order is
+  deliberate: ordinary work first, destruction second, because <em>“how often does this
+  fire on my nightly purge”</em> is the question the room actually has.</p>
 </header>
 
 <section>
-  <h2>The pitch</h2>
+  <h2>The pitch, in four sentences</h2>
   <div class="card">
-    <blockquote><p>“Quell watches database changes as they happen. It records ordinary work
-    without raising an alert, then identifies three different risks: a large deletion, a large
-    rewrite with nothing deleted, and potential data exfiltration. Each finding explains what
-    happened and which detector raised it.”</p></blockquote>
+    <blockquote><p>“First, Quell observes a purge, a reload, a backfill and live traffic
+    without raising a finding. Then one transaction deletes 95% of a table, and Quell
+    identifies the table, the transaction, and the recovery position. Then no rows are deleted
+    at all — but 3,600 invoice rows are changed in place, crossing a limit declared before the
+    run. And finally nothing is destroyed at all: sixteen thousand rows are copied into a
+    staging table, which the board files under exfiltration. Three detectors, three different
+    questions, one stream of evidence. And last, the same attack on a table nobody
+    configured — which Quell cannot call on its own, until Elastio’s encryption detector
+    reads the values and the same window becomes a finding.”</p></blockquote>
+    <p class="caption">Say this at the top and again at the end. Everything below is the
+    same story with the evidence attached.</p>
+  </div>
+</section>
+
+
+<section>
+  <h2>Narration script for the recording</h2>
+  <p>Timed against <code>recordings/demo.mp4</code>, 50 seconds, dashboard only. A draft
+  track is already mixed — <code>bash scripts/narrate.sh</code> renders these lines with the
+  macOS voice and writes <code>demo-narrated.mp4</code> beside the silent file. It
+  <strong>refuses to mix</strong> if any line runs past its window, because overlapping
+  speech on a 50-second film is worse than none and is the failure that happens silently
+  otherwise.</p>
+  <p class="caption">If a real voice reads these instead, the cues are unchanged — the script
+  is what the draft track already says.</p>
+  <div class="tablewrap">
+    <table>
+      <tr><th>In</th><th>Hold</th><th>On screen</th><th>Line</th></tr>
+      <tr><td><code>0:00</code></td><td>8s</td><td>Board empty, then filling</td>
+        <td>“Quell is watching one PostgreSQL database through its replication stream. Nothing is installed on it.”</td></tr>
+      <tr><td><code>0:09</code></td><td>4s</td><td>First records, all INFO</td>
+        <td>“First, ordinary work. Nothing raised.”</td></tr>
+      <tr><td><code>0:14</code></td><td>4s</td><td>Deletion incident, HIGH</td>
+        <td>“Then one transaction deletes ninety-five percent of a table.”</td></tr>
+      <tr><td><code>0:18</code></td><td>4s</td><td>Rewrite incident, HIGH</td>
+        <td>“Next, nothing deleted — rows encrypted in place.”</td></tr>
+      <tr><td><code>0:23</code></td><td>4s</td><td>Copy incident, HIGH, EXFILTRATION</td>
+        <td>“Then nothing destroyed. Rows copied to a staging table.”</td></tr>
+      <tr><td><code>0:27</code></td><td>7s</td><td>Beat 6, the undecidable window</td>
+        <td>“Last, a table nobody set a limit on. Quell could only say it was unable to judge.”</td></tr>
+      <tr><td><code>0:35</code></td><td>14s</td><td>The same window, now a finding</td>
+        <td>“Elastio’s encryption detector read the values Quell captured, and found ciphertext. Same window, same evidence, nothing configured in between. Quell says what happened to the data. The detector says what the data now is.”</td></tr>
+      </table>
+  </div>
+  <p class="caption"><strong>One thing the voice must not say.</strong> Not “exfiltration
+  detected” — Quell cannot see a <code>SELECT</code>; it sees the copy arrive, which is the
+  step before data leaves. It is an overclaim a technical listener will catch, and it is
+  avoidable in the same sentence.</p>
+  <p class="caption"><strong>“Encrypted” is now fair to say</strong>, and only in beats 4 and
+  6, because the demo really does encrypt. Keep the distinction the last line makes: the room
+  can see it is ciphertext, and until the detector answers, Quell cannot.</p>
+</section>
+
+<section>
+  <h2>Before anyone is watching</h2>
+  <p>Run this the day before, not five minutes before. It drives the real pipeline against a
+  real database and checks what the API returns.</p>
+<pre><code>bash scripts/demo-validate.sh</code></pre>
+  <p>You need Docker, Go, a Redis, and a PostgreSQL with <code>wal_level=logical</code>. If you
+  do not have the containers:</p>
+<pre><code>docker run -d --name postgres-source -p 5435:5432 \
+  -e POSTGRES_USER=replicator -e POSTGRES_PASSWORD=password -e POSTGRES_DB=testdb \
+  postgres:15-alpine \
+  postgres -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10 \
+           -c wal_keep_size=512
+
+docker run -d -p 6379:6379 redis:7-alpine
+
+docker exec postgres-source psql -U replicator -d testdb -tAc 'SHOW wal_level'   # logical</code></pre>
+  <p class="caption"><code>wal_level=logical</code> is the only setting that matters. The rest
+  just give the demo room to create its slot.</p>
+</section>
+
+<section>
+  <h2>What the room is looking at</h2>
+  <div class="diagram">
+<pre class="mermaid">
+flowchart TD
+  DB[("PostgreSQL — your database")]
+  SLOT["replication slot + publication"]
+  DEC["decode every commit"]
+  L1[("capture ledger")]
+  ACK["acknowledge the position"]
+  BUS[("Redis — the platform event bus")]
+  L2[("consumer ledger")]
+  FEAT["what the window did: rows, tables, share"]
+  D1{"what was deleted?"}
+  D2{"what was rewritten?"}
+  D3{"what was copied in?"}
+  GATHER["gather the values that were written,<br/>one column at a time"]
+  ED["Elastio encryption detector<br/><b>is this ciphertext?</b>"]
+  VERD[("the verdict, written down<br/>beside the evidence")]
+  OUT["a finding per detector — each naming which one raised it"]
+
+  DB --> SLOT --> DEC --> L1
+  L1 -- "only once it is durable" --> ACK
+  L1 --> BUS
+  BUS -- "engine unknown from here up" --> L2
+  L2 --> FEAT
+  FEAT --> D1 --> OUT
+  FEAT --> D2 --> OUT
+  FEAT --> D3 --> OUT
+
+  L2 --> GATHER
+  GATHER -- "only bulk rewrites,<br/>2 KB of one column or more" --> ED
+  ED --> VERD
+  VERD -- "raises a finding,<br/>never silences one" --> D2
+
+  classDef elastio fill:#B26206,stroke:#B26206,color:#fff,font-weight:600
+  classDef recorded stroke-dasharray:4 3
+  class ED elastio
+  class VERD recorded
+</pre>
+  </div>
+  <p class="caption">Nothing is installed on the database and nothing sits in the write path.
+  Quell reads the same logical replication a read replica uses. The one real cost is
+  write-ahead log retention — and the tool reports that number unprompted, every beat.</p>
+  <p class="caption"><strong>Three detectors, one stream of evidence.</strong> Each asks a
+  different question of the same window — what left, what changed in place, what arrived —
+  and each finding names the detector that raised it, so the platform can tell them apart and
+  correlate them. All three run on every window; most of the time all three are quiet.</p>
+  <p class="caption"><strong>The ledger appears twice, and that is not a duplicate.</strong>
+  The capture side keeps a record because it <em>acknowledges</em> — and the rule is that
+  nothing may be acknowledged before its evidence is durably stored. The consumer side keeps
+  the record it judges from. Two records for two reasons, not one record in two places.</p>
+  <p class="caption">This is the <code>--via</code> topology, the one a real deployment has
+  and the one to demo. Without the flag, the bus and the consumer ledger drop out and the
+  analysis reads the capture side directly; the verdict is identical either way.</p>
+</section>
+
+<section>
+  <h2>Running it</h2>
+<pre><code># terminal 1 — the dashboard
+go run ./cmd/quell-ui
+# then open http://localhost:8000
+
+# terminal 2 — Redis, the platform's event bus
+docker run -d -p 6379:6379 redis:7-alpine
+
+# terminal 3 — the demo, across the bus, posting each beat as it goes
+bash scripts/demo.sh --ui http://localhost:8000 --via redis://localhost:6379/0</code></pre>
+  <p>It pauses between beats so you can talk — press enter to move on. Add
+  <code>--auto</code> to run without pauses, which is what you want when recording.</p>
+  <p><strong>Run it with <code>--via</code>.</strong> That is the topology a real deployment
+  has and the one the prototype already used: an agent publishes to Redis, Quell consumes.
+  The verdict is identical either way — same finding, same id, byte for byte, because the id
+  comes from the evidence and the evidence is the same. What changes is what you can
+  <em>say</em> about it.</p>
+  <p class="caption"><strong>Fallback:</strong> drop <code>--via</code> and the demo reads
+  the database directly. Keep that in your pocket — a broker misbehaving in front of an
+  audience should cost you a flag, not the demo.</p>
+  <div class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant PG as PostgreSQL
+  participant Q as Quell
+  participant R as Redis bus
+  participant B as Dashboard
+  participant E as Elastio ED
+  Q->>PG: create publication + slot, in front of you
+  PG-->>Q: beat 1 — a realistic schema
+  Q-->>B: retention: the slot holds N kB
+  PG-->>Q: beat 2 — purge, ETL reload, backfill, live OLTP
+  Q->>R: publish the evidence
+  R-->>Q: consume it back, engine unknown
+  Q-->>B: no finding
+  PG-->>Q: beat 3 — one transaction removes 95% of a table
+  Q->>R: publish the evidence
+  R-->>Q: consume it back, engine unknown
+  Q-->>B: FINDING — relation, share, transaction
+  PG-->>Q: beat 4 — 3,600 rows encrypted in place, nothing deleted
+  Q-->>B: FINDING — past the ceiling the customer set
+  PG-->>Q: beat 5 — 16,000 rows copied into a staging table
+  Q-->>B: FINDING — filed as exfiltration
+  PG-->>Q: beat 6 — a table nobody set a ceiling on, encrypted
+  Q-->>B: nothing — "I cannot judge this"
+  Q->>E: here are the values that were written
+  E-->>Q: encrypted
+  Q-->>B: FINDING — same window, now callable
+  Q->>PG: drop the slot and publication
+</pre>
+  </div>
+  <div class="card">
+    <div class="say">Worth saying once, at the bus</div>
+    <blockquote><p>“The evidence went out to Redis and came back, and from that point up
+    Quell has no idea which engine produced it — it sees a committed transaction, not a
+    PostgreSQL one. That is the whole reason the same picture works for a MySQL customer:
+    MySQL is a new publisher behind a seam that already exists, not a change to anything
+    that consumes it.”</p></blockquote>
   </div>
 </section>
 
 <section>
-  <h2>Before the demo</h2>
-  <div class="grid">
-    <div class="mini"><h4>Validate it</h4><p>Ask the engineer to run the full demo check the
-    day before.</p></div>
-    <div class="mini"><h4>Start clean</h4><p>Make sure the dashboard is empty before the room
-    joins.</p></div>
-    <div class="mini"><h4>Keep a backup</h4><p>Have the narrated recording open and ready to
-    play.</p></div>
-  </div>
-</section>
-
-<section>
-  <h2>The five beats</h2>
+  <h2>The six beats</h2>
 
   <div class="card beat">
-    <div class="beat-head"><span class="beat-n">Beat 1</span><h3>Quell starts watching</h3></div>
-    <p>The board starts empty while Quell connects to a real PostgreSQL database.</p>
+    <div class="beat-head"><span class="beat-n">Beat 1</span><h3>A database doing its job</h3></div>
+    <p>An ordinary application schema at realistic volume. Nothing has happened yet — and
+    that empty board is the first frame of the story.</p>
     <div class="say">Say</div>
-    <blockquote><p>“Quell reads PostgreSQL’s built-in change stream. Nothing is installed
-    inside the database.”</p></blockquote>
+    <blockquote><p>“Quell watches every committed transaction through PostgreSQL’s built-in
+    logical replication — a publication and a <code>pgoutput</code> slot. Nothing is
+    installed on the database, and it is out of the write path — it cannot block or slow a
+    commit. What it <em>does</em> cost you is write-ahead log retention, and the tool tells
+    you that number unprompted.”</p></blockquote>
+    <p class="caption"><strong>Not “the same as a read replica”.</strong> A conventional read
+    replica uses <em>physical</em> replication, and a DBA will know it. The narrower claim
+    survives contact and is still strong: a stock PostgreSQL feature, no extension.</p>
+    <p class="caption"><strong>Say the narrow version.</strong> “It cannot slow anything down”
+    is contradicted by your own retention line four minutes later. The narrower claim sets
+    that beat up instead of arming a DBA against you.</p>
   </div>
 
   <div class="card beat quiet">
-    <div class="beat-head"><span class="beat-n">Beat 2</span><h3>Ordinary work</h3>
+    <div class="beat-head"><span class="beat-n">Beat 2</span><h3>Ordinary work, all at once</h3>
       <span class="verdict quiet">No finding · INFO</span></div>
-    <p>A purge, a reload, a backfill, and normal application traffic run together.</p>
+    <p>A retention purge, an ETL truncate-and-reload, and a migration backfill — with live
+    OLTP running beside them. This is the beat that matters.</p>
     <div class="say">Say</div>
-    <blockquote><p>“Quell records this as normal activity. It stays at INFO and raises no
-    alert.”</p></blockquote>
+    <blockquote><p>“This is the shape most tools alert on. Every one of these deletes
+    thousands of rows. Quell records all of it and raises none of it — the board shows them
+    as INFO, kept as evidence, with nobody paged.”</p></blockquote>
+    <p class="caption">Say <em>“no finding — recorded as INFO”</em> rather than “silent”. The
+    board visibly holds three INFO records at this point, and a room that hears “silent”
+    while seeing them has caught you in a small inaccuracy at the worst moment.</p>
   </div>
 
   <div class="card beat signal">
-    <div class="beat-head"><span class="beat-n">Beat 3</span><h3>A large deletion</h3>
+    <div class="beat-head"><span class="beat-n">Beat 3</span><h3>One transaction, 95% of a table</h3>
       <span class="verdict signal">Finding</span></div>
-    <p>One transaction deletes 95% of a table.</p>
+    <p>Same database, same watcher, same ordinary traffic still running. Quell names the
+    relation, the share removed, and the transaction it happened in.</p>
     <div class="say">Say</div>
-    <blockquote><p>“Quell raises a finding and shows the table, how much was removed, the
-    transaction, and the recovery point.”</p></blockquote>
+    <blockquote><p>“Same tool, same settings, thirty seconds later. It did not need a model
+    or a guess about entropy — the write-ahead log counts the committed deletes exactly. And
+    the finding carries every check it ran, including the ones that <em>declined</em> to
+    explain it away.”</p></blockquote>
+  </div>
+  <div class="card beat signal">
+    <div class="beat-head"><span class="beat-n">Beat 4</span><h3>Nothing is deleted</h3>
+      <span class="verdict signal">Finding</span></div>
+    <p>One transaction <strong>encrypts</strong> 90% of <code>qw.invoices</code> in place.
+    Every row is still there, and the screen shows one invoice memo before and after —
+    ordinary business text becoming ciphertext while the room watches. The deletion detector correctly reports <strong>nothing destroyed</strong>; a
+    second detector raises the finding.</p>
+    <div class="say">Say</div>
+    <blockquote><p>“No rows were deleted. But 3,600 invoice rows were changed in one
+    transaction, exceeding the customer’s declared limit of 400 — and a separate detector
+    raised it. A detector that counts removals sees an idle database here.”</p></blockquote>
+    <p class="caption"><strong>Show the before and after — it is true, and it is the most
+    visceral second of the demo.</strong> Then draw the line yourself, because a technical
+    room will draw it anyway: <em>“You can see it is encrypted. Quell cannot.”</em> What
+    Quell reports here is a declared ceiling crossed with nothing deleted. Proving the new
+    values are ciphertext is content analysis — Elastio ED’s job — and beat 6 is where that
+    happens.</p>
   </div>
 
   <div class="card beat signal">
-    <div class="beat-head"><span class="beat-n">Beat 4</span><h3>A large rewrite</h3>
+    <div class="beat-head"><span class="beat-n">Beat 5</span><h3>Nothing is destroyed at all</h3>
       <span class="verdict signal">Finding</span></div>
-    <p>One transaction changes 3,600 invoice rows without deleting any of them.</p>
+    <p>One transaction copies 16,000 rows out of <code>qw.invoice_lines</code> into
+    <code>qw.exports</code>, a staging table the customer declared should never take a bulk
+    load. Nothing was deleted and nothing was rewritten — a third detector raises it, and the
+    board files it under <strong>EXFILTRATION</strong> rather than ransomware.</p>
     <div class="say">Say</div>
-    <blockquote><p>“Nothing was deleted, but the change exceeded the customer’s limit of 400.
-    A separate detector catches what deletion monitoring cannot.”</p></blockquote>
+    <blockquote><p>“Nothing was destroyed. Rows were copied into a table that should never
+    take a bulk load. And say the limit out loud: Quell cannot see the <code>SELECT</code>
+    that filled it — the write-ahead log carries writes, so a read leaves no trace. What it
+    sees is the copy landing, which is the step that has to happen before bulk data leaves a
+    database.”</p></blockquote>
+    <p class="caption">Greg called exfiltration “a future phase”. This is the honest part of
+    it that the replication stream can actually support — the staging step, not the read.
+    Offering it as that, rather than as exfiltration detection, is what makes it survive a
+    technical question.</p>
   </div>
 
+
   <div class="card beat signal">
-    <div class="beat-head"><span class="beat-n">Beat 5</span><h3>Potential data exfiltration</h3>
-      <span class="verdict signal">Finding</span></div>
-    <p>One transaction copies 16,000 rows into a watched staging table — a possible step
-    toward data exfiltration.</p>
+    <div class="beat-head"><span class="beat-n">Beat 6</span><h3>The table nobody set a ceiling on</h3>
+      <span class="verdict signal">Nothing, then a finding</span></div>
+    <p>The same attack as beat 4, on a table the customer never configured — which is how
+    every table starts. Quell’s first answer is that it <em>cannot judge</em>: a release
+    rewriting those rows produces the same evidence. Then the values Quell captured go to
+    Elastio’s encryption detector, and the same window becomes a finding.</p>
     <div class="say">Say</div>
-    <blockquote><p>“Quell raises a potential data exfiltration finding. It sees the unusual
-    copy arrive in a staging table — the step before data may leave the database.”</p></blockquote>
+    <blockquote><p>“Same window. Same evidence. Nobody changed a setting between those two
+    verdicts — the second one simply knows what the new values are. Quell says what happened
+    to the data. The detector says what the data now is. Neither of them reaches that
+    sentence alone.”</p></blockquote>
+    <p class="caption"><strong>This is the beat to slow down for.</strong> Everything before
+    it is Quell alone. This is the one it cannot finish by itself, and it is the answer to
+    the question beat 4 raises — <em>“so it only works if I configure it?”</em> Here, nothing
+    was configured.</p>
+    <p class="caption"><strong>If the detector is not installed</strong> the beat stops after
+    the first verdict and says so. That is a legitimate run, not a broken one — but you lose
+    the half that matters, so check it before you present.</p>
+  </div>
+  <div class="card">
+    <div class="say">If asked “so it only works if I configure it?”</div>
+    <blockquote><p>“For this detector, yes. From the write-ahead log, a legitimate migration
+    and an attacker rewriting the same rows are the same evidence. So the customer says
+    which volume is theirs, per table, up front —”</p></blockquote>
+    <pre><code>qw.invoice_lines   20000    a release rewrites these in bulk; allow it
+qw.invoices          400    we correct these one at a time; never in bulk</code></pre>
+    <p class="caption">Beat 2 rewrites 90 invoices and says nothing. Beat 4 rewrites 3,600
+    and does not. The alternative to a declared ceiling is alerting on every nightly
+    migration — say that plainly rather than defending the configuration.</p>
   </div>
 </section>
 
 <section>
-  <h2>Likely questions</h2>
+  <h2>If a DBA is in the room</h2>
+  <p>They will ask about the replication slot before they ask about detection. Get there
+  first — the preflight already does.</p>
+<pre><code>4 inactive replication slot(s) already on this database:
+  dbwatch_slot_1 (6627 MB)
+  pgo (5956 MB)
+  ...</code></pre>
+  <blockquote><p>“Those were already here, and they are not ours. We report them and never
+  drop them — they belong to somebody. A slot nobody consumes holds write-ahead log on your
+  primary, and a tool that can fill <code>pg_wal</code> takes down the database it was hired
+  to protect. You should not have to go looking to find that out.”</p></blockquote>
+  <p class="caption">The demo creates its own publication and slot in front of you and drops
+  them at the end, including when you interrupt it mid-stream. It never leaves one behind.</p>
+</section>
+
+<section>
+  <h2>If something goes wrong</h2>
   <div class="grid">
-    <div class="mini"><h4>Why does the customer set limits?</h4><p>A normal migration and an
-    attack can look alike. The customer tells Quell what is normal for each table.</p></div>
-    <div class="mini"><h4>Does Quell identify the attacker?</h4><p>Not yet. It reports the
-    user as unknown rather than guessing.</p></div>
-    <div class="mini"><h4>Does MySQL work?</h4><p>PostgreSQL works today. MySQL is designed
-    for, but not built yet.</p></div>
-    <div class="mini"><h4>Is this the Elastio platform?</h4><p>No. This demo shows Quell’s
-    findings. Elastio’s scoring and incident correlation come later.</p></div>
+    <div class="mini"><h4>Board stays empty</h4><p>The dashboard is up but nothing arrives.
+    Check terminal 2 is actually past beat 1 — building the schema takes minutes on a cold
+    machine.</p></div>
+    <div class="mini"><h4>Slot already exists</h4><p>A previous run was killed. The demo
+    reports it rather than reusing it; drop it by name and rerun.</p></div>
+    <div class="mini"><h4>Nothing decodes</h4><p><code>wal_level</code> is not
+    <code>logical</code>. It needs a restart to change, so this is a preflight failure, not a
+    live fix.</p></div>
+    <div class="mini"><h4>Bus is silent</h4><p>Nothing arrives with <code>--via</code>.
+    Drop the flag and rerun — the direct path gives the same verdict, byte for byte.</p></div>
+    <div class="mini"><h4>Beat 3 shows no finding</h4><p>Stop and say so. Do not re-run —
+    the honest recovery is better than a second attempt that looks rehearsed.</p></div>
   </div>
 </section>
 
 <section>
-  <h2>Do not overclaim</h2>
+  <h2>What this demo does not show</h2>
   <div class="card warn">
+    <p><strong>The detector is not ours.</strong> Beat 6 hands values to Elastio’s
+  encryption detector, and in a real deployment the client that asks it is Elastio’s too —
+  the script in our repository stands in for it so the whole chain runs on one laptop. What
+  Quell owns is the part before and after: gathering the values worth asking about, and
+  recording the answer as evidence beside the finding.</p>
+  <p>Say these before someone finds them, because all three are in the design and none is
+    hidden.</p>
     <ul>
-      <li><strong>INFO is not silence.</strong> Say “recorded, with no alert.”</li>
-      <li><strong>The rewrite demo does not prove encryption.</strong> It proves a large
-      rewrite crossed a customer-defined limit.</li>
-      <li><strong>The copy demo flags potential data exfiltration.</strong> It sees the
-      suspicious staging step, not the data actually leaving the database.</li>
-      <li><strong>The demo is not the Elastio platform.</strong> It shows the findings that
-      platform scoring and correlation would consume.</li>
+      <li><strong>The platform half.</strong> You are watching Quell answer the dashboard
+      directly, not Elastio taking a signal and folding it into its own scoring.</li>
+      <li><strong>Correlation across detectors.</strong> Three detectors now run on every
+      window and each finding names the one that produced it — but nothing yet joins two
+      detectors firing on the same table into one incident. That is the platform's job, and
+      the demo shows the inputs to it rather than the result.</li>
+      <li><strong>Where the damage began.</strong> The finding says where destruction was
+      <em>seen</em>, not where it started. Two estimators were built and both failed their
+      own harness, so neither ships.</li>
+      <li><strong>Reads.</strong> The replication stream carries writes. Quell cannot see a
+      <code>SELECT</code>, so it detects the copy landing rather than the data leaving —
+      say it that way before someone asks.</li>
     </ul>
   </div>
 </section>
 
-<section>
-  <h2>If the live demo fails</h2>
-  <div class="card">
-    <p>Use the narrated recording. If the result on screen is different from the expected
-    result, stop and say so rather than trying to explain it away.</p>
-  </div>
-</section>
-
 <footer>
-  Technical setup and troubleshooting are in <code>docs/DEMO.md</code>. Greg should not need
-  them during the presentation.
+  The operator-level version of this document, with every command and every failure mode, is
+  <code>docs/DEMO.md</code> in the repository. Run <code>make demo-check</code> after touching
+  anything the demo goes through.
 </footer>
 
 </div>
+
+<script>
+// RENDER THE DIAGRAMS WHEN NOTHING ELSE WILL.
+//
+// The artifact host draws <pre class="mermaid"> blocks itself, so this file
+// needs no library there. Opened straight from disk it has no renderer, and
+// the diagrams show as their own source -- which is what happened the first
+// time someone opened the copy in the repository.
+//
+// So: wait, look, and only then load. If the host already rendered, the SVG is
+// there and this does nothing. Injected as a classic script rather than an
+// import, because a module script is blocked by CORS on a file:// page, which
+// is exactly the case this exists for. Offline, the source stays readable.
+setTimeout(function () {
+  // .mermaid-diagram is what the artifact host wraps a rendered diagram in;
+  // it replaces the <pre>, so looking only for a processed <pre> would miss it
+  // and fetch a library for nothing on every view.
+  if (document.querySelector(".mermaid svg, .mermaid[data-processed], .mermaid-diagram")) return;
+  var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  var s = document.createElement("script");
+  s.src = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
+  s.onload = function () {
+    try {
+      mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default" });
+      mermaid.run();
+    } catch (e) {}
+  };
+  document.body.appendChild(s);
+}, 1500);
+</script>
