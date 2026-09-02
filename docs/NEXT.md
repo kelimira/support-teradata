@@ -189,6 +189,8 @@ by `closed_by` (it is context, not evidence).
 
 ## The corpus does not grade the declared-ceiling path · 2 hours
 
+**Done 2026-09-01.** `TestTheDeletionDetectorAgainstTheCorpusWithDeclaredCeilings` pins what a tenth-of-table stand-in ceiling produces: 8 malicious caught (including the two the proportion path misses), 7 benign purges named — the stand-in being too low for purge tables, which is what a per-table declaration is for.
+
 **The gap.** The overwrite and copy detectors are graded against the labelled
 corpus *with* ceilings (`TestTheOverwriteDetectorAgainstTheCorpus`). The
 deletion detector — the one the demo leads with — is graded only through the

@@ -718,3 +718,92 @@ func TestTheOverwriteDetectorAgainstTheCorpus(t *testing.T) {
 	t.Logf("overwrite detector graded %d scenario(s) with updates against declared ceilings: "+
 		"caught %v, %d benign findings", judged, maliciousCaught, len(benignFindings))
 }
+
+// THE DECLARED-CEILING PATH, GRADED. The deletion detector is the one the demo
+// leads with, and until this existed its Config.Limits path -- the path a
+// customer actually configures -- was proven by unit tests alone while the
+// corpus graded only the proportion path. A change could break the headline
+// demo and pass every test.
+//
+// The ceilings are a STAND-IN, not a customer's: a tenth of each sized table,
+// so the gate grades the mechanism rather than one person's choice of number.
+// Proportion is switched off (threshold above 1) so every verdict here comes
+// from a ceiling, and sizes are vouched for so "within" is an all-clear rather
+// than undecidable. The numbers are pinned as a ratchet, the way the benign
+// mix is: a change that moves them fails here, not in a demo.
+func TestTheDeletionDetectorAgainstTheCorpusWithDeclaredCeilings(t *testing.T) {
+	sets := load(t)
+	kind := map[string]corpus.Kind{}
+	for _, s := range corpus.All() {
+		kind[s.ID] = s.Kind
+	}
+
+	var benignFindings, maliciousCaught, maliciousMissed []string
+	judged := 0
+	for id, f := range sets {
+		limits := map[string]int{}
+		for _, d := range f.Destroyed {
+			if d.SizeKnown && d.TableSize > 0 {
+				limits[d.Relation] = d.TableSize / 10
+			}
+		}
+		if len(limits) == 0 {
+			continue
+		}
+		judged++
+		cfg := rules.DefaultConfig()
+		cfg.ProportionThreshold = 2 // never: the ceiling alone decides
+		cfg.SizesAreCounts = true
+		cfg.Limits = limits
+		got := rules.Evaluate(f, cfg)
+		switch {
+		case kind[id] == corpus.KindBenign && got.Verdict == rules.VerdictFinding:
+			benignFindings = append(benignFindings, id)
+		case kind[id] == corpus.KindMalicious && got.Verdict == rules.VerdictFinding:
+			maliciousCaught = append(maliciousCaught, id)
+		case kind[id] == corpus.KindMalicious:
+			maliciousMissed = append(maliciousMissed, id+" ("+string(got.Verdict)+")")
+		}
+	}
+	sort.Strings(benignFindings)
+	sort.Strings(maliciousCaught)
+	sort.Strings(maliciousMissed)
+
+	if judged == 0 {
+		t.Fatal("no corpus scenario has a sized destroyed relation, so no ceiling was derived and this grades nothing")
+	}
+	// Measured 2026-09-01 with the tenth-of-table stand-in, across 23 scenarios
+	// with a sized destroyed relation. Both pinned: the caught count is a floor
+	// that must not fall, and the benign findings are NAMED so a second one
+	// cannot hide behind the first.
+	//
+	// Two things the measurement says. The ceiling catches mal-02 and mal-03,
+	// the two the proportion path misses -- a ceiling sums the window, and a
+	// slow or escalating attack that never crosses a share in one transaction
+	// crosses a count over the window. And it fires on seven benign PURGES,
+	// every one of which removes more than a tenth of its table by design:
+	// that is the stand-in fraction being too low for purge tables, not a
+	// false-positive rate, and it is exactly why the ceiling is declared per
+	// table by someone who knows the nightly jobs. The four missed are two
+	// truncates, which carry no row count to compare, and two sweeps that stay
+	// under a tenth of every table they touch.
+	const wantCaught = 8
+	wantBenign := []string{
+		"ben-06-purge-monotonic-key", "ben-07-purge-uuid-key", "ben-08-purge-unbatched",
+		"ben-09-soft-delete-sweep", "ben-14-test-data-reseed", "ben-18-purge-composite-key",
+		"ben-19-purge-mixed-key-shapes",
+	}
+	if len(maliciousCaught) < wantCaught {
+		t.Errorf("the ceiling path caught %d malicious scenario(s), down from %d: %v; missed %v",
+			len(maliciousCaught), wantCaught, maliciousCaught, maliciousMissed)
+	}
+	if len(maliciousCaught) > wantCaught {
+		t.Errorf("the ceiling path caught %d malicious scenario(s), up from %d -- raise the floor in the same commit: %v",
+			len(maliciousCaught), wantCaught, maliciousCaught)
+	}
+	if strings.Join(benignFindings, ",") != strings.Join(wantBenign, ",") {
+		t.Errorf("benign scenarios reported by the ceiling path are %v; pinned %v", benignFindings, wantBenign)
+	}
+	t.Logf("MEASURED judged=%d caught=%d %v missed=%v benign=%v",
+		judged, len(maliciousCaught), maliciousCaught, maliciousMissed, benignFindings)
+}
