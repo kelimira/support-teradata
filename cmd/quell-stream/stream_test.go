@@ -671,7 +671,7 @@ func TestACoverageGapBecomesAPlatformSignal(t *testing.T) {
 		{Slot: "s", Exists: false},
 		{Slot: "s", Exists: true, Status: "lost", HeldBytes: 1 << 20},
 	} {
-		f, ok := gapFinding(obs, "s", "db", time.Unix(0, 0))
+		f, ok := gapFinding(obs, "s", "db", time.Unix(0, 0), "0/200")
 		if !ok {
 			t.Fatalf("%+v produced no gap finding", obs)
 		}
@@ -692,7 +692,7 @@ func TestACoverageGapBecomesAPlatformSignal(t *testing.T) {
 			t.Errorf("%+v: signal file not written: %v\n%s", obs, err, b)
 		}
 	}
-	if _, ok := gapFinding(retention.Observation{Slot: "s", Exists: true, Status: "reserved"}, "s", "db", time.Unix(0, 0)); ok {
+	if _, ok := gapFinding(retention.Observation{Slot: "s", Exists: true, Status: "reserved"}, "s", "db", time.Unix(0, 0), "0/200"); ok {
 		t.Error("a healthy slot produced a gap finding")
 	}
 	if err := qsignal.Write(path, nil); err != nil {
@@ -717,10 +717,10 @@ func TestCoverageGapsAreDistinctTimedObservations(t *testing.T) {
 	missingA := retention.Observation{Slot: "slot-a", Exists: false}
 	lostB := retention.Observation{Slot: "slot-b", Exists: true, Status: "lost", ConfirmedFlushLSN: 0x1_0000_1009}
 
-	a, _ := gapFinding(missingA, "slot-a", "db", t0)
-	b, _ := gapFinding(lostB, "slot-b", "db", t0)
-	later, _ := gapFinding(missingA, "slot-a", "db", t1)
-	same, _ := gapFinding(missingA, "slot-a", "db", t0)
+	a, _ := gapFinding(missingA, "slot-a", "db", t0, "0/200")
+	b, _ := gapFinding(lostB, "slot-b", "db", t0, "0/200")
+	later, _ := gapFinding(missingA, "slot-a", "db", t1, "0/200")
+	same, _ := gapFinding(missingA, "slot-a", "db", t0, "0/200")
 
 	if a.FindingID == b.FindingID {
 		t.Errorf("a missing slot-a and a lost slot-b share id %s", a.FindingID)
@@ -736,14 +736,76 @@ func TestCoverageGapsAreDistinctTimedObservations(t *testing.T) {
 	if !ok || s.Coverage == nil {
 		t.Fatalf("the lost-slot gap reached the platform without its coverage record: %+v", s)
 	}
-	if s.Coverage.Slot != "slot-b" || s.Coverage.Reason != "lost" || s.Coverage.ObservedAt != "2026-09-02T10:00:00Z" || s.Coverage.LastAcknowledged != "1/1009" {
+	if s.Coverage.Slot != "slot-b" || s.Coverage.Reason != "lost" || s.Coverage.ObservedAt != "2026-09-02T10:00:00Z" {
 		t.Errorf("coverage record is %+v", *s.Coverage)
 	}
 	if s.CommitTime != "" {
 		t.Errorf("a gap has no commit; commit_time %q was borrowed for the observation", s.CommitTime)
 	}
-	sa, _ := qsignal.FromFinding(a)
-	if sa.Coverage == nil || sa.Coverage.Reason != "missing" || sa.Coverage.LastAcknowledged != "" {
-		t.Errorf("a vanished slot has no position to acknowledge from; got %+v", sa.Coverage)
+}
+
+// THE BOUNDARY IS THE LEDGER'S, NOT THE SERVER'S. Quell writes its ledger
+// before it acknowledges, so PostgreSQL's confirmed_flush_lsn can trail what
+// Quell durably holds -- the state the ledger exists to allow -- and it was
+// published as "nothing after this was observed", which is false in exactly
+// that state. A vanished slot takes the server's position with it; the ledger
+// keeps Quell's. Both cases from the review, pinned.
+func TestTheGapBoundaryIsWhatTheLedgerHoldsNotWhatTheServerConfirmed(t *testing.T) {
+	t0 := time.Date(2026, 9, 2, 10, 0, 0, 0, time.UTC)
+
+	// Lost slot: the server had confirmed 0/100; the ledger holds through 0/200.
+	lost := retention.Observation{Slot: "s", Exists: true, Status: "lost", ConfirmedFlushLSN: 0x100}
+	f, ok := gapFinding(lost, "s", "db", t0, "0/200")
+	if !ok {
+		t.Fatal("no gap finding for a lost slot")
+	}
+	if f.Coverage.LastAccepted != "0/200" || f.Coverage.ServerConfirmed != "0/100" {
+		t.Errorf("lost slot: boundary %q, server %q; want the ledger's 0/200 as the boundary and the server's 0/100 beside it",
+			f.Coverage.LastAccepted, f.Coverage.ServerConfirmed)
+	}
+	if d := f.Checks[0].Detail; !strings.Contains(d, "through 0/200") || strings.Contains(d, "after 0/100") {
+		t.Errorf("the check claims the server's position as the boundary: %q", d)
+	}
+
+	// Missing slot: the server has nothing to say; the ledger still does.
+	missing := retention.Observation{Slot: "s", Exists: false}
+	f, _ = gapFinding(missing, "s", "db", t0, "0/200")
+	if f.Coverage.LastAccepted != "0/200" || f.Coverage.ServerConfirmed != "" {
+		t.Errorf("missing slot: boundary %q, server %q; want the ledger's 0/200 and no server position",
+			f.Coverage.LastAccepted, f.Coverage.ServerConfirmed)
+	}
+
+	// No evidence at all: say so, rather than an empty field that reads as "from the start".
+	f, _ = gapFinding(missing, "s", "db", t0, "")
+	if f.Coverage.LastAccepted != "" || !strings.Contains(f.Checks[0].Detail, "no boundary can be stated") {
+		t.Errorf("an empty ledger did not say so: %+v %q", f.Coverage, f.Checks[0].Detail)
+	}
+
+	// And the position really comes from a ledger: a file holding one accepted
+	// transaction for the source reports its commit position; the wrong
+	// lineage reports nothing.
+	led, err := ledger.OpenFile(filepath.Join(t.TempDir(), "capture.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer led.Close()
+	ts, _ := evidence.NewTimestampFromLayout("2026-09-02T10:00:00.000000Z")
+	one := "1"
+	e := evidence.Envelope{
+		SchemaVersion: evidence.SchemaVersion, SourceID: "db", SourceType: evidence.SourcePostgreSQL,
+		Lineage: "1", TransactionRef: "7",
+		Begin: evidence.Position{Raw: "0/100", Ordinal: 0x100}, Commit: evidence.Position{Raw: "0/200", Ordinal: 0x200},
+		CommitTime: ts,
+		Changes: []evidence.Change{{Seq: 0, Operation: evidence.OpDelete, Schema: "public", Table: "orders",
+			Key: map[string]*string{"id": &one}, Old: map[string]*string{"id": &one}}},
+	}
+	if _, err := led.Accept(context.Background(), e); err != nil {
+		t.Fatalf("accepting a valid envelope: %v", err)
+	}
+	if got := lastAccepted(context.Background(), led, "db", "1"); got != "0/200" {
+		t.Errorf("the ledger holds 0/200 and reported %q", got)
+	}
+	if got := lastAccepted(context.Background(), led, "db", "2"); got != "" {
+		t.Errorf("a lineage the ledger has never seen reported %q", got)
 	}
 }

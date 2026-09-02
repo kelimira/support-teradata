@@ -164,8 +164,11 @@ operator to ignore the one that matters.
 Since 2026-09-01 both also reach the platform: `quell-stream -signal <path>`
 writes a `quell.coverage_gap` signal in the SAD 5.3 shape — `INFO`, confidence
 1, correlated to the source, carrying the slot, the reason, the moment it was
-observed and the last acknowledged position (each in the identity, so each look
-is its own timed event) — and removes it when the slot is healthy, so a blind
+observed, the last position Quell's ledger holds — the boundary Quell vouches
+for, never the server's `confirmed_flush_lsn`, which trails it whenever the
+acknowledgement has not gone out and vanishes with the slot — and the server's
+position beside it as context (each in the identity, so each look is its own
+timed event) — and removes it when the slot is healthy, so a blind
 hour and a quiet hour no longer look the same to whatever reads the signals. (`cmd/quell-ui` does not ingest it: the demo has no beat that drops a
 slot, and the seam is the file, not the board.)
 

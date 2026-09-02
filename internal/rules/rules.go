@@ -129,6 +129,13 @@ type Check struct {
 // 2). Edit both, bump both -- the rule the paragraph above exists to state, and
 // missed on this branch's first two commits.
 //
+// RulesetVersion 5 -> 6 on 2026-09-02: the coverage record's boundary is now
+// the position Quell's ledger durably holds, with the server's confirmed
+// position carried separately; it had published the server's position as
+// what Quell observed, which is false whenever the ledger is ahead of the
+// acknowledgement -- the very state the ledger exists to allow. Found by the
+// same outside review, one round later.
+//
 // RulesetVersion 4 -> 5 on 2026-09-02: the declared-limit check names a ceiling
 // that refill overruled (#211), every finding carries the rule that closed its
 // window (#212), and a coverage gap is a rules-shaped result with its own
@@ -143,7 +150,7 @@ type Check struct {
 // missed on #191 itself and found by an outside review -- exactly the case the
 // paragraph above now exists to prevent.
 const (
-	RulesetVersion = "5"
+	RulesetVersion = "6"
 	FeatureVersion = "4"
 )
 
@@ -158,9 +165,17 @@ type Coverage struct {
 	// ObservedAt is when quell-stream looked, RFC 3339 in UTC. Explicit
 	// rather than borrowed from a commit time, because a gap has no commit.
 	ObservedAt string `json:"observed_at"`
-	// LastAcknowledged is the position the slot had confirmed, when it still
-	// exists to say. Empty for a vanished slot, whose position went with it.
-	LastAcknowledged string `json:"last_acknowledged,omitempty"`
+	// LastAccepted is the last position Quell's ledger durably holds for this
+	// source -- the boundary Quell can vouch for. Evidence after it is
+	// unknown. It survives a vanished slot, because the ledger is Quell's.
+	// Empty only when the ledger holds nothing for the source.
+	LastAccepted string `json:"last_accepted,omitempty"`
+	// ServerConfirmed is PostgreSQL's confirmed_flush_lsn for the slot: what
+	// the server was told had been consumed. Server state, carried for
+	// context, and NOT what Quell observed -- the ledger is written before
+	// the acknowledgement is sent, so this can trail LastAccepted, and it
+	// was once published as the boundary. Empty for a vanished slot.
+	ServerConfirmed string `json:"server_confirmed,omitempty"`
 }
 
 // Finding is the versioned output of the rule stage.
@@ -357,8 +372,8 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 		fmt.Fprintf(h, "%s\x00%d\x00", g.Relation, g.Unexplained)
 	}
 	if c := f.Coverage; c != nil {
-		fmt.Fprintf(h, "\x01coverage\x00%s\x00%s\x00%s\x00%s\x00",
-			c.Slot, c.Reason, c.ObservedAt, c.LastAcknowledged)
+		fmt.Fprintf(h, "\x01coverage\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
+			c.Slot, c.Reason, c.ObservedAt, c.LastAccepted, c.ServerConfirmed)
 	}
 	f.FindingID = hex.EncodeToString(h.Sum(nil))[:16]
 	return f

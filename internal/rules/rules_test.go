@@ -815,13 +815,14 @@ func TestTheWindowRuleIsNotPartOfTheIdentity(t *testing.T) {
 // every gap on a source hashed to one id.
 func TestCoverageIsPartOfTheIdentity(t *testing.T) {
 	base := rules.Finding{Detector: rules.DetectorCoverageGap, Verdict: rules.VerdictUndecidable,
-		Coverage: &rules.Coverage{Slot: "s", Reason: "lost", ObservedAt: "2026-09-02T10:00:00Z", LastAcknowledged: "1/1009"}}
+		Coverage: &rules.Coverage{Slot: "s", Reason: "lost", ObservedAt: "2026-09-02T10:00:00Z", LastAccepted: "0/200", ServerConfirmed: "0/100"}}
 	a := base.WithIdentity("db")
 	for name, mutate := range map[string]func(*rules.Coverage){
 		"slot":     func(c *rules.Coverage) { c.Slot = "t" },
 		"reason":   func(c *rules.Coverage) { c.Reason = "missing" },
 		"time":     func(c *rules.Coverage) { c.ObservedAt = "2026-09-02T11:00:00Z" },
-		"position": func(c *rules.Coverage) { c.LastAcknowledged = "1/2000" },
+		"boundary": func(c *rules.Coverage) { c.LastAccepted = "0/300" },
+		"server":   func(c *rules.Coverage) { c.ServerConfirmed = "0/150" },
 	} {
 		c := *base.Coverage
 		mutate(&c)

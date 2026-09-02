@@ -89,8 +89,9 @@ type Signal struct {
 	WindowClosedBy string `json:"window_closed_by,omitempty"`
 
 	// Coverage is the record's own hole, on a coverage-gap signal: slot,
-	// reason, when it was observed, and the last acknowledged position.
-	// Explicit rather than in commit_time, because a gap has no commit.
+	// reason, when it was observed, the last position Quell's ledger holds,
+	// and the server's confirmed position beside it. Explicit rather than in
+	// commit_time, because a gap has no commit.
 	Coverage *rules.Coverage `json:"coverage,omitempty"`
 
 	Explanation string `json:"explanation"`

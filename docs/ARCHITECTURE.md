@@ -119,7 +119,10 @@ is the only thing silence is allowed to mean on a monitor.
 A **coverage gap** is a signal too. When the slot is lost or gone,
 `quell-stream -signal` writes `quell.coverage_gap` — `INFO`, confidence 1,
 because the server said it — carrying the slot, the reason, when it was
-observed and the last acknowledged position, all of which are in its identity;
+observed, and the boundary Quell can vouch for: the last position its ledger
+holds, with the server's confirmed position beside it as server state (the
+ledger is written before the acknowledgement, so the two can differ). All of
+it is in the identity;
 each look is its own event, and grouping them into an episode is the platform's
 correlation. It is removed when the slot is healthy. Silence from a source with
 a gap is not evidence, and the platform can now see that rather than take it

@@ -106,7 +106,7 @@ func main() {
 		// fails during START_REPLICATION -- so the old order guaranteed that the
 		// one report written to explain a vanished slot could not be reached by
 		// the failure a vanished slot causes.
-		reportRetention(ctx, *dsn, *slot, *sourceID, *signalPath)
+		reportRetention(ctx, *dsn, *slot, *sourceID, *lineage, *signalPath, led)
 		fail("%v", err)
 	}
 	w := os.Stdout
@@ -135,7 +135,7 @@ func main() {
 	// source is no longer evidence that nothing happened. Reporting it only when
 	// the operator wanted a running commentary made the quietest deployment --
 	// the scripted one -- the blindest.
-	reportRetention(ctx, *dsn, *slot, *sourceID, *signalPath)
+	reportRetention(ctx, *dsn, *slot, *sourceID, *lineage, *signalPath, led)
 }
 
 // stream runs the pipeline over the live source and returns this window's
@@ -434,7 +434,27 @@ func fail(format string, args ...any) {
 // Failing to observe is not failing to stream. The evidence is already written
 // and acknowledged by the time this runs, so a broken observation must not turn
 // a successful capture into an error.
-func reportRetention(ctx context.Context, dsn, slot, sourceID, signalPath string) {
+// acceptedPositions is the one thing reportRetention needs from the ledger:
+// the boundary of what Quell durably holds.
+type acceptedPositions interface {
+	Accepted(ctx context.Context, sourceID, lineage string) (evidence.Position, bool, error)
+}
+
+// lastAccepted is the last position the ledger durably holds for the source,
+// as text, or "" when it holds nothing. THE LEDGER IS THE AUTHORITY for what
+// Quell observed, not the server: the ledger is written before the position
+// is acknowledged, so the server's confirmed position can trail it -- and a
+// vanished slot takes the server's position with it while the ledger keeps
+// Quell's.
+func lastAccepted(ctx context.Context, led acceptedPositions, sourceID, lineage string) string {
+	pos, ok, err := led.Accepted(ctx, sourceID, lineage)
+	if err != nil || !ok {
+		return ""
+	}
+	return pos.Raw
+}
+
+func reportRetention(ctx context.Context, dsn, slot, sourceID, lineage, signalPath string, led acceptedPositions) {
 	// On either "could not look" the signal file is left exactly as it was.
 	// Nothing is known, and removing it would say "healthy" about a slot
 	// nobody saw.
@@ -455,7 +475,7 @@ func reportRetention(ctx context.Context, dsn, slot, sourceID, signalPath string
 		return
 	}
 	var s *qsignal.Signal
-	if f, ok := gapFinding(obs, slot, sourceID, time.Now()); ok {
+	if f, ok := gapFinding(obs, slot, sourceID, time.Now(), lastAccepted(ctx, led, sourceID, lineage)); ok {
 		if sg, ok := qsignal.FromFinding(f); ok {
 			s = &sg
 		}
@@ -479,7 +499,13 @@ func reportRetention(ctx context.Context, dsn, slot, sourceID, signalPath string
 // have deduplicated into an old one. Repeated polling of one continuing gap
 // produces one event per look; grouping those into an episode is the
 // platform's correlation, as it is for every other finding.
-func gapFinding(obs retention.Observation, slot, sourceID string, at time.Time) (rules.Finding, bool) {
+//
+// The boundary is the LEDGER'S last accepted position, never the server's
+// confirmed_flush_lsn: Quell writes the ledger before it acknowledges, so the
+// server's position can trail what Quell holds, and it was once published as
+// "nothing after this was observed" -- false whenever the two differ. The
+// server's position is carried beside it as server state.
+func gapFinding(obs retention.Observation, slot, sourceID string, at time.Time, lastAccepted string) (rules.Finding, bool) {
 	var reason, why string
 	switch {
 	case !obs.Exists:
@@ -492,10 +518,16 @@ func gapFinding(obs retention.Observation, slot, sourceID string, at time.Time) 
 	default:
 		return rules.Finding{}, false
 	}
-	cov := &rules.Coverage{Slot: slot, Reason: reason, ObservedAt: at.UTC().Format(time.RFC3339Nano)}
+	cov := &rules.Coverage{Slot: slot, Reason: reason, ObservedAt: at.UTC().Format(time.RFC3339Nano),
+		LastAccepted: lastAccepted}
+	if lastAccepted != "" {
+		why += fmt.Sprintf("; Quell holds evidence through %s, and what committed after it is unknown", lastAccepted)
+	} else {
+		why += "; Quell holds no evidence for this source, so no boundary can be stated"
+	}
 	if obs.Exists && obs.ConfirmedFlushLSN != 0 {
-		cov.LastAcknowledged = lsn(obs.ConfirmedFlushLSN)
-		why += fmt.Sprintf("; last acknowledged position %s, and nothing after it was observed", cov.LastAcknowledged)
+		cov.ServerConfirmed = lsn(obs.ConfirmedFlushLSN)
+		why += fmt.Sprintf(" (the server had confirmed %s)", cov.ServerConfirmed)
 	}
 	f := rules.Finding{
 		RulesetVersion: rules.RulesetVersion,
