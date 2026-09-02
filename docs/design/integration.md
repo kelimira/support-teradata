@@ -146,17 +146,19 @@ alert. That makes **silence load-bearing** — it has to mean *nothing happened*
 it can also mean *we were blind for a while*, nobody can tell the two apart, and
 the product is unreliable in the one way that matters.
 
-Two observations mean the record has a hole, and `retentionLine` now leads with
+Two observations mean the record has a hole, and the gap finding leads with
 them rather than reporting them as fields:
 
 - **`wal_status = lost`** — the server has already discarded write-ahead log this
-  slot still required. Whatever committed in that range was never read and cannot
-  be re-read.
-- **The slot no longer exists** — the position went with it, so nothing since the
-  last acknowledgement is reachable from this source.
+  slot still required. What the discarded range held cannot be re-read from this
+  source; how far Quell's own evidence reaches is what the ledger says, and the
+  finding carries that boundary (below).
+- **The slot no longer exists** — the position went with it, so what committed
+  after the last position Quell's ledger holds cannot be read from this source.
 
 Both print `COVERAGE GAP` and say plainly that silence from this source is no
-longer evidence that nothing happened. Everything else `retentionLine` reports
+longer evidence that nothing happened; `retentionLine`, the ledger-less fallback,
+says the same without claiming a boundary. Everything else `retentionLine` reports
 answers a different question — what the slot is costing the database — and a slot
 doing its job stays a cost report. An alarm that fires on healthy slots trains an
 operator to ignore the one that matters.
@@ -207,13 +209,17 @@ The honest response is to say so.
 
 `internal/signal` translates a finding into the shape Elastio's scoring layer
 takes (SAD 5.3): `detector_id`, `severity`, `confidence`, `correlation_key`,
-`commit_time`, `event_ref`, and the discriminators as evidence. `quell -signal
-<file>` writes it beside the report.
+`commit_time`, `event_ref`, the discriminators as evidence, `window_closed_by`
+(the rule that bounded the window, so a per-window ceiling has its unit), and
+on a coverage-gap signal a `coverage` record (slot, lineage, reason, when it was
+observed, the ledger's boundary and the server's position). `quell -signal
+<file>` writes one per detector beside the report; `quell-stream -signal` writes
+the gap.
 
 It is a translation and nothing more. No score, no decay, no threshold, no
 incident — those are the layer this feeds, and building them here would be
-building their product rather than handing them ours. With one detector a
-composite over a single signal *is* the signal.
+building their product rather than handing them ours. Each signal stands
+alone: three detectors and a gap signal, and Quell correlates none of them.
 
 Four choices worth stating, because each is a place the translation could have
 lied:

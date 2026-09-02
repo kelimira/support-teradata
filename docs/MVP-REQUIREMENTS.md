@@ -160,10 +160,11 @@ escalation followed by destructive DDL scores above the sum") is a chain express
 as a multiplier. Three places for the same logic.
 
 **We build**: signals, not findings-direct. Each carries `detector_id`, `severity`,
-`confidence`, `correlation_key`, `commit_time`, `event_ref`. Then a composite layer
-that, with one detector, is a pass-through. Two to three days, and it avoids a
-retrofit that would touch the rules contract, the demo ingest and every corpus
-expectation.
+`confidence`, `correlation_key`, `commit_time`, `event_ref`, and since 2026-09-02
+`window_closed_by` and, on a gap, `coverage`. No composite layer: with one detector
+it was a pass-through, and with three detectors and a gap signal it is the
+platform's — Quell correlates nothing. That avoided a retrofit that would have
+touched the rules contract, the demo ingest and every corpus expectation.
 
 **Our shape versus theirs.** `rules.Evaluate` composes *measurements* rather than
 *signals*, and keeps something a weighted sum structurally cannot:
@@ -404,10 +405,10 @@ its discriminators intact; and a source that discarded log we had not read says 
 rather than going quiet.
 
 **What it does not demonstrate**, and should be said plainly to Greg: the
-correlation half of his architecture. One detector and a pass-through composite
+correlation half of his architecture. Three detectors, each standing alone,
 validate the discrimination claim, which is RISK-1 and the right thing to
 validate. They show nothing about how the scoring model behaves with nine
-detectors and real signal volume.
+detectors, correlation across them, and real signal volume.
 
 ### The evidence-chain option stays open
 

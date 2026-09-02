@@ -39,7 +39,10 @@ earns trust after the first false positive. It is also a free test oracle.
 as JSON. Present today: `finding_id`, `ruleset_version`, `feature_version`,
 `source_id`, the per-table array, and `discrimination` with every
 `benign_patterns_checked` entry. Also present: `evidence_ids`, and an `observed` block carrying the span in which
-destruction was seen.
+destruction was seen. Since 2026-09-02 also: `detector` (three detectors share
+the shape), `window_closed_by` (the rule that bounded the window), `overwritten`
+on an overwrite finding, `deciding_limits` when a declared ceiling decided, and
+`coverage` on a coverage-gap finding.
 
 **That block is deliberately not a boundary, and the distinction is the reason it
 could ship while `boundary` could not.** *Which transactions removed data* is a

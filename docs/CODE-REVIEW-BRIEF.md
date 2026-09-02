@@ -240,9 +240,10 @@ Stated so a reviewer's time goes on what we have not seen. An outside review on
   across it. Public documents say "a very large transaction is held whole in
   memory"; the tight bound is the window.
 - **Attribution is absent by design.** The actor is null and reported unknown.
-- **One detector.** The correlation half of Elastio's architecture — nine
-  detectors, a decaying composite — is **unexercised**. The MVP validates the
-  discrimination claim and says nothing about scoring behaviour at volume.
+- **No correlation.** Three detectors and a coverage-gap signal, each standing
+  alone; the correlation half of Elastio's architecture — many detectors, a
+  decaying composite — is **unexercised**. The MVP validates the discrimination
+  claim and says nothing about scoring behaviour at volume.
 - **No false-positive rate has been published.** The corpus is labelled and the
   harness has a positive control, but no confusion matrix is claimed.
 - **The 20 real captures cited in these documents are not in the repository.**
