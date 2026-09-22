@@ -69,6 +69,15 @@ func ConnectConfig(ctx context.Context, cfg *pgconn.Config) (*Monitor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connect for retention monitoring: %w", err)
 	}
+	return Adopt(pg), nil
+}
+
+// Adopt builds a Monitor over a connection the caller opened and shares. The
+// agent keeps one ordinary connection beside its stream and asks it for the
+// slot and for table sizes in turn; two connections for two queries a minute
+// apart would be a second footprint on the customer's connection limit for
+// nothing. Close closes the adopted connection.
+func Adopt(pg *pgconn.PgConn) *Monitor {
 	m := &Monitor{pg: pg}
 	m.rows = func(ctx context.Context, slot string) ([][][]byte, error) {
 		res := pg.ExecParams(ctx, slotQuery, [][]byte{[]byte(slot)}, nil, nil, nil).Read()
@@ -77,7 +86,7 @@ func ConnectConfig(ctx context.Context, cfg *pgconn.Config) (*Monitor, error) {
 		}
 		return res.Rows, nil
 	}
-	return m, nil
+	return m
 }
 
 // Close releases the monitoring connection.

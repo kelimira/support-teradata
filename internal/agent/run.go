@@ -1,0 +1,883 @@
+// Package agent is the forever loop that watches one PostgreSQL database and
+// reports judged windows to a server.
+//
+// It is quell-stream's connector, the windower, and a slot observer, run
+// together for as long as the process lives, with one rule joining them that
+// neither command had: the replication slot is acknowledged only up to
+// positions the SERVER has accepted a window for. quell-stream acknowledges
+// once its own ledger is durable, which is the right rule when the ledger is
+// the record. Here the ledger is a working file on a customer host, and the
+// record is the server's; write-ahead log is released only for evidence the
+// record holds a verdict on.
+//
+// What leaves the host: registrations, heartbeats, size samples, judged
+// windows with their findings, coverage gaps and retention observations. No
+// row content, and no keys: the ledger itself holds only minimised evidence.
+package agent
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/kelimira/quell/internal/coverage"
+	"github.com/kelimira/quell/internal/evidence"
+	"github.com/kelimira/quell/internal/ledger"
+	"github.com/kelimira/quell/internal/minimize"
+	"github.com/kelimira/quell/internal/protocol"
+	"github.com/kelimira/quell/internal/retention"
+	"github.com/kelimira/quell/internal/source"
+	"github.com/kelimira/quell/internal/supervisor"
+	"github.com/kelimira/quell/internal/window"
+	"github.com/kelimira/quell/internal/windower"
+)
+
+// Intervals are how often the agent does each of its periodic jobs.
+type Intervals struct {
+	Tick      time.Duration // read the ledger and close due windows
+	Observe   time.Duration // look at the slot, sample sizes
+	Keepalive time.Duration // how stale "last heard" may be and still mean connected
+	// Heartbeat overrides the interval the server hands out. Zero means the
+	// server's, which is what a deployment wants; a test wants a short one.
+	Heartbeat time.Duration
+}
+
+// DefaultIntervals: Keepalive is PostgreSQL's default wal_sender_timeout. A
+// server that has not dropped the connection has sent something within that
+// long, so silence past it means the stream is connected in name only.
+func DefaultIntervals() Intervals {
+	return Intervals{Tick: 5 * time.Second, Observe: time.Minute, Keepalive: time.Minute}
+}
+
+// retainedBudget is the slot size past which retention is reported as over
+// budget. A reporting threshold only: nothing here ever acts on a slot.
+const retainedBudget = 10 << 30
+
+// Config is everything Run needs.
+type Config struct {
+	ServerURL   string
+	APIKey      string
+	DatabaseURL string
+	Slot        string
+	Publication string
+	// AgentName is what the UI shows. Empty means the database host.
+	AgentName  string
+	LedgerPath string
+	// HashSecret keys the minimiser. Empty means one is generated on first
+	// start and kept beside the ledger; see hashSecret for why it must be
+	// stable across restarts.
+	HashSecret   []byte
+	AgentVersion string
+
+	Policy    window.Policy // zero means window.DefaultPolicy
+	Intervals Intervals     // zero means DefaultIntervals
+	Log       *log.Logger   // nil means stderr
+
+	// Seams for tests. Nil means the real thing.
+	Dialer Dialer
+	Client *Client
+}
+
+// Run watches the database until ctx ends. It returns nil on cancellation and
+// an error only for the things that cannot be retried: a protocol the agent
+// does not speak, a database name another server already owns, a ledger that
+// cannot be opened.
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Log == nil {
+		cfg.Log = log.New(os.Stderr, "", log.LstdFlags)
+	}
+	if cfg.Policy == (window.Policy{}) {
+		cfg.Policy = window.DefaultPolicy()
+	}
+	if cfg.Intervals == (Intervals{}) {
+		cfg.Intervals = DefaultIntervals()
+	}
+	if cfg.Slot == "" || cfg.Publication == "" {
+		return errors.New("a slot and a publication are both required; this agent never creates either")
+	}
+	if cfg.LedgerPath == "" {
+		return errors.New("a ledger path is required; the slot is acknowledged only for evidence the ledger holds")
+	}
+
+	dialer := cfg.Dialer
+	if dialer == nil {
+		d, err := newDialer(cfg.DatabaseURL, cfg.Slot, cfg.Publication)
+		if err != nil {
+			return err
+		}
+		dialer = d
+	}
+	client := cfg.Client
+	if client == nil {
+		if cfg.ServerURL == "" || cfg.APIKey == "" {
+			return errors.New("a server URL and an API key are both required")
+		}
+		client = NewClient(cfg.ServerURL, cfg.APIKey, cfg.AgentVersion)
+	}
+	led, err := ledger.OpenFile(cfg.LedgerPath)
+	if err != nil {
+		return err
+	}
+	defer led.Close()
+	secret, err := hashSecret(cfg.HashSecret, cfg.LedgerPath, cfg.Log)
+	if err != nil {
+		return err
+	}
+
+	r := &runtime{cfg: cfg, dialer: dialer, client: client, led: led, log: cfg.Log, toggle: make(chan struct{}, 1)}
+	return r.run(ctx, secret)
+}
+
+// runtime is one agent's state: what the stream, the slot and the server
+// last said, shared between the goroutines that ask.
+type runtime struct {
+	cfg    Config
+	dialer Dialer
+	client *Client
+	led    *ledger.File
+	log    *log.Logger
+
+	sourceID string
+	lineage  string
+	name     string
+
+	mu sync.Mutex
+	// floor is the last position the server accepted a window for. The
+	// pipeline's acknowledgements are clamped to it; see ackClamp.
+	floor evidence.Position
+	live  *ackClamp
+	// lastErr is why the stream last ended, for the heartbeat.
+	lastErr        error
+	lastAcceptedAt time.Time
+	slot           *protocol.Slot
+	gapOpen        bool
+	gapKnown       bool
+	gapDetail      string
+	disabled       bool
+	heartbeatEvery time.Duration
+	baselines      baselines
+
+	// toggle says the disabled flag changed; the stream manager re-reads it.
+	toggle chan struct{}
+}
+
+func (r *runtime) run(ctx context.Context, secret []byte) error {
+	ctx, fatal := context.WithCancelCause(ctx)
+	defer fatal(nil)
+
+	reg, err := r.register(ctx)
+	if err != nil {
+		return err
+	}
+	r.heartbeatEvery = time.Duration(reg.HeartbeatIntervalSeconds) * time.Second
+	if r.cfg.Intervals.Heartbeat > 0 {
+		r.heartbeatEvery = r.cfg.Intervals.Heartbeat
+	}
+	if r.heartbeatEvery <= 0 {
+		r.heartbeatEvery = 30 * time.Second
+	}
+	r.disabled = reg.Disabled
+	if reg.Disabled {
+		r.log.Printf("registered as %s; the server has this database turned off, so heartbeating without a stream", reg.AgentID)
+	} else {
+		r.log.Printf("registered as %s (lineage %s)", reg.AgentID, r.lineage)
+	}
+
+	// The floor starts where the server says the last accepted window ended.
+	// Without this a restart would acknowledge nothing until its first
+	// window closed, which on a quiet database is never.
+	if end, found, err := r.client.LastWindowEnd(ctx, r.lineage); err != nil {
+		r.log.Printf("cannot read where the last window ended: %v; acknowledging nothing until a window is accepted", err)
+	} else if found {
+		r.floor = end
+	}
+
+	minimizer, err := minimize.New(secret, r.sourceID)
+	if err != nil {
+		return err
+	}
+
+	w := &windower.Windower{
+		SourceID: r.sourceID, Lineage: r.lineage,
+		Ledger: r.led, Pruner: r.led, Store: r.client, Policy: r.cfg.Policy,
+		Sizes: r.sizes, Baseline: r.baselines.before, Quiet: r.quiet,
+		Accepted: r.raiseFloor,
+	}
+
+	var jobs sync.WaitGroup
+	for _, job := range []func(context.Context){
+		func(c context.Context) { r.streams(c, minimizer) },
+		func(c context.Context) { r.judge(c, w, fatal) },
+		func(c context.Context) { r.heartbeat(c, fatal) },
+		func(c context.Context) { r.observe(c, fatal) },
+	} {
+		jobs.Add(1)
+		go func() {
+			defer jobs.Done()
+			job(ctx)
+		}()
+	}
+	jobs.Wait()
+
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return nil
+}
+
+// register identifies the database and announces the agent, retrying until
+// it works. Only two answers end it: a protocol this agent does not speak,
+// and a 409, which means another server is already registered under this
+// database name and carrying on would file this database's windows under it.
+func (r *runtime) register(ctx context.Context) (protocol.Registered, error) {
+	for attempt := 1; ; attempt++ {
+		reg, err := r.registerOnce(ctx)
+		if err == nil {
+			return reg, nil
+		}
+		var pe *ProtocolError
+		var se *StatusError
+		if errors.As(err, &pe) || (errors.As(err, &se) && se.Status == 409) {
+			return reg, err
+		}
+		if ctx.Err() != nil {
+			return reg, ctx.Err()
+		}
+		wait := supervisor.DefaultBackoff(attempt)
+		r.log.Printf("registration failed: %v; trying again in %s", err, wait)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return reg, ctx.Err()
+		}
+	}
+}
+
+func (r *runtime) registerOnce(ctx context.Context) (protocol.Registered, error) {
+	id, err := r.dialer.Identify(ctx)
+	if err != nil {
+		return protocol.Registered{}, fmt.Errorf("identify the database: %w", err)
+	}
+	// The source id is the server's system identifier: stable across
+	// restarts and renames, which the ledger's logical ids and every finding
+	// id depend on, and it names the server rather than any one name for it.
+	// The lineage joins the timeline to it with a hyphen, not a colon:
+	// evidence identity joins its parts with colons and refuses one inside.
+	r.sourceID = id.SystemIdentifier
+	r.lineage = id.SystemIdentifier + "-" + id.Lineage
+	r.name = r.cfg.AgentName
+	if r.name == "" {
+		if id.Host != "" {
+			r.name = id.Host
+		} else {
+			r.name = hostOf(r.cfg.DatabaseURL)
+		}
+	}
+	return r.client.Register(ctx, protocol.Registration{
+		Name: r.name, AgentVersion: r.cfg.AgentVersion,
+		Host: id.Host, Port: id.Port, Database: id.Database, User: id.User,
+		Slot: r.cfg.Slot, Publication: r.cfg.Publication,
+		ServerVersion: id.ServerVersion, SystemIdentifier: id.SystemIdentifier, Lineage: r.lineage,
+	})
+}
+
+// streams keeps a supervised stream running whenever the agent is enabled,
+// and none when it is not. A disabled agent closes its stream and keeps
+// heartbeating, so turning it back on needs no redeploy.
+func (r *runtime) streams(ctx context.Context, m *minimize.Minimizer) {
+	for ctx.Err() == nil {
+		if r.isDisabled() {
+			select {
+			case <-r.toggle:
+			case <-ctx.Done():
+			}
+			continue
+		}
+
+		sctx, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- r.supervise(sctx, m) }()
+
+	running:
+		for {
+			select {
+			case <-r.toggle:
+				if r.isDisabled() {
+					r.log.Printf("the server has turned this agent off; closing the stream and heartbeating")
+					stop()
+					<-done
+					r.setLive(nil)
+					break running
+				}
+			case err := <-done:
+				stop()
+				r.setLive(nil)
+				if ctx.Err() == nil {
+					// With unlimited attempts the supervisor only returns when
+					// the source ended by itself, which a live server never
+					// does. Say so and go round again.
+					r.log.Printf("the stream ended on its own: %v; reconnecting", err)
+					select {
+					case <-time.After(supervisor.DefaultBackoff(1)):
+					case <-ctx.Done():
+					}
+				}
+				break running
+			case <-ctx.Done():
+				stop()
+				<-done
+				r.setLive(nil)
+				return
+			}
+		}
+	}
+}
+
+// supervise runs the pipeline under the supervisor, connecting afresh per
+// attempt and never giving up: a database that restarts weekly is still
+// watched the week after.
+func (r *runtime) supervise(ctx context.Context, m *minimize.Minimizer) error {
+	sup := supervisor.New(func(c context.Context) (source.Source, error) {
+		start, _, err := r.led.Accepted(c, r.sourceID, r.lineage)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := r.dialer.Replicate(c, r.sourceID, r.lineage, start.Ordinal, r.settled)
+		if err != nil {
+			return nil, err
+		}
+		clamp := &ackClamp{Replication: conn, rt: r}
+		r.setLive(clamp)
+		return &minimizing{Replication: clamp, minimizer: m}, nil
+	}, noting{Ledger: r.led, rt: r}, supervisor.Options{
+		Observe: func(e supervisor.Event) {
+			r.setLive(nil)
+			if e.Err == nil || errors.Is(e.Err, context.Canceled) {
+				return
+			}
+			r.mu.Lock()
+			r.lastErr = e.Err
+			r.mu.Unlock()
+			r.log.Printf("the stream stopped after %s on attempt %d: %v", e.Ran.Round(time.Millisecond), e.Attempt, e.Err)
+			if e.Backoff > 0 {
+				r.log.Printf("  reconnecting in %s. The replication slot keeps its write-ahead log for the whole gap, on the server's disk.", e.Backoff)
+			}
+		},
+	})
+	return sup.Run(ctx)
+}
+
+// judge ticks the windower. Every error is retried on the next tick except a
+// protocol the agent does not speak, which ends the run.
+func (r *runtime) judge(ctx context.Context, w *windower.Windower, fatal context.CancelCauseFunc) {
+	t := time.NewTicker(r.cfg.Intervals.Tick)
+	defer t.Stop()
+	var lastAuth time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			err := w.Tick(ctx)
+			if err == nil || ctx.Err() != nil {
+				continue
+			}
+			var pe *ProtocolError
+			var ae *AuthError
+			switch {
+			case errors.As(err, &pe):
+				fatal(err)
+				return
+			case errors.As(err, &ae):
+				// Said once a minute, not once a tick: the stream carries on
+				// reading into the ledger and nothing is acknowledged past
+				// the floor, which is the whole of what a bad token costs.
+				if time.Since(lastAuth) > time.Minute {
+					r.log.Printf("the server refuses this token: %v; the stream continues and windows wait", err)
+					lastAuth = time.Now()
+				}
+			default:
+				r.log.Printf("judging windows failed: %v", err)
+			}
+		}
+	}
+}
+
+// heartbeat reports health on the server's interval and honours disabled.
+func (r *runtime) heartbeat(ctx context.Context, fatal context.CancelCauseFunc) {
+	for {
+		r.mu.Lock()
+		every := r.heartbeatEvery
+		r.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(every):
+		}
+		reply, err := r.client.Heartbeat(ctx, r.heartbeatBody())
+		if err != nil {
+			var pe *ProtocolError
+			if errors.As(err, &pe) {
+				fatal(err)
+				return
+			}
+			if ctx.Err() == nil {
+				r.log.Printf("heartbeat failed: %v", err)
+			}
+			continue
+		}
+		r.mu.Lock()
+		if reply.HeartbeatIntervalSeconds > 0 && r.cfg.Intervals.Heartbeat == 0 {
+			r.heartbeatEvery = time.Duration(reply.HeartbeatIntervalSeconds) * time.Second
+		}
+		changed := r.disabled != reply.Disabled
+		r.disabled = reply.Disabled
+		r.mu.Unlock()
+		if changed {
+			select {
+			case r.toggle <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (r *runtime) heartbeatBody() protocol.Heartbeat {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	h := protocol.Heartbeat{At: now}
+	h.Status, h.Detail = r.status()
+
+	r.mu.Lock()
+	live := r.live
+	h.Slot = r.slot
+	if !r.lastAcceptedAt.IsZero() {
+		at := r.lastAcceptedAt.UTC()
+		h.LastAcceptedAt = &at
+	}
+	r.mu.Unlock()
+
+	s := &protocol.Stream{Connected: live != nil}
+	if pos, ok, err := r.led.Accepted(ctx, r.sourceID, r.lineage); err == nil && ok {
+		s.Position = &pos
+	}
+	if live != nil {
+		if c := live.Confirmed(); c != 0 {
+			p := lsn(c)
+			s.Confirmed = &p
+		}
+		heard, data := live.Liveness()
+		if !heard.IsZero() {
+			heard = heard.UTC()
+			s.LastHeardAt = &heard
+		}
+		if !data.IsZero() {
+			data = data.UTC()
+			s.LastDataAt = &data
+		}
+	}
+	h.Stream = s
+	return h
+}
+
+// status is what the heartbeat says about the stream, in one word.
+func (r *runtime) status() (string, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.disabled:
+		return protocol.StatusConnecting, "turned off by the server"
+	case r.gapOpen:
+		return protocol.StatusDegraded, r.gapDetail
+	case r.live != nil:
+		heard, _ := r.live.Liveness()
+		if !heard.IsZero() && time.Since(heard) > r.cfg.Intervals.Keepalive {
+			return protocol.StatusDegraded, fmt.Sprintf("nothing heard from the server for %s", time.Since(heard).Round(time.Second))
+		}
+		return protocol.StatusStreaming, ""
+	case r.lastErr != nil:
+		return protocol.StatusUnreachable, r.lastErr.Error()
+	}
+	return protocol.StatusConnecting, ""
+}
+
+// observe looks at the slot on its own connection, samples sizes, and opens
+// or closes a coverage gap. It runs whether or not the stream is up: a lost
+// slot is exactly the case where the stream never comes up, the supervisor
+// retries for ever, and without this nobody is told why.
+func (r *runtime) observe(ctx context.Context, fatal context.CancelCauseFunc) {
+	var mon Monitor
+	defer func() {
+		if mon != nil {
+			closeQuietly(mon)
+		}
+	}()
+	t := time.NewTicker(r.cfg.Intervals.Observe)
+	defer t.Stop()
+	for {
+		if mon == nil {
+			m, err := r.dialer.Monitor(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					r.log.Printf("cannot open a monitoring connection: %v", err)
+				}
+			} else {
+				mon = m
+			}
+		}
+		if mon != nil {
+			err := r.observeOnce(ctx, mon)
+			var pe *ProtocolError
+			if errors.As(err, &pe) {
+				fatal(err)
+				return
+			}
+			if err != nil && ctx.Err() == nil {
+				// The slot could not be looked at, or the server could not
+				// be told. Neither is evidence the slot is healthy or lost,
+				// so neither a gap nor a recovery is recorded.
+				r.log.Printf("slot observation failed: %v", err)
+				closeQuietly(mon)
+				mon = nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (r *runtime) observeOnce(ctx context.Context, mon Monitor) error {
+	obs, err := mon.Observe(ctx, r.cfg.Slot)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.slot = &protocol.Slot{Exists: obs.Exists, Active: obs.Active, Status: obs.Status, HeldBytes: obs.HeldBytes}
+	r.mu.Unlock()
+
+	if err = r.client.Retention(ctx, protocol.Retention{
+		ObservedAt: time.Now().UTC(), Observation: retention.Assess(obs, retainedBudget),
+	}); err != nil {
+		return err
+	}
+	if err = r.recordBaseline(ctx, mon); err != nil {
+		return err
+	}
+
+	// The boundary is the LEDGER's last accepted position, never the
+	// server's: the ledger is written before anything is acknowledged, so
+	// the server's position trails what is actually held.
+	boundary := ""
+	if accepted, ok, err := r.led.Accepted(ctx, r.sourceID, r.lineage); err == nil && ok {
+		boundary = accepted.Raw
+	}
+	gap, isGap := coverage.Gap(obs, coverage.Subject{
+		SourceID: r.sourceID, Name: r.name, Slot: r.cfg.Slot, Lineage: r.lineage,
+	}, time.Now(), boundary)
+
+	r.mu.Lock()
+	open, known := r.gapOpen, r.gapKnown
+	r.mu.Unlock()
+	switch {
+	case isGap:
+		if _, err = r.client.Gap(ctx, protocol.Gap{State: protocol.GapOpen, Finding: &gap}); err != nil {
+			return err
+		}
+		if !open {
+			r.log.Printf("COVERAGE GAP -- %s", gap.Explanation)
+		}
+		r.mu.Lock()
+		r.gapOpen, r.gapKnown, r.gapDetail = true, true, gap.Explanation
+		r.mu.Unlock()
+	case open || !known:
+		// A close is sent while a gap stands, and once after a start, when
+		// whether one stands is not known. Every minute otherwise would be
+		// a request that changes nothing.
+		if _, err = r.client.Gap(ctx, protocol.Gap{State: protocol.GapClose,
+			Detail: "the replication slot is readable again; what committed while it was not remains unknown"}); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		r.gapOpen, r.gapKnown, r.gapDetail = false, true, ""
+		r.mu.Unlock()
+	}
+	return nil
+}
+
+// recordBaseline samples table sizes on the observation's schedule, so that
+// every window finds a sample that predates it. The time is taken BEFORE the
+// query runs; recorded after, a sample that raced a transaction could claim
+// to predate it.
+func (r *runtime) recordBaseline(ctx context.Context, mon Monitor) error {
+	at := time.Now()
+	sizes, err := mon.Sizes(ctx, r.cfg.Publication)
+	if err != nil {
+		return err
+	}
+	id, err := r.client.SaveSnapshot(ctx, at, sizes)
+	if err != nil {
+		return err
+	}
+	r.baselines.add(at, id, sizes)
+	return nil
+}
+
+// sizes samples table sizes through a short-lived monitoring connection, for
+// the windower's after-sample and for a window no baseline predates.
+func (r *runtime) sizes(ctx context.Context) (map[string]int, error) {
+	mon, err := r.dialer.Monitor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer closeQuietly(mon)
+	return mon.Sizes(ctx, r.cfg.Publication)
+}
+
+// quiet reports how long the stream has been connected, hearing from the
+// server, and receiving no transactions.
+func (r *runtime) quiet() (time.Duration, bool) {
+	r.mu.Lock()
+	live := r.live
+	r.mu.Unlock()
+	if live == nil {
+		return 0, false
+	}
+	lastHeard, lastData := live.Liveness()
+	now := time.Now()
+	if lastHeard.IsZero() || now.Sub(lastHeard) > r.cfg.Intervals.Keepalive {
+		return 0, false // connected in name only
+	}
+	if lastData.IsZero() {
+		// Nothing has arrived on this connection: quiet since it was opened,
+		// which lastHeard bounds from below only loosely, so claim nothing yet.
+		return 0, true
+	}
+	return now.Sub(lastData), true
+}
+
+// settled is the rule an idle slot advances under: the source holds nothing
+// in flight AND the ledger holds nothing the server has not accepted a window
+// for. The first alone is quell-stream's rule. The second is this agent's,
+// and without it a keepalive on a quiet database would release write-ahead
+// log for evidence only this host holds.
+func (r *runtime) settled() bool {
+	r.mu.Lock()
+	live, floor := r.live, r.floor
+	r.mu.Unlock()
+	if live == nil || !live.Settled() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	accepted, ok, err := r.led.Accepted(ctx, r.sourceID, r.lineage)
+	if err != nil {
+		return false
+	}
+	return !ok || accepted.Ordinal <= floor.Ordinal
+}
+
+// raiseFloor is told the end of every window the server accepted. It moves
+// the floor up and acknowledges again on the live stream, so the slot
+// advances now rather than at the next transaction.
+func (r *runtime) raiseFloor(to evidence.Position) {
+	r.mu.Lock()
+	if to.Ordinal > r.floor.Ordinal {
+		r.floor = to
+	}
+	live := r.live
+	r.mu.Unlock()
+	if live == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := live.reack(ctx); err != nil {
+		r.log.Printf("acknowledging up to %s after the server accepted it: %v", to.Raw, err)
+	}
+}
+
+func (r *runtime) clamp(pos evidence.Position) evidence.Position {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if pos.Ordinal > r.floor.Ordinal {
+		return r.floor
+	}
+	return pos
+}
+
+func (r *runtime) setLive(c *ackClamp) {
+	r.mu.Lock()
+	r.live = c
+	if c != nil {
+		r.lastErr = nil
+	}
+	r.mu.Unlock()
+}
+
+func (r *runtime) isDisabled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.disabled
+}
+
+// ackClamp is the acknowledgement rule. The pipeline asks to acknowledge what
+// the ledger holds; this passes on the lower of that and the server floor,
+// and remembers what was asked so the floor rising can acknowledge again
+// without waiting for the next transaction.
+//
+// Acknowledgements are serialised here. The pipeline and raiseFloor call from
+// different goroutines, and two interleaved calls could leave the source
+// believing a smaller position was confirmed after a larger one.
+type ackClamp struct {
+	Replication
+	rt *runtime
+
+	mu    sync.Mutex
+	asked evidence.Position // highest position the pipeline asked for on this connection
+}
+
+func (a *ackClamp) Acknowledge(ctx context.Context, pos evidence.Position) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if pos.Ordinal > a.asked.Ordinal {
+		a.asked = pos
+	}
+	return a.Replication.Acknowledge(ctx, a.rt.clamp(pos))
+}
+
+// reack acknowledges the highest position the pipeline has asked for, under
+// the floor as it now stands. Bounded by asked because a source refuses a
+// position it never emitted, and after a reconnect the floor can be ahead of
+// what this connection has seen.
+func (a *ackClamp) reack(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.asked.Ordinal == 0 {
+		return nil
+	}
+	return a.Replication.Acknowledge(ctx, a.rt.clamp(a.asked))
+}
+
+// minimizing strips row contents from every transaction before the pipeline
+// sees it, so nothing un-minimised can reach the ledger by any path.
+type minimizing struct {
+	Replication
+	minimizer *minimize.Minimizer
+}
+
+func (m *minimizing) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-chan error) {
+	in, errs := m.Replication.Envelopes(ctx)
+	out := make(chan evidence.Envelope)
+	go func() {
+		defer close(out)
+		for e := range in {
+			select {
+			case out <- m.minimizer.Envelope(e):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, errs
+}
+
+// noting records when evidence last became durable, for the heartbeat.
+type noting struct {
+	ledger.Ledger
+	rt *runtime
+}
+
+func (n noting) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
+	fresh, err := n.Ledger.Accept(ctx, e)
+	if err == nil && fresh {
+		n.rt.mu.Lock()
+		n.rt.lastAcceptedAt = time.Now()
+		n.rt.mu.Unlock()
+	}
+	return fresh, err
+}
+
+// baselinesKept is how many periodic size samples are held. A window needs
+// the newest one older than itself, and windows are at most MaxSpan long, so
+// a handful spanning a little more than that is enough.
+const baselinesKept = 32
+
+// baselines is a short history of periodic size samples.
+type baselines struct {
+	mu      sync.Mutex
+	samples []baselineSample
+}
+
+type baselineSample struct {
+	at    time.Time
+	id    string
+	sizes map[string]int
+}
+
+func (b *baselines) add(at time.Time, id string, sizes map[string]int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.samples = append(b.samples, baselineSample{at: at, id: id, sizes: sizes})
+	if len(b.samples) > baselinesKept {
+		b.samples = b.samples[len(b.samples)-baselinesKept:]
+	}
+}
+
+func (b *baselines) before(t time.Time) (map[string]int, string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := len(b.samples) - 1; i >= 0; i-- {
+		if b.samples[i].at.Before(t) {
+			return b.samples[i].sizes, b.samples[i].id, true
+		}
+	}
+	return nil, "", false
+}
+
+func closeQuietly(m Monitor) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = m.Close(ctx)
+}
+
+// hashSecret is the minimiser's key: the one given, or one generated on the
+// first start and kept beside the ledger.
+//
+// It MUST be stable for the life of the ledger, and not only within a
+// process. Review compares keys between a finding's window and what followed,
+// which may straddle a restart. Worse, a restart resumes from the slot's own
+// position, which sits at the server floor and behind the ledger, so the
+// transactions between are redelivered; minimised under a fresh key they
+// have the same logical id and different bytes, which the ledger rightly
+// refuses as conflicting evidence, and the pipeline would stop on the first
+// one, every restart. So a generated key is written next to the ledger, mode
+// 0600, and read back on the next start.
+func hashSecret(given []byte, ledgerPath string, log *log.Logger) ([]byte, error) {
+	if len(given) > 0 {
+		return given, nil
+	}
+	path := ledgerPath + ".key"
+	if b, err := os.ReadFile(path); err == nil && len(b) >= 32 {
+		return b, nil
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, fmt.Errorf("generating a hashing key: %w", err)
+	}
+	key := []byte(hex.EncodeToString(raw))
+	if err := os.WriteFile(path, key, 0o600); err != nil {
+		return nil, fmt.Errorf("keeping the hashing key beside the ledger: %w", err)
+	}
+	log.Printf("no QUELL_HASH_SECRET; generated one at %s. Keep it with the ledger: evidence hashed under a different key cannot be compared with what the ledger holds", path)
+	return key, nil
+}
