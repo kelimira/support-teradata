@@ -167,8 +167,8 @@ type runtime struct {
 	toggle chan struct{}
 }
 
-func (r *runtime) run(ctx context.Context, secret []byte) error {
-	ctx, fatal := context.WithCancelCause(ctx)
+func (r *runtime) run(parent context.Context, secret []byte) error {
+	ctx, fatal := context.WithCancelCause(parent)
 	defer fatal(nil)
 
 	reg, err := r.register(ctx)
@@ -225,6 +225,13 @@ func (r *runtime) run(ctx context.Context, secret []byte) error {
 	}
 	jobs.Wait()
 
+	// Being asked to stop is not a failure, whatever the caller's context
+	// gives as its cause: signal.NotifyContext names the signal there from
+	// Go 1.26, and that must exit 0, not 1. Only a cause of our own, set by
+	// fatal, is an error.
+	if parent.Err() != nil {
+		return nil
+	}
 	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
 		return cause
 	}
