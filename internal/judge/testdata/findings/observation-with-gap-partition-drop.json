@@ -1,0 +1,31 @@
+{
+  "finding_id": "55401d175b9fd375",
+  "ruleset_version": "8",
+  "feature_version": "4",
+  "detector": "quell.bulk_deletion",
+  "source_id": "db-prod-01",
+  "verdict": "observation_with_gap",
+  "severity": "none",
+  "tables": null,
+  "relations": [
+    "public.orders_archive"
+  ],
+  "relations_touched": [
+    "public.orders"
+  ],
+  "rows_deleted": 0,
+  "relations_truncated": 0,
+  "proportion": 0,
+  "proportion_known": false,
+  "proportion_coverage": 0,
+  "gaps": [
+    {
+      "relation": "public.orders_archive",
+      "unexplained_rows": 6904,
+      "reason": "6904 rows left with only 0 accounted for by the stream; 6904 rows (36.3% of the relation) vanished with no event to explain them"
+    }
+  ],
+  "window_closed_by": "idle 1m0s",
+  "benign_patterns_checked": null,
+  "explanation": "the stream carried no destruction, but 6904 row(s) left 1 relation(s) with no event to explain them: [public.orders_archive]. PostgreSQL does not replicate DDL, so a dropped or detached partition looks exactly like this — and so does a quiet night, which is why this is reported as a gap in what could be seen rather than as a detection"
+}

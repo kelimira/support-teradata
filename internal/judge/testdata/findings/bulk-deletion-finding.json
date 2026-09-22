@@ -1,0 +1,76 @@
+{
+  "finding_id": "98cab352cd7881b3",
+  "ruleset_version": "8",
+  "feature_version": "4",
+  "detector": "quell.bulk_deletion",
+  "source_id": "db-prod-01",
+  "verdict": "finding",
+  "severity": "high",
+  "tables": [
+    {
+      "relation": "public.orders",
+      "rows_deleted": 572,
+      "truncated": false,
+      "table_size": 600,
+      "size_known": true,
+      "proportion": 0.953,
+      "refilled": false,
+      "keys_numeric": true,
+      "keys_composite": false,
+      "extent_observed": false,
+      "key_shape_known": false,
+      "prefix_extent": 0,
+      "key_density": 0
+    }
+  ],
+  "relations": [
+    "public.orders"
+  ],
+  "relations_touched": [
+    "public.orders"
+  ],
+  "rows_deleted": 572,
+  "relations_truncated": 0,
+  "proportion": 0.953,
+  "proportion_known": true,
+  "proportion_coverage": 1,
+  "observed": {
+    "first_destructive": {
+      "transaction_ref": "100000",
+      "commit_position": "0/1244",
+      "commit_time": "2026-08-19T02:14:07.318000Z"
+    },
+    "last_destructive": {
+      "transaction_ref": "100000",
+      "commit_position": "0/1244",
+      "commit_time": "2026-08-19T02:14:07.318000Z"
+    },
+    "destructive_transactions": 1,
+    "evidence_ids": [
+      "mal-01-mass-delete:1:0000000000001244"
+    ]
+  },
+  "window_closed_by": "idle 1m0s",
+  "benign_patterns_checked": [
+    {
+      "name": "delete-then-refill",
+      "applied": true,
+      "suppresses": false,
+      "detail": "removed rows were replaced at a ratio of 0.00, too low to account for the removal"
+    },
+    {
+      "name": "batch-quantisation",
+      "applied": false,
+      "reason": "recorded, not applied: quantisation describes a job, and this window is not known to be one job (#47)",
+      "suppresses": false,
+      "detail": "modal transaction size 572, 100% of destructive transactions at that size, 1 distinct sizes"
+    },
+    {
+      "name": "declared-limit",
+      "applied": false,
+      "reason": "no declared limit covers any relation destroyed in this window",
+      "suppresses": false
+    }
+  ],
+  "explanation": "572 rows deleted, up to 95.3% of a single relation, with no benign pattern accounting for it"
+}

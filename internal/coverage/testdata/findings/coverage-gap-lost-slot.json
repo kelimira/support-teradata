@@ -1,0 +1,34 @@
+{
+  "finding_id": "c1ec64ac561c2029",
+  "ruleset_version": "8",
+  "feature_version": "4",
+  "detector": "quell.coverage_gap",
+  "source_id": "db-prod-01",
+  "verdict": "undecidable",
+  "severity": "none",
+  "tables": null,
+  "relations": null,
+  "relations_touched": null,
+  "rows_deleted": 0,
+  "relations_truncated": 0,
+  "proportion": 0,
+  "proportion_known": false,
+  "proportion_coverage": 0,
+  "coverage": {
+    "slot": "elastio_monitor",
+    "lineage": "7298431-1",
+    "reason": "lost",
+    "observed_at": "2026-09-20T12:00:00Z",
+    "last_accepted": "0/A4D18D08",
+    "server_confirmed": "0/A4D18C00"
+  },
+  "benign_patterns_checked": [
+    {
+      "name": "replication-slot",
+      "applied": true,
+      "suppresses": false,
+      "detail": "the server reports replication slot \"elastio_monitor\" as lost; write-ahead log it still required has been discarded; evidence is held through 0/A4D18D08, and what committed after it is unknown (the server had confirmed 0/A4D18C00)"
+    }
+  ],
+  "explanation": "the server reports replication slot elastio_monitor as lost, so write-ahead log this slot still required has been discarded. Evidence for ledger-prod is held through 0/A4D18D08; what committed after that is unknown and cannot be read from this database (the server had confirmed 0/A4D18C00). Silence from this database is not evidence that nothing happened"
+}
