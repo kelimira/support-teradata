@@ -54,7 +54,18 @@ type Monitor struct {
 
 // Connect opens a monitoring connection.
 func Connect(ctx context.Context, connString string) (*Monitor, error) {
-	pg, err := pgconn.Connect(ctx, connString)
+	cfg, err := pgconn.ParseConfig(connString)
+	if err != nil {
+		return nil, fmt.Errorf("connect for retention monitoring: %w", err)
+	}
+	return ConnectConfig(ctx, cfg)
+}
+
+// ConnectConfig opens a monitoring connection from a prepared configuration,
+// for callers whose credentials and TLS roots cannot be expressed as a string.
+// cfg must come from pgconn.ParseConfig, which pgconn requires.
+func ConnectConfig(ctx context.Context, cfg *pgconn.Config) (*Monitor, error) {
+	pg, err := pgconn.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect for retention monitoring: %w", err)
 	}
