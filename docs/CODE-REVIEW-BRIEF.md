@@ -77,7 +77,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/sizes` | 85 | 57 | `pg_class.reltuples` per published relation; -1 is absent, never zero |
 | `internal/windower` | 390 | 487 | The ledger becomes judged windows; holds nothing a restart cannot rebuild |
 | `internal/protocol` | 226 | 0 | `api/agent/openapi.yaml` as Go types; the JSON names are the contract. No logic to test |
-| `internal/agent` | 1416 | 1031 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
+| `internal/agent` | 1423 | 1031 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
 
 159 Go files, 629 test functions, 27 corpus scenarios, 9 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
