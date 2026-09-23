@@ -326,14 +326,15 @@ func (w *Windower) review(ctx context.Context, cfg rules.Config, now evidence.En
 		if readErr != nil {
 			return fmt.Errorf("read ledger for review: %w", readErr)
 		}
-		var original, later []evidence.Envelope
-		for _, e := range run {
-			switch {
-			case e.Commit.Ordinal <= f.To.Ordinal:
-				original = append(original, e)
-			case e.Commit.Ordinal <= now.Commit.Ordinal:
-				later = append(later, e)
-			}
+		original, later, whole := splitForReview(run, f, now)
+		if !whole {
+			// The ledger no longer holds the finding's own evidence: the task
+			// was replaced and its ledger lost, or it was pruned. Judging only
+			// what followed would "explain" the finding with unrelated
+			// activity -- measured on UAT: a later delete-and-refill of the
+			// same table resolved an earlier deletion it had nothing to do
+			// with. Leave it standing; a human can still resolve it.
+			continue
 		}
 		explanation, ok := window.Explained(judge.Window{
 			SourceID: w.SourceID, Envelopes: original, SizesBefore: f.SizesBefore, Config: cfg,
@@ -346,6 +347,25 @@ func (w *Windower) review(ctx context.Context, cfg rules.Config, now evidence.En
 		}
 	}
 	return nil
+}
+
+// splitForReview divides what the ledger holds after a finding's start into
+// the finding's own window and what followed it, up to now. whole is false
+// when the ledger holds none of the finding's own window, which review must
+// never mistake for a window with nothing in it.
+func splitForReview(run []evidence.Envelope, f protocol.UnderReview, now evidence.Envelope) (original, later []evidence.Envelope, whole bool) {
+	for _, e := range run {
+		switch {
+		case e.Commit.Ordinal <= f.To.Ordinal:
+			original = append(original, e)
+		case e.Commit.Ordinal <= now.Commit.Ordinal:
+			later = append(later, e)
+		}
+	}
+	if len(original) == 0 || original[len(original)-1].Commit.Ordinal != f.To.Ordinal {
+		return nil, nil, false
+	}
+	return original, later, true
 }
 
 // standing is the findings under review on this lineage, in the order the
