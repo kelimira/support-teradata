@@ -100,12 +100,40 @@ var resumeBound = 1 << 16
 
 // NewSource returns a source reading from transport.
 func NewSource(id, lineage string, transport Transport) *Source {
-	return &Source{
+	s := &Source{
 		id:        id,
 		resume:    map[uint64]uint64{},
 		transport: transport,
 		stream:    NewStream(id, lineage),
 	}
+	// A transport that can advance an idle slot is told when it is safe to.
+	// See replication.Conn.SetSettled for why a quiet database needs this.
+	if t, ok := transport.(interface{ SetSettled(func() bool) }); ok {
+		t.SetSettled(s.Settled)
+	}
+	return s
+}
+
+// Settled reports that this source holds nothing in flight: no transaction is
+// partly assembled, and every envelope it emitted has been acknowledged, which
+// the pipeline only does once the ledger holds it.
+//
+// It is called from inside transport.Next, on the goroutine that also calls
+// stream.Apply, so reading the stream's open transaction here cannot race with
+// one being assembled. emitted is set BEFORE an envelope is handed downstream,
+// so there is no moment at which an envelope is on its way and this is true.
+//
+// Exported so a caller with a stricter idea of "in flight" can compose it: the
+// agent also refuses to advance while its ledger holds evidence the server has
+// not yet accepted a window for, and registers that conjunction on the
+// transport in place of this.
+func (s *Source) Settled() bool {
+	if s.stream.InTransaction() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.emitted == s.confirmed
 }
 
 func (s *Source) ID() string { return s.id }

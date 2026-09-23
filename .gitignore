@@ -36,3 +36,8 @@ recordings/
 # helps someone who has not already staged the file. TestNoInternalDocumentsAreTracked
 # in internal/corpus is the half that catches the mistake once it is made.
 /docs/Greg_design
+
+# Terraform local state and provider cache
+.terraform/
+*.tfstate
+*.tfstate.*

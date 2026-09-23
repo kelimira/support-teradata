@@ -232,6 +232,7 @@ still resolves.
 | §6.7 | [`design/concurrency.md`](design/concurrency.md) | What may run in parallel and what may not |
 | §8 | [`design/testing.md`](design/testing.md) | Fitness function, corpus discipline, and what a capture can establish |
 | §12 | [`design/integration.md`](design/integration.md) | How Quell runs inside the dbwatch platform: the event bus, signals not verdicts, and the bus properties that were verified rather than assumed |
+| — | [`design/agent.md`](design/agent.md) | The customer-side agent: why the protocol is the windower's store surface, and the acknowledgement rule that differs from `quell-stream`'s |
 
 ## 7 Build now versus defer
 

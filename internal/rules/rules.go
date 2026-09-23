@@ -1501,7 +1501,7 @@ func EvaluateCopy(f features.Set, cfg Config) Finding {
 				"ceiling of %d", worstRel, b.RowsInserted, b.Transactions, b.RowsInserted-worst)}}
 		out.Explanation = fmt.Sprintf(
 			"%d rows were copied into %s in %d transaction(s), against a declared limit of %d. "+
-				"Quell sees the copy land, not the read that filled it",
+				"The stream shows the copy land, not the read that filled it",
 			b.RowsInserted, worstRel, b.Transactions, b.RowsInserted-worst)
 	case !declaredAny:
 		out.Checks = []Check{{Name: "declared-copy-limit",

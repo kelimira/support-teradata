@@ -15,8 +15,8 @@ work rather than in whichever backup happened to run last.
 > softening or dropping the claim is a product decision, not an engineering one.
 
 
-> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 19 packages,
-> 27 corpus scenarios and 8 commands exist, and the connector streams from a live
+> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 27 packages,
+> 27 corpus scenarios and 9 commands exist, and the connector streams from a live
 > PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,
 > and a slot-retention valve that fires: the first two hold — against a ledger
 > that now survives the process, which is what they were previously being
@@ -181,6 +181,7 @@ See [`docs/MVP-DESIGN.md`](docs/MVP-DESIGN.md) §3 and [`docs/design/features.md
 | [`internal/supervisor`](internal/supervisor) | Keeps a source running across the failures a database hands out routinely: one restart used to end monitoring permanently, while the abandoned slot filled the customer's disk. |
 | [`internal/source/dbwatch`](internal/source/dbwatch) | Reading committed transactions from the platform's event bus, which is what makes Quell indifferent to the database engine. |
 | [`internal/signal`](internal/signal) | The seam to Elastio's platform: a finding translated into the signal their scoring layer consumes, with the discriminators carried through whole rather than flattened into a weight. |
+| [`deploy/terraform/aws-fargate`](deploy/terraform/aws-fargate/README.md) | Running `quell-agent` on AWS Fargate: the module a customer copies, what it creates, what it costs, and what the subnets must reach. |
 | [`CLAUDE.md`](CLAUDE.md) | Working agreement: invariants, definition of done, conventions. |
 
 ## Getting started

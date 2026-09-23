@@ -1,0 +1,76 @@
+{
+  "finding_id": "ac68e362cf0152b5",
+  "ruleset_version": "8",
+  "feature_version": "4",
+  "detector": "quell.bulk_deletion",
+  "source_id": "db-prod-01",
+  "verdict": "undecidable",
+  "severity": "none",
+  "tables": [
+    {
+      "relation": "public.orders",
+      "rows_deleted": 572,
+      "truncated": false,
+      "table_size": 0,
+      "size_known": false,
+      "proportion": 0,
+      "refilled": false,
+      "keys_numeric": true,
+      "keys_composite": false,
+      "extent_observed": false,
+      "key_shape_known": false,
+      "prefix_extent": 0,
+      "key_density": 0
+    }
+  ],
+  "relations": [
+    "public.orders"
+  ],
+  "relations_touched": [
+    "public.orders"
+  ],
+  "rows_deleted": 572,
+  "relations_truncated": 0,
+  "proportion": 0,
+  "proportion_known": false,
+  "proportion_coverage": 0,
+  "observed": {
+    "first_destructive": {
+      "transaction_ref": "100000",
+      "commit_position": "0/1244",
+      "commit_time": "2026-08-19T02:14:07.318000Z"
+    },
+    "last_destructive": {
+      "transaction_ref": "100000",
+      "commit_position": "0/1244",
+      "commit_time": "2026-08-19T02:14:07.318000Z"
+    },
+    "destructive_transactions": 1,
+    "evidence_ids": [
+      "mal-01-mass-delete:1:0000000000001244"
+    ]
+  },
+  "window_closed_by": "idle 1m0s",
+  "benign_patterns_checked": [
+    {
+      "name": "delete-then-refill",
+      "applied": true,
+      "suppresses": false,
+      "detail": "removed rows were replaced at a ratio of 0.00, too low to account for the removal"
+    },
+    {
+      "name": "batch-quantisation",
+      "applied": false,
+      "reason": "recorded, not applied: quantisation describes a job, and this window is not known to be one job (#47)",
+      "suppresses": false,
+      "detail": "modal transaction size 572, 100% of destructive transactions at that size, 1 distinct sizes"
+    },
+    {
+      "name": "declared-limit",
+      "applied": false,
+      "reason": "no declared limit covers any relation destroyed in this window",
+      "suppresses": false
+    }
+  ],
+  "explanation": "572 rows deleted, but 100% of the destroyed relations had no known size, so the proportion of each table removed is unknown"
+}

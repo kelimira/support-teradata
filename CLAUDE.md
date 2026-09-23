@@ -120,7 +120,9 @@ Each one is either unrecoverable if retrofitted, or was a defect in the prototyp
   slot and acknowledges a position only after its ledger is durable; `quell`
   judges what a ledger holds. (Specified as one process; split so that the
   acknowledge-after-durable rule lives in one small program that does nothing
-  else.)
+  else.) `quell-agent` is the two joined for a customer host that reports to a
+  server, under a stricter rule: the slot follows what the SERVER has accepted
+  a window for, never the local ledger alone. See `docs/design/agent.md`.
 - Redis only as the seam to the platform: `quell-publish` puts the capture
   ledger on Redis Streams in the platform's own format and `quell -bus` consumes
   it. Nothing inside Quell needs the bus; the demo runs both paths so the bus

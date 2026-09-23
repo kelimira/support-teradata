@@ -41,8 +41,8 @@ func TestAssessLevels(t *testing.T) {
 		// These are the cases where both branches would fire and only one may
 		// win. Getting it wrong downgrades a data-loss alarm to a disk signal,
 		// which is exactly what the comment on that ordering says it prevents.
-		"lost while also over budget":       {slot(2 << 30, "lost"), budget, Lost},
-		"unreserved while also over budget": {slot(2 << 30, "unreserved"), budget, AtRisk},
+		"lost while also over budget":       {slot(2<<30, "lost"), budget, Lost},
+		"unreserved while also over budget": {slot(2<<30, "unreserved"), budget, AtRisk},
 	} {
 		if got := Assess(tc.o, tc.limit).Level; got != tc.want {
 			t.Errorf("%s: level = %v, want %v", name, got, tc.want)

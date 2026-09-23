@@ -144,6 +144,10 @@ func (s *Stream) Apply(msg any) (*evidence.Envelope, error) {
 }
 
 // change appends one row- or table-level change to the open transaction.
+// InTransaction reports whether a transaction has begun and not yet committed,
+// so that its changes so far are held here and nowhere durable.
+func (s *Stream) InTransaction() bool { return s.open != nil }
+
 func (s *Stream) change(oid uint32, op evidence.Operation, old, new *Tuple) error {
 	if s.open == nil {
 		return fmt.Errorf("%s for relation %d arrived with no open transaction", op, oid)

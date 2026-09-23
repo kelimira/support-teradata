@@ -54,10 +54,30 @@ type Monitor struct {
 
 // Connect opens a monitoring connection.
 func Connect(ctx context.Context, connString string) (*Monitor, error) {
-	pg, err := pgconn.Connect(ctx, connString)
+	cfg, err := pgconn.ParseConfig(connString)
 	if err != nil {
 		return nil, fmt.Errorf("connect for retention monitoring: %w", err)
 	}
+	return ConnectConfig(ctx, cfg)
+}
+
+// ConnectConfig opens a monitoring connection from a prepared configuration,
+// for callers whose credentials and TLS roots cannot be expressed as a string.
+// cfg must come from pgconn.ParseConfig, which pgconn requires.
+func ConnectConfig(ctx context.Context, cfg *pgconn.Config) (*Monitor, error) {
+	pg, err := pgconn.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect for retention monitoring: %w", err)
+	}
+	return Adopt(pg), nil
+}
+
+// Adopt builds a Monitor over a connection the caller opened and shares. The
+// agent keeps one ordinary connection beside its stream and asks it for the
+// slot and for table sizes in turn; two connections for two queries a minute
+// apart would be a second footprint on the customer's connection limit for
+// nothing. Close closes the adopted connection.
+func Adopt(pg *pgconn.PgConn) *Monitor {
 	m := &Monitor{pg: pg}
 	m.rows = func(ctx context.Context, slot string) ([][][]byte, error) {
 		res := pg.ExecParams(ctx, slotQuery, [][]byte{[]byte(slot)}, nil, nil, nil).Read()
@@ -66,7 +86,7 @@ func Connect(ctx context.Context, connString string) (*Monitor, error) {
 		}
 		return res.Rows, nil
 	}
-	return m, nil
+	return m
 }
 
 // Close releases the monitoring connection.

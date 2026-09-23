@@ -1,0 +1,448 @@
+openapi: 3.1.0
+info:
+  title: Quell agent protocol
+  version: "1"
+  description: |
+    What a quell-agent says to the server it reports to, and what it hears back.
+
+    The agent is handed one base URL and one bearer token and appends these
+    paths to that URL. Any product that answers them is a server the agent can
+    report to; Bluestack answers them under
+    `/shared-services/v3/database-monitoring/agent` on the tenant's host.
+
+    The protocol is the store surface the agent's windower already needs: where
+    the last window ended, the rules it judges by, a place to put a size sample,
+    a window, a coverage gap and a retention observation, and the findings still
+    open for review. Nothing here carries row content. A window carries counts,
+    a verdict and the finding; keys never leave the agent.
+
+    Every mutation is idempotent on its content: a window is keyed by agent,
+    lineage and end position, a detection by quell's content-hash finding id,
+    a snapshot by agent and the moment it was taken. A request retried after a
+    lost response changes nothing.
+
+    Headers on every request: `Authorization: Bearer <token>` and
+    `X-Quell-Agent: <agent version>`. Headers on every response:
+    `X-Quell-Protocol: 1`. An agent that hears a protocol it does not speak
+    exits with a clear message rather than report nonsense.
+
+    401 and 403 are terminal for reporting and never for the stream: the agent
+    keeps reading into its ledger, bounded by the window budget, and resumes
+    reporting once the token works again.
+
+servers:
+  - url: "{base}"
+    variables:
+      base:
+        default: https://tenant.example.com/shared-services/v3/database-monitoring/agent
+
+security:
+  - bearer: []
+
+paths:
+  /register:
+    post:
+      operationId: register
+      summary: Announce this agent and learn its id
+      description: |
+        Called on every start. The server keys the agent on the token's tenant
+        plus `system_identifier` and `database`: a second registration for the
+        same database from the same tenant returns the same agent id (a task
+        was replaced), so nothing recorded under it is orphaned. A registration
+        whose `system_identifier` differs from the one on record for that
+        database name is a different server wearing the same name and is refused
+        with 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Registration" }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Registered" }
+        "401": { description: Token not accepted }
+        "409": { description: Another server already registered under this database name }
+
+  /agents/{agent_id}/heartbeat:
+    post:
+      operationId: heartbeat
+      summary: Report health; learn whether to keep going
+      description: |
+        Every `heartbeat_interval_seconds`. Carries what the stream and the slot
+        look like from the agent's side. The reply says whether the customer has
+        turned the agent off; a disabled agent closes its stream and keeps
+        heartbeating, so turning it back on needs no redeploy.
+      parameters: [{ $ref: "#/components/parameters/agent_id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Heartbeat" }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HeartbeatReply" }
+
+  /agents/{agent_id}/rules:
+    get:
+      operationId: rulesConfig
+      summary: The rules this agent judges by
+      description: |
+        Read before every window is judged, so a limit the customer edits in the
+        UI applies to the next window. Cheap on the server: one row per relation.
+      parameters: [{ $ref: "#/components/parameters/agent_id" }]
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RulesConfig" }
+
+  /agents/{agent_id}/windows/last:
+    get:
+      operationId: lastWindowEnd
+      summary: Where the last accepted window ended, per lineage
+      description: |
+        Read once at start. The agent opens its first window strictly after this
+        position; with `found: false` the window starts at the beginning of the
+        ledger. It is what makes a replaced task judge the same runs and not
+        report a window twice.
+      parameters:
+        - { $ref: "#/components/parameters/agent_id" }
+        - name: lineage
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [found]
+                properties:
+                  found: { type: boolean }
+                  position: { $ref: "#/components/schemas/Position" }
+
+  /agents/{agent_id}/snapshots:
+    post:
+      operationId: saveSnapshot
+      summary: Store a sample of table sizes
+      description: |
+        `pg_class.reltuples` per published relation, keyed `schema.table`, taken
+        before a window opens and after it closes. Every window names the two
+        samples it was measured against by the ids returned here.
+      parameters: [{ $ref: "#/components/parameters/agent_id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [taken_at, sizes]
+              properties:
+                taken_at: { type: string, format: date-time }
+                sizes:
+                  type: object
+                  additionalProperties: { type: integer }
+                  description: Estimated rows per relation. A relation whose size is unknown (-1 after TRUNCATE) is absent, never zero.
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot_id]
+                properties:
+                  snapshot_id: { type: string }
+
+  /agents/{agent_id}/windows:
+    post:
+      operationId: saveWindow
+      summary: Store a judged window and its findings
+      description: |
+        The agent acknowledges the replication slot up to `to` only after this
+        returns `accepted: true`. That is quell's ledger contract carried over
+        the wire: write-ahead log is released only for evidence the record
+        holds a verdict on.
+
+        "Nothing was destroyed" is a window like any other; whether the server
+        keeps such rows is its business (Bluestack deletes routine ones after a
+        week and keeps every finding for ever).
+      parameters: [{ $ref: "#/components/parameters/agent_id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/JudgedWindow" }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted: { type: boolean, description: Always true on 200. Present so a body that is not this reply is never mistaken for acceptance. }
+                  window_id: { type: string }
+
+  /agents/{agent_id}/review:
+    get:
+      operationId: findingsUnderReview
+      summary: Findings later activity may yet explain
+      description: |
+        The standing bulk-deletion findings whose window ended after `since`.
+        The agent re-judges each together with what followed and, when every
+        destroyed relation was repopulated row for row, reports it explained.
+        The oldest `from` among them on the agent's lineage is also the floor
+        below which the agent may prune its ledger.
+      parameters:
+        - { $ref: "#/components/parameters/agent_id" }
+        - name: since
+          in: query
+          required: true
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [findings]
+                properties:
+                  findings:
+                    type: array
+                    items: { $ref: "#/components/schemas/UnderReview" }
+
+  /agents/{agent_id}/detections/{detection_id}/explained:
+    post:
+      operationId: resolveExplained
+      summary: Mark a finding as explained by later activity
+      parameters:
+        - { $ref: "#/components/parameters/agent_id" }
+        - name: detection_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [detail]
+              properties:
+                detail: { type: string }
+      responses:
+        "204": { description: Resolved, or already resolved }
+        "404": { description: No such detection under this agent }
+
+  /agents/{agent_id}/gaps:
+    post:
+      operationId: coverageGap
+      summary: A coverage gap opened or closed
+      description: |
+        `open` carries quell's coverage-gap finding, whose boundary is the
+        agent's last accepted position and never the server's. A second `open`
+        while one episode stands is a no-op. `close` resolves the standing
+        episode as `coverage_restored`; a `close` with none standing is a no-op.
+      parameters: [{ $ref: "#/components/parameters/agent_id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state: { type: string, enum: [open, close] }
+                finding: { $ref: "#/components/schemas/Finding", description: Required when state is open }
+                detail: { type: string, description: Why it closed; used when state is close }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [changed]
+                properties:
+                  changed: { type: boolean, description: Whether this call opened or closed an episode }
+
+  /agents/{agent_id}/retention:
+    post:
+      operationId: retention
+      summary: What the slot is costing the database
+      parameters: [{ $ref: "#/components/parameters/agent_id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Retention" }
+      responses:
+        "204": { description: Recorded }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+
+  parameters:
+    agent_id:
+      name: agent_id
+      in: path
+      required: true
+      schema: { type: string }
+
+  schemas:
+    Position:
+      type: object
+      description: quell's evidence.Position, exactly as it serialises.
+      required: [raw, ordinal]
+      properties:
+        raw: { type: string, description: The position as the server prints it, e.g. "0/1A2B3C4D" }
+        ordinal: { type: integer, format: uint64 }
+
+    Registration:
+      type: object
+      required: [name, agent_version, host, port, database, slot, publication, server_version, system_identifier, lineage]
+      properties:
+        name: { type: string, description: What the UI shows. Defaults to host on the agent side. }
+        agent_version: { type: string }
+        host: { type: string }
+        port: { type: integer }
+        database: { type: string }
+        user: { type: string, description: The login the agent streams as }
+        slot: { type: string }
+        publication: { type: string }
+        server_version: { type: string, description: As `SHOW server_version` prints it }
+        system_identifier: { type: string, description: pg_control_system().system_identifier }
+        lineage: { type: string, description: The server's timeline id; positions from two lineages are not comparable }
+
+    Registered:
+      type: object
+      required: [agent_id, heartbeat_interval_seconds]
+      properties:
+        agent_id: { type: string }
+        heartbeat_interval_seconds: { type: integer, default: 30 }
+        disabled: { type: boolean, description: True when the customer has this database turned off; the agent then heartbeats without streaming }
+
+    Heartbeat:
+      type: object
+      required: [status, at]
+      properties:
+        at: { type: string, format: date-time }
+        status:
+          type: string
+          enum: [connecting, streaming, degraded, unreachable]
+          description: connecting = no stream yet; streaming = connected and caught up or catching up; degraded = connected but the slot or the server reports a problem; unreachable = the database cannot be reached
+        detail: { type: string, description: One sentence for the UI, e.g. the last connection error }
+        stream:
+          type: object
+          properties:
+            connected: { type: boolean }
+            position: { $ref: "#/components/schemas/Position", description: Last position the agent accepted into its ledger }
+            confirmed: { $ref: "#/components/schemas/Position", description: Last position acknowledged to the server }
+            last_heard_at: { type: string, format: date-time }
+            last_data_at: { type: string, format: date-time }
+        slot:
+          type: object
+          properties:
+            exists: { type: boolean }
+            active: { type: boolean }
+            status: { type: string, description: wal_status as the server reports it }
+            held_bytes: { type: integer, format: uint64 }
+        last_accepted_at: { type: string, format: date-time, description: When a transaction last entered the agent's ledger }
+
+    HeartbeatReply:
+      type: object
+      required: [disabled]
+      properties:
+        disabled: { type: boolean }
+        heartbeat_interval_seconds: { type: integer }
+
+    RulesConfig:
+      type: object
+      description: What quell's rules.Config and the per-relation limits become on the wire.
+      required: [proportion_threshold, sizes_are_counts]
+      properties:
+        proportion_threshold: { type: number, default: 0.6 }
+        sizes_are_counts: { type: boolean, default: false }
+        relation_limits:
+          type: array
+          description: The customer's ceilings per relation. On the agent these become rules.Config.Limits, RewriteLimits and CopyLimits.
+          items:
+            type: object
+            required: [relation]
+            properties:
+              relation: { type: string, description: schema.table }
+              max_rows_deleted: { type: integer, description: Absent means no ceiling }
+              max_rows_rewritten: { type: integer }
+              max_rows_copied: { type: integer }
+
+    JudgedWindow:
+      type: object
+      required: [lineage, from, to, first_commit_at, last_commit_at, transactions, bytes, closed_by, findings]
+      properties:
+        lineage: { type: string }
+        from: { $ref: "#/components/schemas/Position", description: Exclusive start }
+        to: { $ref: "#/components/schemas/Position", description: Inclusive end }
+        first_commit_at: { type: string, format: date-time }
+        last_commit_at: { type: string, format: date-time }
+        transactions: { type: integer }
+        bytes: { type: integer, description: Canonical bytes of the evidence judged }
+        closed_by: { type: string, description: Why the window ended here (idle, max_span, max_transactions, max_bytes) }
+        snapshot_before: { type: string, description: Id from /snapshots, or absent when no sample was taken }
+        snapshot_after: { type: string }
+        relations:
+          type: array
+          description: Per-relation counts of what the window saw; the numbers behind the verdict, sent so a UI can show them without the evidence.
+          items:
+            type: object
+            required: [relation, inserted, updated, deleted]
+            properties:
+              relation: { type: string }
+              inserted: { type: integer }
+              updated: { type: integer }
+              deleted: { type: integer }
+              truncated: { type: boolean }
+              size_before: { type: integer, description: Absent when unknown }
+        findings:
+          type: array
+          items: { $ref: "#/components/schemas/Finding" }
+
+    Finding:
+      type: object
+      description: quell's rules.Finding, exactly as it serialises (finding_id, detector, verdict, severity, ruleset_version, feature_version, checks, explanation, observed, coverage, relations ...). The server stores it as it is and keys the detection on finding_id.
+      required: [finding_id, detector, verdict, severity]
+      additionalProperties: true
+      properties:
+        finding_id: { type: string }
+        detector: { type: string }
+        verdict: { type: string }
+        severity: { type: string }
+
+    UnderReview:
+      type: object
+      required: [detection_id, lineage, from, to]
+      properties:
+        detection_id: { type: string }
+        lineage: { type: string }
+        from: { $ref: "#/components/schemas/Position" }
+        to: { $ref: "#/components/schemas/Position" }
+        sizes_before:
+          type: object
+          additionalProperties: { type: integer }
+          description: The sample that window was measured against, so it can be re-judged with what followed
+
+    Retention:
+      type: object
+      description: quell's retention.Assessment, as it serialises, plus when it was observed.
+      required: [observed_at, observation]
+      properties:
+        observed_at: { type: string, format: date-time }
+        observation:
+          type: object
+          additionalProperties: true

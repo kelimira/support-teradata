@@ -164,10 +164,19 @@ reader cannot `cd` into fails a test.
 | `internal/replay` | Deterministic replay of recorded evidence; a `Result` with no wall clock in it | No |
 | `internal/corpus` | The labelled scenarios, benign and malicious, and the gates that keep published numbers honest | No |
 | `internal/capture` | A measurement instrument: recorded `test_decoding` output → envelopes. Not the connector | Yes, deliberately |
+| `internal/window` | Where one judged run of a stream that never ends closes and the next begins. Cut on commit time; review lets a late reload explain a finding already on the record | No |
+| `internal/judge` | One window in, findings out. No clock, no connection | No |
+| `internal/minimize` | Row contents removed before the ledger; keys kept, non-integer key values hashed. Changes no finding, and the corpus proves it | No |
+| `internal/coverage` | A lost or missing slot as a finding. The boundary is the ledger's last accepted position, never the server's | Yes |
+| `internal/sizes` | `pg_class.reltuples` per published relation; -1 is absent, never zero | Yes |
+| `internal/windower` | The ledger becomes judged windows; saves through the agent protocol and raises the acknowledgement floor on acceptance | No |
+| `internal/protocol` | `api/agent/openapi.yaml` as Go types. The JSON field names are the contract | No |
+| `internal/agent` | The forever loop: stream, judge, heartbeat, observe, with the server-floor acknowledgement rule. The only package that speaks HTTP | No |
 
 | Command | What it is |
 |---|---|
 | `cmd/quell-stream` | The connector. Owns the slot and the acknowledgement; writes the capture ledger; reports retention |
+| `cmd/quell-agent` | The customer-side process: connector and detectors in one, for ever, reporting judged windows to a server. See **The agent** below |
 | `cmd/quell` | The detectors. Judges a ledger — a file, or the bus with `-bus` — one finding per detector; `-json`, `-signal` |
 | `cmd/quell-publish` | Capture ledger → Redis Streams, in the platform's format |
 | `cmd/quell-ui` | The demo's incident view: the platform's own page, its endpoints answered directly |
@@ -281,6 +290,42 @@ What makes the bus path cheap: transport is already an iterator of envelopes
 behind `Source`, and the ledger is already behind an interface with a
 conformance suite. What makes it optional: nothing inside Quell reads the bus;
 only the platform does.
+
+## The agent
+
+`quell-agent` is the two commands above joined into one process for a customer
+host, reporting to a server over the fixed contract in
+[`api/agent/openapi.yaml`](../api/agent/openapi.yaml). It reads the
+replication stream into a local ledger, cuts the ledger into windows on commit
+time, judges each window where it stands, and pushes the judged window to the
+server. Nothing here is a second detector: the rules, features and window
+policy are the packages `quell` and the corpus gate use.
+
+```text
+PostgreSQL ──► stream ──► ledger (minimised) ──► windower ──► HTTPS ──► server
+                 ▲                                   │
+                 └──── acknowledge ≤ server floor ◄──┘  raised per accepted window
+```
+
+**The acknowledgement rule differs from `quell-stream`'s, and it is the reason
+the agent exists as its own program.** `quell-stream` acknowledges once its own
+ledger is durable, because that ledger is the record. The agent's ledger is a
+working file on a customer host; the record is the server's. So the slot is
+acknowledged only up to positions the server has accepted a window for: the
+pipeline's acknowledgement is clamped to that floor, and the floor rises when
+`POST /windows` answers `accepted: true`. On a quiet database the slot still
+follows the server's keepalives, but only while nothing is in flight AND the
+ledger holds nothing past the floor. A token the server refuses stops
+reporting and never the stream: the ledger keeps filling, bounded by the
+window budget, and the backlog is judged when the token works again.
+
+**What leaves the host:** a registration, heartbeats, size samples
+(`reltuples` per relation), judged windows with per-relation counts and their
+findings, coverage gaps and retention observations. No row content and no
+keys: the ledger itself holds evidence minimised to hashed keys, and a window
+carries counts and a verdict. Judged evidence is pruned from the ledger once
+no finding under review can still need it, so the file is bounded by the
+review period, not by the age of the deployment.
 
 ## State ownership
 

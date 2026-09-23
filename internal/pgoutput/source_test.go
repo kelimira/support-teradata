@@ -395,11 +395,11 @@ func relationMsg() []byte {
 	m = append(m, u32(1234)...)
 	m = append(m, cstr("qw")...)
 	m = append(m, cstr("events")...)
-	m = append(m, 'd')          // REPLICA IDENTITY DEFAULT
-	m = append(m, u16(1)...)    // one column
-	m = append(m, 1)            // flags: part of the key
+	m = append(m, 'd')       // REPLICA IDENTITY DEFAULT
+	m = append(m, u16(1)...) // one column
+	m = append(m, 1)         // flags: part of the key
 	m = append(m, cstr("id")...)
-	m = append(m, u32(23)...)   // int4
+	m = append(m, u32(23)...) // int4
 	m = append(m, u32(0xffffffff)...)
 	return m
 }

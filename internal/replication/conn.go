@@ -19,6 +19,12 @@ type Options struct {
 	// parameter is set by Connect and any value here for it is overridden.
 	ConnString string
 
+	// Config, when set, is used in place of ConnString. It exists for callers
+	// whose credentials and TLS roots cannot be expressed as a string: a
+	// short-lived token minted per connection, a CA bundle held in memory.
+	// It must come from pgconn.ParseConfig, which pgconn requires.
+	Config *pgconn.Config
+
 	// Slot is an existing logical replication slot using the pgoutput plugin.
 	// This package never creates or drops one: a slot is what holds WAL on the
 	// server, so creating one is an operational act with a disk-space
@@ -85,6 +91,9 @@ type Conn struct {
 	// this connection will ever report to the server -- see answerKeepalive.
 	confirmed uint64
 
+	// settled, when set, lets an idle slot advance. See SetSettled.
+	settled func() bool
+
 	// closed makes Close idempotent. pgconn's own Close is not safe to call
 	// twice concurrently: both callers pass its status check and both reach a
 	// close of the same channel.
@@ -132,9 +141,16 @@ func Connect(ctx context.Context, opts Options) (*Conn, error) {
 		return nil, fmt.Errorf("a slot and a publication are both required")
 	}
 
-	cfg, err := pgconn.ParseConfig(opts.ConnString)
-	if err != nil {
-		return nil, fmt.Errorf("connection string: %w", err)
+	cfg := opts.Config
+	if cfg == nil {
+		var err error
+		cfg, err = pgconn.ParseConfig(opts.ConnString)
+		if err != nil {
+			return nil, fmt.Errorf("connection string: %w", err)
+		}
+	} else {
+		// The caller keeps its Config; this one is about to be mutated.
+		cfg = cfg.Copy()
 	}
 	if cfg.RuntimeParams == nil {
 		cfg.RuntimeParams = map[string]string{}
@@ -284,7 +300,11 @@ func (c *Conn) Next(ctx context.Context) ([]byte, error) {
 			case kindXLogData:
 				return f.payload, nil
 			case kindKeepalive:
-				if f.replyRequested {
+				advanced, err := c.advanceIfSettled(f.walEnd)
+				if err != nil {
+					return nil, fmt.Errorf("advancing an idle slot: %w", err)
+				}
+				if f.replyRequested && !advanced {
 					if err := c.answerKeepalive(); err != nil {
 						return nil, fmt.Errorf("answering a keepalive: %w", err)
 					}
@@ -353,6 +373,55 @@ func (c *Conn) answerKeepalive() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.sendStatusLocked(c.confirmed, false)
+}
+
+// SetSettled lets the connection advance an IDLE slot.
+//
+// answerKeepalive's rule is that the server is only ever told a position
+// something was durably stored up to. On a quiet database that rule, alone,
+// starves the slot: nothing is stored, so nothing is confirmed, so the server
+// retains write-ahead log for ever on our account. It is not a corner case.
+// Measured against an idle RDS instance with the stream up and healthy, the
+// slot's retained log grew 64 MB every five minutes, from the server's own
+// housekeeping, and would have crossed max_slot_wal_keep_size and been LOST
+// within hours: exactly the coverage gap this product exists to report, caused
+// by the product. With no cap it fills the customer's disk.
+//
+// settled reports that the caller holds nothing in flight: no transaction is
+// partly received, and everything it ever emitted has been durably stored and
+// acknowledged. When that is true at the moment a keepalive arrives, the
+// keepalive's walEnd is safe to confirm. A logical walsender sends every
+// transaction that commits below a position before it reports that position,
+// and the connection is ordered, so anything of ours below walEnd has already
+// been received, and settled says all of it is stored. The only log released
+// is log that held nothing for this publication.
+//
+// It is opt-in. With no settled function the connection behaves exactly as
+// upstream wrote it.
+func (c *Conn) SetSettled(settled func() bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.settled = settled
+}
+
+// advanceIfSettled confirms walEnd when nothing is in flight, and reports
+// whether it did. settled is called without mu held: it takes the caller's own
+// lock, and the caller's Acknowledge path takes mu through Confirm.
+func (c *Conn) advanceIfSettled(walEnd uint64) (bool, error) {
+	c.mu.Lock()
+	settled := c.settled
+	c.mu.Unlock()
+	if settled == nil || !settled() {
+		return false, nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || walEnd <= c.confirmed {
+		return false, nil
+	}
+	c.confirmed = walEnd
+	return true, c.sendStatusLocked(c.confirmed, false)
 }
 
 // Confirm tells the server it may release WAL up to lsn.

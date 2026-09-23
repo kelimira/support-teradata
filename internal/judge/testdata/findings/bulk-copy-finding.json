@@ -1,0 +1,33 @@
+{
+  "finding_id": "d71b173e28365302",
+  "ruleset_version": "8",
+  "feature_version": "4",
+  "detector": "quell.bulk_copy",
+  "source_id": "db-prod-01",
+  "verdict": "finding",
+  "severity": "high",
+  "tables": null,
+  "relations": [
+    "public.recover_your_data"
+  ],
+  "deciding_limits": [
+    "public.recover_your_data=0"
+  ],
+  "relations_touched": null,
+  "rows_deleted": 0,
+  "relations_truncated": 0,
+  "proportion": 0,
+  "proportion_known": false,
+  "proportion_coverage": 1,
+  "window_closed_by": "idle 1m0s",
+  "benign_patterns_checked": [
+    {
+      "name": "declared-copy-limit",
+      "applied": true,
+      "suppresses": false,
+      "raises": true,
+      "detail": "public.recover_your_data received 1 rows in 1 transaction(s) against a declared ceiling of 0"
+    }
+  ],
+  "explanation": "1 rows were copied into public.recover_your_data in 1 transaction(s), against a declared limit of 0. The stream shows the copy land, not the read that filled it"
+}
