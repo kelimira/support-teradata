@@ -13,8 +13,8 @@ import (
 	"os"
 	"sync"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/source"
 )
 
 // Source replays a fixed, ordered set of envelopes.

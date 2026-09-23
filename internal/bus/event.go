@@ -46,7 +46,7 @@
 package bus
 
 import (
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Event is one row change on the bus.

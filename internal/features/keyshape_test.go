@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/features"
 )
 
 // Key shape is a per-relation measurement with a documented window-level

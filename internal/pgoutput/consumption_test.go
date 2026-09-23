@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
 )
 
 // EVERY message must be fully consumed. One corrupt byte otherwise produces

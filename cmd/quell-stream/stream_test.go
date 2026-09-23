@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/ledger"
-	"github.com/kelimira/quell/internal/retention"
-	qsignal "github.com/kelimira/quell/internal/signal"
-	"github.com/kelimira/quell/internal/source"
-	"github.com/kelimira/quell/internal/supervisor"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/ledger"
+	"github.com/elastio/database-monitoring-agent/internal/retention"
+	qsignal "github.com/elastio/database-monitoring-agent/internal/signal"
+	"github.com/elastio/database-monitoring-agent/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/supervisor"
 )
 
 // The connector had no tests at all, which is why the guard written to prevent

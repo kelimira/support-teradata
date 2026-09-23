@@ -38,8 +38,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 var binary string
@@ -55,7 +55,7 @@ func TestMain(m *testing.M) {
 	binary = filepath.Join(dir, "quell")
 	args := []string{"build", "-o", binary}
 	if os.Getenv("QUELL_COVERDIR") != "" {
-		args = append(args, "-cover", "-coverpkg=github.com/kelimira/quell/cmd/quell")
+		args = append(args, "-cover", "-coverpkg=github.com/elastio/database-monitoring-agent/cmd/quell")
 	}
 	args = append(args, ".")
 

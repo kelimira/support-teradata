@@ -8,11 +8,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/kelimira/quell/internal/corpus"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/ledger"
-	"github.com/kelimira/quell/internal/replay"
-	"github.com/kelimira/quell/internal/source/fixture"
+	"github.com/elastio/database-monitoring-agent/internal/corpus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/ledger"
+	"github.com/elastio/database-monitoring-agent/internal/replay"
+	"github.com/elastio/database-monitoring-agent/internal/source/fixture"
 )
 
 var update = flag.Bool("update-corpus", false, "regenerate testdata/corpus")

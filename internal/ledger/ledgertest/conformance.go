@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/ledger"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/ledger"
 )
 
 // New builds a fresh, empty Ledger. Each conformance case gets its own.

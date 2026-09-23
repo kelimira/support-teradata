@@ -17,7 +17,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Policy is the rule for closing a window.

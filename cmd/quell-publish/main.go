@@ -21,8 +21,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/kelimira/quell/internal/bus"
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/bus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 func main() {

@@ -13,12 +13,12 @@ import (
 	"sort"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/judge"
-	"github.com/kelimira/quell/internal/ledger"
-	"github.com/kelimira/quell/internal/protocol"
-	"github.com/kelimira/quell/internal/rules"
-	"github.com/kelimira/quell/internal/window"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/judge"
+	"github.com/elastio/database-monitoring-agent/internal/ledger"
+	"github.com/elastio/database-monitoring-agent/internal/protocol"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/window"
 )
 
 // BoundedLedger is a ledger that can be read by size. *ledger.File satisfies

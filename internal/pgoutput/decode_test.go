@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
 )
 
 func mustHex(t *testing.T, s string) []byte {

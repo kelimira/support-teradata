@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/agent"
-	"github.com/kelimira/quell/internal/protocol"
+	"github.com/elastio/database-monitoring-agent/internal/agent"
+	"github.com/elastio/database-monitoring-agent/internal/protocol"
 )
 
 // A 5xx is retried; the token is sent as a bearer and never appears in what

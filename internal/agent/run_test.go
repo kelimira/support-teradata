@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/agent"
-	"github.com/kelimira/quell/internal/corpus"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/protocol"
-	"github.com/kelimira/quell/internal/retention"
-	"github.com/kelimira/quell/internal/rules"
-	"github.com/kelimira/quell/internal/window"
+	"github.com/elastio/database-monitoring-agent/internal/agent"
+	"github.com/elastio/database-monitoring-agent/internal/corpus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/protocol"
+	"github.com/elastio/database-monitoring-agent/internal/retention"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/window"
 )
 
 const (

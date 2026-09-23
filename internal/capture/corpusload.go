@@ -7,9 +7,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kelimira/quell/internal/corpus"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/corpus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/features"
 )
 
 // LoadCorpusFeatures computes the feature set of every authored scenario on

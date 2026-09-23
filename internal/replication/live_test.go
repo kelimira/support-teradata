@@ -11,8 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/kelimira/quell/internal/pgoutput"
-	"github.com/kelimira/quell/internal/replication"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/replication"
 )
 
 // Conn must satisfy the seam it exists to fill. A compile-time assertion, so a

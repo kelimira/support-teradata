@@ -3,8 +3,8 @@ package windower
 import (
 	"testing"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/protocol"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/protocol"
 )
 
 func at(ordinal uint64) evidence.Envelope {

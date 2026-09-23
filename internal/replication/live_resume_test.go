@@ -12,10 +12,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/pgoutput"
-	"github.com/kelimira/quell/internal/replication"
-	"github.com/kelimira/quell/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/replication"
+	"github.com/elastio/database-monitoring-agent/internal/source"
 )
 
 // Does the slot actually advance past the last transaction we acknowledged?

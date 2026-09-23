@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/ledger"
-	"github.com/kelimira/quell/internal/pgoutput"
-	"github.com/kelimira/quell/internal/pipeline"
-	"github.com/kelimira/quell/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/ledger"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/pipeline"
+	"github.com/elastio/database-monitoring-agent/internal/source"
 )
 
 // event records what happened and in what order. The ORDER is the contract.

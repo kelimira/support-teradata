@@ -8,8 +8,8 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/kelimira/quell/internal/bus"
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/bus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Live tests against a real Redis. Skipped without QUELL_REDIS_URL, and CI

@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/kelimira/quell/internal/sizes"
+	"github.com/elastio/database-monitoring-agent/internal/sizes"
 )
 
 type rows [][2]string

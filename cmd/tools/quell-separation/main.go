@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/kelimira/quell/internal/corpus"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/corpus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/features"
 )
 
 func main() {

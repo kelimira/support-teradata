@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/kelimira/quell/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
 )
 
 // captured reads the real bytes committed at testdata/pgoutput/capture.hex.

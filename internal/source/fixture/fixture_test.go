@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 func strptr(s string) *string { return &s }

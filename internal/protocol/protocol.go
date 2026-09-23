@@ -15,8 +15,8 @@ package protocol
 import (
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 // Version is the protocol this agent speaks, sent and checked as the

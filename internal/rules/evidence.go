@@ -1,7 +1,7 @@
 package rules
 
 import (
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Observed is what the stream actually carried about the destruction, as opposed

@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/capture"
-	"github.com/kelimira/quell/internal/corpus"
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/capture"
+	"github.com/elastio/database-monitoring-agent/internal/corpus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 const corpusDir = "../../testdata/corpus"

@@ -47,9 +47,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/kelimira/quell/internal/ledger"
-	"github.com/kelimira/quell/internal/pipeline"
-	"github.com/kelimira/quell/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/ledger"
+	"github.com/elastio/database-monitoring-agent/internal/pipeline"
+	"github.com/elastio/database-monitoring-agent/internal/source"
 )
 
 // Connect builds a source positioned to resume from what the ledger holds.

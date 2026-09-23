@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/protocol"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/protocol"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 // fakeServer answers the whole agent contract in memory. It is what the

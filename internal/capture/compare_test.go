@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/capture"
-	"github.com/kelimira/quell/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/capture"
+	"github.com/elastio/database-monitoring-agent/internal/features"
 )
 
 // A corpus in which every feature is admissible, so that admissibility of the

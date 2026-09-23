@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/protocol"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/protocol"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 // ProtocolError means the server answered in a protocol this agent does not

@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/features"
 )
 
 func txAt(min int, ops ...evidence.Change) evidence.Envelope {

@@ -30,7 +30,7 @@ import (
 	"errors"
 	"strconv"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // hashedPrefix marks a value as a hash. It also guarantees a hashed value can

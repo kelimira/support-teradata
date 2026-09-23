@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/corpus"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/judge"
-	"github.com/kelimira/quell/internal/rules"
-	"github.com/kelimira/quell/internal/window"
+	"github.com/elastio/database-monitoring-agent/internal/corpus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/judge"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/window"
 )
 
 const corpusDir = "../../testdata/corpus"

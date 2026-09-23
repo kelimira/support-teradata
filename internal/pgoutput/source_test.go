@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/pgoutput"
-	"github.com/kelimira/quell/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/source"
 )
 
 // replayTransport feeds recorded messages and records what was confirmed.

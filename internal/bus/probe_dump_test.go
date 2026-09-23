@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/kelimira/quell/internal/bus"
+	"github.com/elastio/database-monitoring-agent/internal/bus"
 )
 
 // TestDumpBusEventsForProbe writes real encoded events where

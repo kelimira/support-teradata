@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
 )
 
 // BenchmarkTransactionMemory measures what one in-progress transaction costs.

@@ -10,7 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/kelimira/quell/internal/retention"
+	"github.com/elastio/database-monitoring-agent/internal/retention"
 )
 
 // Drives a real PostgreSQL. The unit tests cover parsing and judgement; this

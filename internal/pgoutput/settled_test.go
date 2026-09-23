@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // settlingTransport is a Transport that can advance an idle slot, and records

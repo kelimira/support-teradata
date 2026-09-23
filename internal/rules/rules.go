@@ -24,9 +24,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kelimira/quell/internal/enrich"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/enrich"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/features"
 )
 
 // Severity is deliberately coarse. A finer scale invites tuning that the corpus

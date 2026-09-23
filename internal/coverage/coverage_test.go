@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/coverage"
-	"github.com/kelimira/quell/internal/retention"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/coverage"
+	"github.com/elastio/database-monitoring-agent/internal/retention"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 var update = flag.Bool("update", false, "rewrite the golden finding")

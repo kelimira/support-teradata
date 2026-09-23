@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 
-	"github.com/kelimira/quell/internal/features"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 // unsized is destruction on a relation whose size nobody read: the ordinary case,

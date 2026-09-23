@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/ledger"
-	"github.com/kelimira/quell/internal/source"
-	"github.com/kelimira/quell/internal/source/fixture"
-	"github.com/kelimira/quell/internal/supervisor"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/ledger"
+	"github.com/elastio/database-monitoring-agent/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/source/fixture"
+	"github.com/elastio/database-monitoring-agent/internal/supervisor"
 )
 
 func envelopes(t *testing.T, id string, from, count int) []evidence.Envelope {

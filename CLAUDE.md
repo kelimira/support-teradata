@@ -11,7 +11,7 @@ change made through a running database, and the transaction where it began.**
 > softening or dropping the claim is a product decision, not an engineering one.
 
 
-`github.com/kelimira/quell` · reference implementation · ~15k lines of Go
+`github.com/elastio/database-monitoring-agent` · reference implementation · ~15k lines of Go
 
 ## What this is, in one sentence
 

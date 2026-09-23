@@ -3,7 +3,7 @@ package bus
 import (
 	"strconv"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // sourceDBType maps Quell's engine names onto the platform's.

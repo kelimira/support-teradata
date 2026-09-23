@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 
-	"github.com/kelimira/quell/internal/ledger"
-	"github.com/kelimira/quell/internal/ledger/ledgertest"
+	"github.com/elastio/database-monitoring-agent/internal/ledger"
+	"github.com/elastio/database-monitoring-agent/internal/ledger/ledgertest"
 )
 
 // The in-memory ledger is the reference implementation. Every other one runs

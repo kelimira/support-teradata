@@ -3,7 +3,7 @@ package corpus
 import (
 	"fmt"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Builder assembles a scenario's envelopes.

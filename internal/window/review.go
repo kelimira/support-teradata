@@ -1,9 +1,9 @@
 package window
 
 import (
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/judge"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/judge"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 // Explained re-judges a window that produced a deletion finding together with

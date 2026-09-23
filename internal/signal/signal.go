@@ -20,7 +20,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 // DetectorID named the detector a signal came from, as a constant, while Quell

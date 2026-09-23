@@ -7,10 +7,10 @@
 package judge
 
 import (
-	"github.com/kelimira/quell/internal/enrich"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/features"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/enrich"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 // Window is everything a verdict depends on.

@@ -45,8 +45,8 @@ import (
 	"log/slog"
 	"sync"
 
-	"github.com/kelimira/quell/internal/bus"
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/bus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Source turns bus events into committed transactions.

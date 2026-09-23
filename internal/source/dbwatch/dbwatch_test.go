@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/bus"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/source"
-	"github.com/kelimira/quell/internal/source/dbwatch"
+	"github.com/elastio/database-monitoring-agent/internal/bus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/source/dbwatch"
 )
 
 // The whole point of this package is to be a Source. If it stops being one the

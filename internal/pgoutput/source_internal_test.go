@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // The commit->resume map has no accessor, deliberately: nothing outside this

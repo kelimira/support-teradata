@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/enrich"
+	"github.com/elastio/database-monitoring-agent/internal/enrich"
 )
 
 func snap(seq int64, rows map[string]int64) enrich.Snapshot {

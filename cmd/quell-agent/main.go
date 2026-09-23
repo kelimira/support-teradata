@@ -64,7 +64,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/kelimira/quell/internal/agent"
+	"github.com/elastio/database-monitoring-agent/internal/agent"
 )
 
 // version is what the X-Quell-Agent header carries. Set at build time with

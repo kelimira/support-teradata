@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/capture"
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/capture"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Every line here was copied from a live PostgreSQL, not invented. The grammar

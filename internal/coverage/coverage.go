@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kelimira/quell/internal/retention"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/retention"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 // Reasons a gap is open.

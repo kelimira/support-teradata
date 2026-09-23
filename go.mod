@@ -1,4 +1,4 @@
-module github.com/kelimira/quell
+module github.com/elastio/database-monitoring-agent
 
 go 1.25.0
 

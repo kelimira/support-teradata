@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 func env(ordinal uint64, minute int, ops ...evidence.Operation) evidence.Envelope {

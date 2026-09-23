@@ -26,16 +26,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kelimira/quell/internal/coverage"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/ledger"
-	"github.com/kelimira/quell/internal/minimize"
-	"github.com/kelimira/quell/internal/protocol"
-	"github.com/kelimira/quell/internal/retention"
-	"github.com/kelimira/quell/internal/source"
-	"github.com/kelimira/quell/internal/supervisor"
-	"github.com/kelimira/quell/internal/window"
-	"github.com/kelimira/quell/internal/windower"
+	"github.com/elastio/database-monitoring-agent/internal/coverage"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/ledger"
+	"github.com/elastio/database-monitoring-agent/internal/minimize"
+	"github.com/elastio/database-monitoring-agent/internal/protocol"
+	"github.com/elastio/database-monitoring-agent/internal/retention"
+	"github.com/elastio/database-monitoring-agent/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/supervisor"
+	"github.com/elastio/database-monitoring-agent/internal/window"
+	"github.com/elastio/database-monitoring-agent/internal/windower"
 )
 
 // Intervals are how often the agent does each of its periodic jobs.

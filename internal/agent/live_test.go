@@ -14,10 +14,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/kelimira/quell/internal/agent"
-	"github.com/kelimira/quell/internal/protocol"
-	"github.com/kelimira/quell/internal/rules"
-	"github.com/kelimira/quell/internal/window"
+	"github.com/elastio/database-monitoring-agent/internal/agent"
+	"github.com/elastio/database-monitoring-agent/internal/protocol"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/window"
 )
 
 // liveSlotLockKey is the advisory lock every slot-holding live test in this

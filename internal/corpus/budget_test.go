@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // The invariant: no scenario destroys more rows from a relation than that

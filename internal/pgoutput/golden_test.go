@@ -3,7 +3,7 @@ package pgoutput_test
 import (
 	"testing"
 
-	"github.com/kelimira/quell/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
 )
 
 // The decoded VALUES of the captured messages, pinned exactly.

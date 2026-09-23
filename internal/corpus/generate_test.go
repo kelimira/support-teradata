@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/corpus"
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/corpus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Scenarios defined here exercise the generator itself. The real corpus lives

@@ -7,7 +7,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Memory is an in-memory Ledger. It serves M1 and M2, which need no database,

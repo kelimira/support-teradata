@@ -3,7 +3,7 @@ package corpus
 import (
 	"sort"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Compose merges several runs of transactions into one stream, ordered by

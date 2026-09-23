@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelimira/quell/internal/bus"
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/source/dbwatch"
+	"github.com/elastio/database-monitoring-agent/internal/bus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/source/dbwatch"
 )
 
 // slowBus delivers events with a gap between them, so a transaction takes

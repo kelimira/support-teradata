@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kelimira/quell/internal/bus"
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/bus"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // Collected is what one bounded read of a bus produced.

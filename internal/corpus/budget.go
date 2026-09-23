@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kelimira/quell/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
 // A relation cannot give up more rows than it holds.

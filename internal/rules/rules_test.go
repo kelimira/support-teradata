@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/enrich"
-	"github.com/kelimira/quell/internal/features"
-	"github.com/kelimira/quell/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/enrich"
+	"github.com/elastio/database-monitoring-agent/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
 func destructive() features.Set {

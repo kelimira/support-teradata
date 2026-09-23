@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/corpus"
+	"github.com/elastio/database-monitoring-agent/internal/corpus"
 )
 
 // The erasure fixtures encode an APPLICATION-issued cascade: children first,

@@ -12,12 +12,12 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/pgoutput"
-	"github.com/kelimira/quell/internal/replication"
-	"github.com/kelimira/quell/internal/retention"
-	"github.com/kelimira/quell/internal/sizes"
-	"github.com/kelimira/quell/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
+	"github.com/elastio/database-monitoring-agent/internal/replication"
+	"github.com/elastio/database-monitoring-agent/internal/retention"
+	"github.com/elastio/database-monitoring-agent/internal/sizes"
+	"github.com/elastio/database-monitoring-agent/internal/source"
 )
 
 // rdsBundle is Amazon's global RDS certificate bundle, added to the system

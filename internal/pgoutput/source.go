@@ -7,8 +7,8 @@ import (
 	"io"
 	"sync"
 
-	"github.com/kelimira/quell/internal/evidence"
-	"github.com/kelimira/quell/internal/source"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/source"
 )
 
 // Transport is the live connection, behind an interface.

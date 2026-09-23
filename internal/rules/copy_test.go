@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kelimira/quell/internal/features"
-	"github.com/kelimira/quell/internal/rules"
-	"github.com/kelimira/quell/internal/signal"
+	"github.com/elastio/database-monitoring-agent/internal/features"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/signal"
 )
 
 func copied(rel string, rows, txns int) features.Set {
