@@ -2,6 +2,15 @@
 
 Live database threat detection for PostgreSQL.
 
+> **Moved from `kelimira/quell` at `380911c537432307787b6192844685469658d0db`**
+> (history and `agent-v*` tags carried over). The module path is now
+> `github.com/elastio/database-monitoring-agent`; the agent image is published to
+> `public.ecr.aws/elastio/elastio-database-monitoring-agent` (releases) and
+> `public.ecr.aws/elastio-development/elastio-database-monitoring-agent` (`main`);
+> the Fargate module lives in
+> [`elastio/elastio-stack`](https://github.com/elastio/elastio-stack/tree/master/database-monitoring/terraform).
+> Tracked in elastio/blue-stack#17072.
+
 Quell watches a database's own record of committed changes and reports destructive
 activity as it happens — what was destroyed, how much of it, and **the exact
 transaction where the damage began**, so recovery is measured in seconds of lost

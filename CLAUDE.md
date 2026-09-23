@@ -506,6 +506,6 @@ one.
 ## GitHub
 
 ```bash
-gh issue list -R kelimira/quell
+gh issue list -R elastio/database-monitoring-agent
 gh pr create --title "..." --body "..."
 ```
