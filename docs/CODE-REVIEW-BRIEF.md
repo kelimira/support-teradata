@@ -77,9 +77,9 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/sizes` | 85 | 57 | `pg_class.reltuples` per published relation; -1 is absent, never zero |
 | `internal/windower` | 410 | 526 | The ledger becomes judged windows; holds nothing a restart cannot rebuild |
 | `internal/protocol` | 226 | 0 | `api/agent/openapi.yaml` as Go types; the JSON names are the contract. No logic to test |
-| `internal/agent` | 1423 | 1031 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
+| `internal/agent` | 1438 | 1070 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
 
-160 Go files, 630 test functions, 27 corpus scenarios, 9 commands. Every figure in this section is recomputed by
+160 Go files, 631 test functions, 27 corpus scenarios, 9 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -307,7 +307,7 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 630 test functions,
+people act on. The figures here: 20 captures, 27 scenarios, 631 test functions,
 160 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
