@@ -75,6 +75,18 @@ ledger: a restart resumes from the slot's position, behind the ledger, and
 redelivered transactions minimised under a fresh key would be refused as
 conflicting evidence on the first one.
 
+The ledger is also what review reads: whether a standing finding is explained
+by later activity is decided by re-reading the finding's original window with
+`Ledger.Since(f.From)`. So a ledger lost with its host costs more than a
+restart: findings standing at the time can never be explained, because the
+window they would be compared against is gone. On UAT a finding at 14:56, a
+Fargate task replacement at 15:13 and a row-for-row refill at 15:16 left the
+finding standing. The Fargate module (`deploy/terraform/aws-fargate`) therefore
+keeps the ledger on EFS by default and the key in Secrets Manager as
+`QUELL_HASH_SECRET`, so both survive a task replacement. Wherever the agent
+runs, the ledger directory should be durable storage, one writer at a time:
+there is no lease, and two agents on one ledger would corrupt it.
+
 Judged evidence is pruned once no standing finding under review can still
 need it, so the ledger is bounded by the review period. `ledger.File.Prune`
 compacts the file in the same call, because the file is the index's only

@@ -63,6 +63,12 @@ variable "log_retention_days" {
   default     = 7
 }
 
+variable "persistent_ledger" {
+  description = "Keep the agent's ledger on an encrypted EFS file system so it survives task replacement. When false, the ledger is on the task's ephemeral storage and every replacement starts it empty, after which findings standing at the time can never be explained by later activity."
+  type        = bool
+  default     = true
+}
+
 variable "tags" {
   description = "Tags applied to every resource the module creates."
   type        = map(string)

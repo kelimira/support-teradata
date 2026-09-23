@@ -272,8 +272,23 @@ func (c *Client) once(ctx context.Context, method, path string, body []byte, out
 
 	// Checked before the status: a server that does not speak this protocol
 	// is not one whose 200 means anything either.
-	if heard := resp.Header.Get("X-Quell-Protocol"); heard != protocol.Version {
+	//
+	// But only a server that NAMES another protocol is one. A response with no
+	// header at all came from whatever sits in front of the server: a gateway
+	// answering 401 for a revoked token before the request reaches it, or a
+	// load balancer's 502/503 while the server is being deployed. Measured on
+	// UAT: one ordinary deploy of the server made every agent exit, and each
+	// replacement task lost its ledger. Those are an auth failure and a
+	// transient failure, and the stream must carry on through both.
+	switch heard := resp.Header.Get("X-Quell-Protocol"); {
+	case heard == protocol.Version:
+	case heard != "":
 		return &ProtocolError{Heard: heard}
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return &AuthError{Status: resp.StatusCode}
+	default:
+		return transient{fmt.Errorf("%s %s: HTTP %d from something that is not the server (no protocol header)",
+			method, path, resp.StatusCode)}
 	}
 
 	switch {

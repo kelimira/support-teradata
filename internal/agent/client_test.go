@@ -68,6 +68,45 @@ func TestA401IsAnAuthErrorAndIsNotRetried(t *testing.T) {
 	}
 }
 
+// Whatever sits in front of the server answers without the protocol header:
+// a gateway's 401 for a revoked token, a load balancer's 503 during a deploy.
+// Measured on UAT, one server deploy made every agent exit. Those are an auth
+// failure and a retry, never a protocol mismatch.
+func TestAnAnswerWithoutTheProtocolHeaderIsNotAProtocolMismatch(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			http.Error(w, "<html>503 Service Temporarily Unavailable</html>", http.StatusServiceUnavailable)
+		case 2:
+			http.Error(w, "upstream connect error", http.StatusBadGateway)
+		default:
+			w.Header().Set("X-Quell-Protocol", protocol.Version)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"agent_id":"a1","heartbeat_interval_seconds":7}`))
+		}
+	}))
+	defer srv.Close()
+
+	if _, err := agent.NewClient(srv.URL, "k", "v").Register(context.Background(), protocol.Registration{}); err != nil {
+		t.Fatalf("a deploy's 503 and 502 must be retried through, got %v", err)
+	}
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer gateway.Close()
+	_, err := agent.NewClient(gateway.URL, "k", "v").Register(context.Background(), protocol.Registration{})
+	var ae *agent.AuthError
+	if !errors.As(err, &ae) || ae.Status != 401 {
+		t.Fatalf("a gateway's 401 = %v, want an AuthError so the stream carries on", err)
+	}
+	var pe *agent.ProtocolError
+	if errors.As(err, &pe) {
+		t.Fatal("a missing header was read as another protocol")
+	}
+}
+
 // accepted:false on a 200 is not acceptance. The floor rises on SaveWindow
 // returning nil, so nothing but the server's own word may produce it.
 func TestAWindowIsOnlySavedWhenTheServerSaysAccepted(t *testing.T) {
