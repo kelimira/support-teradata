@@ -81,7 +81,7 @@ by later activity is decided by re-reading the finding's original window with
 restart: findings standing at the time can never be explained, because the
 window they would be compared against is gone. On UAT a finding at 14:56, a
 Fargate task replacement at 15:13 and a row-for-row refill at 15:16 left the
-finding standing. The Fargate module (`deploy/terraform/aws-fargate`) therefore
+finding standing. The Fargate module (now in `elastio/elastio-stack`, `database-monitoring/terraform`) therefore
 keeps the ledger on EFS by default and the key in Secrets Manager as
 `QUELL_HASH_SECRET`, so both survive a task replacement. Wherever the agent
 runs, the ledger directory should be durable storage, one writer at a time:

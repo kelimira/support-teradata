@@ -29,8 +29,9 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 # distroless image has no shell, so it cannot be created there.
 RUN mkdir -p /out/var/lib/quell
 
-# distroless nonroot is uid:gid 65532:65532. The Terraform module under
-# deploy/terraform/aws-fargate pins the same numbers in its task definition.
+# distroless nonroot is uid:gid 65532:65532. The Fargate Terraform module, in
+# elastio/elastio-stack under database-monitoring/terraform, pins the same
+# numbers in its task definition.
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/quell-agent /usr/local/bin/quell-agent
 COPY --from=build --chown=65532:65532 /out/var/lib/quell /var/lib/quell
