@@ -172,7 +172,7 @@ resource "aws_security_group" "efs" {
   count = var.persistent_ledger ? 1 : 0
 
   name_prefix = "quell-${substr(local.ecs_name, 0, 20)}-efs-"
-  description = "NFS to the quell-agent ledger, from the agent's security groups only"
+  description = "NFS to the quell-agent ledger, from the agent security groups only"
   vpc_id      = local.vpc_id
 
   tags = var.tags
