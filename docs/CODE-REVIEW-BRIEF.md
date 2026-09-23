@@ -75,11 +75,11 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/minimize` | 148 | 315 | Row contents removed before the ledger; every finding provably identical with and without it |
 | `internal/coverage` | 127 | 132 | A lost or missing slot as a finding, worded for a customer |
 | `internal/sizes` | 85 | 57 | `pg_class.reltuples` per published relation; -1 is absent, never zero |
-| `internal/windower` | 390 | 487 | The ledger becomes judged windows; holds nothing a restart cannot rebuild |
+| `internal/windower` | 410 | 526 | The ledger becomes judged windows; holds nothing a restart cannot rebuild |
 | `internal/protocol` | 226 | 0 | `api/agent/openapi.yaml` as Go types; the JSON names are the contract. No logic to test |
 | `internal/agent` | 1423 | 1031 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
 
-159 Go files, 629 test functions, 27 corpus scenarios, 9 commands. Every figure in this section is recomputed by
+160 Go files, 630 test functions, 27 corpus scenarios, 9 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -307,8 +307,8 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 629 test functions,
-159 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
+people act on. The figures here: 20 captures, 27 scenarios, 630 test functions,
+160 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
 A mutation that fails to compile does not count.
