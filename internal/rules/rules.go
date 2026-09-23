@@ -1103,7 +1103,7 @@ func refillCheck(f features.Set) Check {
 // becomes a discriminator by deleting one line.
 func quantisationNote(f features.Set) Check {
 	c := Check{Name: "batch-quantisation", Applied: false,
-		Reason: "recorded, not applied: quantisation describes a job, and this window is not known to be one job (#47)"}
+		Reason: "recorded, not applied: quantisation describes a job, and this window is not known to be one job"}
 	if f.DistinctSizes > 0 {
 		c.Detail = fmt.Sprintf("modal transaction size %d, %.0f%% of destructive transactions at that size, %d distinct sizes",
 			f.ModalSize, f.ModalShare*100, f.DistinctSizes)
