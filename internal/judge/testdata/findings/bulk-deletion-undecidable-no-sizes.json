@@ -61,7 +61,7 @@
     {
       "name": "batch-quantisation",
       "applied": false,
-      "reason": "recorded, not applied: quantisation describes a job, and this window is not known to be one job (#47)",
+      "reason": "recorded, not applied: quantisation describes a job, and this window is not known to be one job",
       "suppresses": false,
       "detail": "modal transaction size 572, 100% of destructive transactions at that size, 1 distinct sizes"
     },
