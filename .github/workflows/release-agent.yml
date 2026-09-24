@@ -7,12 +7,12 @@ name: Release agent
 #   tag agent-vX.Y.Z  -> public.ecr.aws/elastio/elastio-database-monitoring-agent:X.Y.Z
 #                        public.ecr.aws/elastio/elastio-database-monitoring-agent:latest
 #                        (elastio-prod-artifacts, 859876184115)
-#   push to main      -> public.ecr.aws/elastio-development/elastio-database-monitoring-agent:main-<shortsha>
+#   push to master    -> public.ecr.aws/elastio-development/elastio-database-monitoring-agent:master-<shortsha>
 #                        (elastio-dev-artifacts, 826728068911)
 #
 # Both platforms, linux/amd64 and linux/arm64, go into one manifest list. The
 # version baked into the binary (VERSION build arg -> main.version) is the tag
-# without its prefix, or main-<shortsha>, so the X-Quell-Agent header matches
+# without its prefix, or master-<shortsha>, so the X-Quell-Agent header matches
 # the image tag.
 #
 # The manifest list is signed with cosign against the artifacts account's KMS
@@ -25,7 +25,7 @@ name: Release agent
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     tags: ["agent-v*"]
 
 permissions:
@@ -72,7 +72,7 @@ jobs:
             fi
             tags="${repo}:${version}"$'\n'"${repo}:latest"
           else
-            version="main-${GITHUB_SHA::7}"
+            version="master-${GITHUB_SHA::7}"
             tags="${repo}:${version}"
           fi
           {
