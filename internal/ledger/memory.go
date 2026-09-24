@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
@@ -39,6 +40,7 @@ type stream struct {
 type entry struct {
 	ordinal   uint64
 	logicalID string
+	at        int64 // commit time, unix nanoseconds; see Meta
 }
 
 var _ Ledger = (*Memory)(nil)
@@ -93,7 +95,7 @@ func (m *Memory) Accept(ctx context.Context, e evidence.Envelope) (bool, error) 
 		s = &stream{}
 		m.streams[key] = s
 	}
-	s.insert(entry{ordinal: e.Commit.Ordinal, logicalID: id})
+	s.insert(entry{ordinal: e.Commit.Ordinal, logicalID: id, at: e.CommitTime.Time().UnixNano()})
 
 	if !s.hasAny || s.accepted.Ordinal < e.Commit.Ordinal {
 		s.accepted = e.Commit
@@ -206,4 +208,38 @@ func (m *Memory) Len() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.byID)
+}
+
+// Meta is Ledger-shaped metadata for the memory ledger; see File.Meta.
+func (m *Memory) Meta(ctx context.Context, sourceID, lineage string, after evidence.Position, limit int) ([]Meta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s := m.streams[streamKey{sourceID: sourceID, lineage: lineage}]
+	if s == nil {
+		return nil, nil
+	}
+	var out []Meta
+	for i := sort.Search(len(s.entries), func(i int) bool { return s.entries[i].ordinal > after.Ordinal }); i < len(s.entries); i++ {
+		if limit > 0 && len(out) == limit {
+			break
+		}
+		e := s.entries[i]
+		out = append(out, Meta{Ordinal: e.ordinal, CommitTime: time.Unix(0, e.at).UTC(), Size: len(m.byID[e.logicalID])})
+	}
+	return out, nil
+}
+
+// Range decodes the records strictly after one position and at or before
+// another; see File.Range.
+func (m *Memory) Range(ctx context.Context, sourceID, lineage string, after, through evidence.Position) ([]evidence.Envelope, error) {
+	all, err := m.Since(ctx, sourceID, lineage, after, 0)
+	if err != nil {
+		return nil, err
+	}
+	n := sort.Search(len(all), func(i int) bool { return all[i].Commit.Ordinal > through.Ordinal })
+	clear(all[n:])
+	return all[:n], nil
 }

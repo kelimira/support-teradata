@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
+	"github.com/elastio/database-monitoring-agent/internal/minimize"
 	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
 )
 
@@ -28,6 +29,49 @@ func applyCapture(t *testing.T) []evidence.Envelope {
 		}
 	}
 	return out
+}
+
+// Minimising each change as it is decoded yields, byte for byte, the envelope
+// that minimising the whole transaction at commit does. The agent relies on
+// this to hold a transaction minimised while it is assembled.
+func TestAChangeTransformGivesTheEnvelopeMinimisingAtCommitDoes(t *testing.T) {
+	m, err := minimize.New([]byte(strings.Repeat("s", 32)), "qw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole := applyCapture(t)
+	s := pgoutput.NewStream("qw", "1")
+	s.SetChangeTransform(m.Change)
+	var each []evidence.Envelope
+	for i, raw := range captured(t) {
+		v, err := pgoutput.Decode(raw)
+		if err != nil {
+			t.Fatalf("message %d: %v", i, err)
+		}
+		env, err := s.Apply(v)
+		if err != nil {
+			t.Fatalf("message %d (%T): %v", i, v, err)
+		}
+		if env != nil {
+			each = append(each, *env)
+		}
+	}
+	if len(each) != len(whole) || len(whole) == 0 {
+		t.Fatalf("%d transactions minimised per change, %d whole", len(each), len(whole))
+	}
+	for i := range whole {
+		want, err := evidence.Marshal(m.Envelope(whole[i]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := evidence.Marshal(each[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Errorf("transaction %d differs:\n per change %s\n at commit  %s", i, got, want)
+		}
+	}
 }
 
 // THE END-TO-END CLAIM. Real bytes in, valid evidence out.

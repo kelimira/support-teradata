@@ -24,6 +24,7 @@ package ledger
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
@@ -79,4 +80,14 @@ type Ledger interface {
 	// flag is false the position must be the zero value, so that a caller which
 	// ignores the flag still cannot acknowledge evidence that does not exist.
 	Accepted(ctx context.Context, sourceID, lineage string) (evidence.Position, bool, error)
+}
+
+// Meta is what a ledger's index knows about one record without decoding it:
+// enough to decide where a window closes, and what it will cost to read.
+type Meta struct {
+	Ordinal    uint64
+	CommitTime time.Time
+	// Size is the record's canonical bytes, without the newline: exactly
+	// window.Size of the envelope, and what a window's byte budget counts.
+	Size int
 }

@@ -27,7 +27,20 @@ type Stream struct {
 
 	// open is the transaction being assembled, nil between COMMIT and BEGIN.
 	open *evidence.Envelope
+
+	// transform, when set, is applied to every change as it is decoded,
+	// before it joins the open transaction. See SetChangeTransform.
+	transform func(evidence.Change) evidence.Change
 }
+
+// SetChangeTransform makes the stream apply f to every change as it is
+// decoded, so that what the open transaction holds is f's result and never
+// the change as it arrived. The agent's minimiser is the one f: a
+// transaction is held whole until COMMIT, and holding it minimised rather
+// than with every column of every row is most of what a large one costs.
+//
+// Set it before the first message is applied.
+func (s *Stream) SetChangeTransform(f func(evidence.Change) evidence.Change) { s.transform = f }
 
 // NewStream returns a Stream stamping evidence with the given source identity.
 func NewStream(sourceID, lineage string) *Stream {
@@ -134,6 +147,9 @@ func (s *Stream) Apply(msg any) (*evidence.Envelope, error) {
 			if err != nil {
 				return nil, err
 			}
+			if s.transform != nil {
+				c = s.transform(c)
+			}
 			staged = append(staged, c)
 		}
 		s.open.Changes = append(s.open.Changes, staged...)
@@ -155,6 +171,9 @@ func (s *Stream) change(oid uint32, op evidence.Operation, old, new *Tuple) erro
 	c, err := s.describe(oid, op, old, new, len(s.open.Changes))
 	if err != nil {
 		return err
+	}
+	if s.transform != nil {
+		c = s.transform(c)
 	}
 	s.open.Changes = append(s.open.Changes, c)
 	return nil

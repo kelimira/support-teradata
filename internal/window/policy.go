@@ -35,8 +35,8 @@ type Policy struct {
 	// judged. It is a safety limit, not a tuning knob: reaching it is logged.
 	MaxTransactions int
 
-	// MaxBytes bounds the same thing by size. A window is held DECODED, and a
-	// decoded change costs several times its wire bytes (a map per column,
+	// MaxBytes bounds the same thing by size. A window is judged DECODED, and
+	// a decoded change costs several times its wire bytes (a map per column,
 	// three maps per change), so a transaction count is no bound on memory
 	// at all: 360,000 rows of a bulk load fit well under MaxTransactions and
 	// took the pod past its memory limit. Found on develop the first time a

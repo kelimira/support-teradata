@@ -67,12 +67,17 @@ func (m *Minimizer) Envelope(e evidence.Envelope) evidence.Envelope {
 	out := e
 	out.Changes = make([]evidence.Change, len(e.Changes))
 	for i, c := range e.Changes {
-		out.Changes[i] = m.change(c)
+		out.Changes[i] = m.Change(c)
 	}
 	return out
 }
 
-func (m *Minimizer) change(c evidence.Change) evidence.Change {
+// Change returns a copy of one change with row contents removed. Envelope is
+// Change applied to every change and nothing else, so a source that applies
+// Change to each change as it decodes it produces the same envelope as one
+// that applies Envelope at commit, without ever holding the whole transaction
+// un-minimised: on a large INSERT that is every column of every row.
+func (m *Minimizer) Change(c evidence.Change) evidence.Change {
 	out := c
 	out.Old = nil
 

@@ -138,6 +138,12 @@ func (s *Source) Settled() bool {
 
 func (s *Source) ID() string { return s.id }
 
+// TransformChanges applies f to every change as it is decoded; see
+// Stream.SetChangeTransform. Call it before Envelopes.
+func (s *Source) TransformChanges(f func(evidence.Change) evidence.Change) {
+	s.stream.SetChangeTransform(f)
+}
+
 // Envelopes streams committed transactions until the context is cancelled or
 // the transport ends. Both channels are closed on exit.
 //

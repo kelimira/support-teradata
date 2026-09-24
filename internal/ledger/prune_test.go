@@ -49,58 +49,6 @@ func sameOrdinals(a, b []uint64) bool {
 	return true
 }
 
-// The bound is on bytes known before decoding, so a read never hands out
-// more than the budget plus the one record that crossed it.
-func TestSinceBytesStopsBeforeTheRecordThatWouldCrossTheBudget(t *testing.T) {
-	ctx := context.Background()
-	l := openLedger(t, filepath.Join(t.TempDir(), "quell.ndjson"))
-	acceptAll(t, l, envelope(t, "rs", 10, 5), envelope(t, "rs", 20, 5), envelope(t, "rs", 30, 5))
-
-	one, err := evidence.Marshal(envelope(t, "rs", 10, 5))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Room for two records and not a third.
-	got, err := l.SinceBytes(ctx, "rs", "1", evidence.Position{}, 2*len(one)+len(one)/2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []uint64{10, 20}; !sameOrdinals(ordinalsOf(got), want) {
-		t.Errorf("got %v, want %v", ordinalsOf(got), want)
-	}
-
-	// Strictly after, like Since.
-	got, err = l.SinceBytes(ctx, "rs", "1", evidence.Position{Ordinal: 20}, 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []uint64{30}; !sameOrdinals(ordinalsOf(got), want) {
-		t.Errorf("after 20: got %v, want %v", ordinalsOf(got), want)
-	}
-}
-
-// A single transaction larger than the whole budget is still returned, alone:
-// a window that could never be read would never be judged.
-func TestSinceBytesAlwaysReturnsAtLeastOneRecord(t *testing.T) {
-	ctx := context.Background()
-	l := openLedger(t, filepath.Join(t.TempDir(), "quell.ndjson"))
-	acceptAll(t, l, envelope(t, "rs", 10, 500), envelope(t, "rs", 20, 500))
-
-	got, err := l.SinceBytes(ctx, "rs", "1", evidence.Position{}, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []uint64{10}; !sameOrdinals(ordinalsOf(got), want) {
-		t.Errorf("got %v, want exactly the first record", ordinalsOf(got))
-	}
-
-	// And an unknown stream is empty, not an error.
-	got, err = l.SinceBytes(ctx, "nobody", "1", evidence.Position{}, 1)
-	if err != nil || len(got) != 0 {
-		t.Errorf("unknown stream: got %v, %v", got, err)
-	}
-}
-
 // A pruned record is gone at once from every read, the file shrinks, and the
 // high-water mark stays where it was.
 func TestPruneDropsWhatIsBeforeThePositionAndKeepsTheRest(t *testing.T) {

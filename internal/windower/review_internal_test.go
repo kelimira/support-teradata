@@ -17,7 +17,7 @@ func at(ordinal uint64) evidence.Envelope {
 // explained by activity that had nothing to do with it.
 func TestReviewNeverExplainsAFindingWhoseEvidenceIsGone(t *testing.T) {
 	f := protocol.UnderReview{From: evidence.Position{Ordinal: 100}, To: evidence.Position{Ordinal: 110}}
-	now := at(300)
+	now := at(300).Commit
 
 	if _, _, whole := splitForReview([]evidence.Envelope{at(200), at(250), at(300)}, f, now); whole {
 		t.Error("the ledger holds nothing of the finding's window, yet review would go ahead")

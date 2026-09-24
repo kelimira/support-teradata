@@ -69,21 +69,24 @@ a hole in the record.
 Row contents never reach the ledger. `internal/minimize` keeps key columns and
 hashes every non-integer key value under a key derived from a secret and the
 source id; the corpus is judged with and without it and every finding must be
-identical. The secret is `QUELL_HASH_SECRET`, or one generated on first start
+identical. The secret is `ELASTIO_DBMON_HASH_SECRET` (`QUELL_HASH_SECRET` before 0.1.5), or one generated on first start
 and kept beside the ledger, because it must be stable for the life of the
 ledger: a restart resumes from the slot's position, behind the ledger, and
 redelivered transactions minimised under a fresh key would be refused as
 conflicting evidence on the first one.
 
 The ledger is also what review reads: whether a standing finding is explained
-by later activity is decided by re-reading the finding's original window with
-`Ledger.Since(f.From)`. So a ledger lost with its host costs more than a
+by later activity is decided by re-reading the finding's original window, and
+what followed it, from the ledger. That read is bounded like a window: when
+the finding's evidence and what followed are more than `Policy.MaxBytes`, the
+finding is left standing, logged once, and never explained automatically,
+because decoding it whole was measured to take the agent past its memory. So a ledger lost with its host costs more than a
 restart: findings standing at the time can never be explained, because the
 window they would be compared against is gone. On UAT a finding at 14:56, a
 Fargate task replacement at 15:13 and a row-for-row refill at 15:16 left the
 finding standing. The Fargate module (now in `elastio/elastio-stack`, `database-monitoring/terraform`) therefore
 keeps the ledger on EFS by default and the key in Secrets Manager as
-`QUELL_HASH_SECRET`, so both survive a task replacement. Wherever the agent
+`ELASTIO_DBMON_HASH_SECRET`, so both survive a task replacement. Wherever the agent
 runs, the ledger directory should be durable storage, one writer at a time:
 there is no lease, and two agents on one ledger would corrupt it.
 

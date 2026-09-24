@@ -2,6 +2,7 @@ package evidence
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 )
@@ -107,5 +108,55 @@ func TestBadTimestampNamesTheExpectedLayout(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), TimestampLayout) {
 		t.Errorf("error should name the expected layout, got: %v", err)
+	}
+}
+
+// WriteLine is MarshalLine written change by change. It must be the same bytes
+// for every envelope, including the ones whose strings look like the field it
+// splices at, and the ones with no changes or an empty list of them.
+func TestWriteLineIsMarshalLine(t *testing.T) {
+	var cases []Envelope
+	for _, path := range []string{"../../testdata/corpus/mal-01-mass-delete.ndjson", "../../testdata/corpus/ben-12-etl-reload-later-transaction.ndjson", "../../testdata/corpus/mal-05-ransom-note.ndjson"} {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		envs, err := ReadNDJSON(f)
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cases = append(cases, envs...)
+	}
+	tricky := cases[0]
+	tricky.TransactionRef = `"changes":null,<&>`
+	sneaky := `"changes":null`
+	tricky.Changes = append([]Change(nil), tricky.Changes[:2]...)
+	tricky.Changes[0].Key = map[string]*string{`"changes":null`: &sneaky, "é ": &sneaky}
+	tricky.Warnings = []Warning{{Code: "x", Detail: `],"changes":null`}}
+	none := cases[0]
+	none.Changes = nil
+	empty := cases[0]
+	empty.Changes = []Change{}
+	many := cases[0]
+	for len(many.Changes) < 5000 {
+		many.Changes = append(many.Changes, cases[0].Changes...)
+	}
+	cases = append(cases, tricky, none, empty, many)
+
+	for i, e := range cases {
+		want, err := MarshalLine(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		n, err := WriteLine(&got, e)
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		if !bytes.Equal(got.Bytes(), want) || n != int64(len(want)) {
+			t.Errorf("case %d: WriteLine wrote %d bytes, reported %d, MarshalLine made %d; equal: %v",
+				i, got.Len(), n, len(want), bytes.Equal(got.Bytes(), want))
+		}
 	}
 }

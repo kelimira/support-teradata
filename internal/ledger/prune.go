@@ -6,28 +6,18 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
 )
 
-// SinceBytes is Since bounded by size instead of by count: it returns evidence
-// in commit order, strictly after a position, stopping BEFORE the record that
-// would take the canonical bytes returned past budget. At least one envelope
-// is returned when any exists, so a single transaction larger than the budget
-// still gets judged, alone.
-//
-// This is the read the windower uses, and the reason is the difference
-// between the two bounds. Since decodes every record it returns before the
-// caller can look at any of them, so a count limit bounds nothing about
-// memory: thirteen transactions of a bulk load, 71 MB on the wire, were
-// decoded whole on the first tick after a restart and took the process past
-// its memory limit, every restart. Bytes are known before decoding, from the
-// index, so this read never decodes past what the window may hold.
-//
-// The budget counts the record without its newline, which is exactly
-// window.Size of the same envelope, so the windower's own accounting and this
-// read agree to the byte.
-func (l *File) SinceBytes(ctx context.Context, sourceID, lineage string, after evidence.Position, budget int) ([]evidence.Envelope, error) {
+// Meta describes the records strictly after a position, in commit order, up
+// to limit (zero or less: all of them), from the index alone. Nothing is read
+// from the file and nothing is decoded, which is the point: a reader that
+// holds records only to learn when they committed and what they weigh holds a
+// whole window decoded for as long as the window is open. Measured under a
+// steady 200 transactions a second, that was 200 MB of an agent's 512.
+func (l *File) Meta(ctx context.Context, sourceID, lineage string, after evidence.Position, limit int) ([]Meta, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -39,28 +29,43 @@ func (l *File) SinceBytes(ctx context.Context, sourceID, lineage string, after e
 	if s == nil {
 		return nil, nil
 	}
-
-	i := sort.Search(len(s.entries), func(i int) bool { return s.entries[i].ordinal > after.Ordinal })
-	var (
-		out   []evidence.Envelope
-		total int
-	)
-	for ; i < len(s.entries); i++ {
-		r := l.byID[s.entries[i].logicalID]
-		n := r.length - 1
-		if len(out) > 0 && total+n > budget {
+	var out []Meta
+	for i := sort.Search(len(s.entries), func(i int) bool { return s.entries[i].ordinal > after.Ordinal }); i < len(s.entries); i++ {
+		if limit > 0 && len(out) == limit {
 			break
 		}
-		buf, err := l.readAt(r)
+		e := s.entries[i]
+		out = append(out, Meta{Ordinal: e.ordinal, CommitTime: time.Unix(0, e.at).UTC(), Size: l.byID[e.logicalID].length - 1})
+	}
+	return out, nil
+}
+
+// Range decodes the records strictly after one position and at or before
+// another, in commit order. Its cost is the sum of their Meta sizes, which a
+// caller can know before asking.
+func (l *File) Range(ctx context.Context, sourceID, lineage string, after, through evidence.Position) ([]evidence.Envelope, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	s := l.streams[streamKey{sourceID: sourceID, lineage: lineage}]
+	if s == nil {
+		return nil, nil
+	}
+	var out []evidence.Envelope
+	for i := sort.Search(len(s.entries), func(i int) bool { return s.entries[i].ordinal > after.Ordinal }); i < len(s.entries) && s.entries[i].ordinal <= through.Ordinal; i++ {
+		buf, err := l.readAt(l.byID[s.entries[i].logicalID])
 		if err != nil {
 			return nil, err
 		}
-		env, err := evidence.Unmarshal(buf)
+		env, err := evidence.UnmarshalCanonical(buf)
 		if err != nil {
 			return nil, fmt.Errorf("ledger %s holds unreadable evidence for %s: %w", l.path, s.entries[i].logicalID, err)
 		}
 		out = append(out, env)
-		total += n
 	}
 	return out, nil
 }

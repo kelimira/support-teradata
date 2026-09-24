@@ -54,10 +54,10 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 
 | package | lines | test lines | what it is |
 |---|---|---|---|
-| `internal/evidence` | 700 | 946 | The engine-neutral record of one committed transaction. Nothing here may be PostgreSQL-specific |
-| `internal/pgoutput` | 1260 | 2488 | PostgreSQL's native logical replication protocol, decoded |
+| `internal/evidence` | 815 | 997 | The engine-neutral record of one committed transaction. Nothing here may be PostgreSQL-specific |
+| `internal/pgoutput` | 1292 | 2532 | PostgreSQL's native logical replication protocol, decoded |
 | `internal/replication` | 657 | 1964 | The only package that opens a socket |
-| `internal/ledger` | 952 | 839 | Durable record of accepted evidence; file and memory implementations share one conformance suite |
+| `internal/ledger` | 1028 | 865 | Durable record of accepted evidence; file and memory implementations share one conformance suite |
 | `internal/pipeline` | 174 | 1156 | Joins source to ledger and decides when a source may acknowledge. 174 lines, 1156 of tests — that ratio is the point |
 | `internal/features` | 1416 | 1514 | What a window of transactions did. No thresholds, no verdicts |
 | `internal/enrich` | 229 | 291 | Table sizes, so a row count has a denominator |
@@ -72,14 +72,14 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/capture` | 905 | 1088 | A measurement instrument, not the connector: reads `test_decoding` text |
 | `internal/window` | 200 | 317 | Where one judged run of a stream that never ends closes and the next begins; cut on commit time. The corpus baseline under the default policy is a gate |
 | `internal/judge` | 103 | 216 | One window in, findings out; no clock, no connection |
-| `internal/minimize` | 148 | 315 | Row contents removed before the ledger; every finding provably identical with and without it |
+| `internal/minimize` | 153 | 315 | Row contents removed before the ledger; every finding provably identical with and without it |
 | `internal/coverage` | 127 | 132 | A lost or missing slot as a finding, worded for a customer |
 | `internal/sizes` | 85 | 57 | `pg_class.reltuples` per published relation; -1 is absent, never zero |
-| `internal/windower` | 410 | 526 | The ledger becomes judged windows; holds nothing a restart cannot rebuild |
+| `internal/windower` | 503 | 647 | The ledger becomes judged windows; holds nothing a restart cannot rebuild |
 | `internal/protocol` | 226 | 0 | `api/agent/openapi.yaml` as Go types; the JSON names are the contract. No logic to test |
-| `internal/agent` | 1438 | 1070 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
+| `internal/agent` | 1460 | 1070 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
 
-160 Go files, 631 test functions, 27 corpus scenarios, 9 commands. Every figure in this section is recomputed by
+165 Go files, 640 test functions, 27 corpus scenarios, 9 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -307,8 +307,8 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 631 test functions,
-160 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
+people act on. The figures here: 20 captures, 27 scenarios, 640 test functions,
+165 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
 A mutation that fails to compile does not count.

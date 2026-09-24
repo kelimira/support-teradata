@@ -173,15 +173,25 @@ func checkUTF8(field, value string, add func(field, reason string)) {
 func validateChange(i int, c Change, add func(field, reason string)) {
 	at := func(f string) string { return fmt.Sprintf("changes[%d].%s", i, f) }
 
-	checkUTF8(at("schema"), c.Schema, add)
-	checkUTF8(at("table"), c.Table, add)
+	// Each field name is formatted only for a value that fails: Accept
+	// validates every change of every transaction, and formatting the name
+	// of every column of every row that passes was most of what validation
+	// cost on a large one.
+	if !utf8.ValidString(c.Schema) {
+		checkUTF8(at("schema"), c.Schema, add)
+	}
+	if !utf8.ValidString(c.Table) {
+		checkUTF8(at("table"), c.Table, add)
+	}
 	for _, m := range []struct {
 		name   string
 		values map[string]*string
 	}{{"key", c.Key}, {"old", c.Old}, {"new", c.New}} {
 		for col, v := range m.values {
-			checkUTF8(at(m.name+"."+col+" (column name)"), col, add)
-			if v != nil {
+			if !utf8.ValidString(col) {
+				checkUTF8(at(m.name+"."+col+" (column name)"), col, add)
+			}
+			if v != nil && !utf8.ValidString(*v) {
 				checkUTF8(at(m.name+"."+col), *v, add)
 			}
 		}

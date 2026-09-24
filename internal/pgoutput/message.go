@@ -310,21 +310,28 @@ func (r *reader) tuple(what string) (Tuple, error) {
 		capacity = plausibleColumns
 	}
 	t.Values = make([]ColumnValue, 0, capacity)
+	// The descriptions below are formatted only on the way to an error. This
+	// loop runs for every column of every row, and formatting three of them
+	// per column was a tenth of the agent's CPU on a large transaction.
 	for i := 0; i < int(n); i++ {
-		kind, err := r.uint8(fmt.Sprintf("%s column %d kind", what, i))
-		if err != nil {
+		if r.pos+1 > len(r.b) {
+			_, err := r.uint8(fmt.Sprintf("%s column %d kind", what, i))
 			return t, err
 		}
+		kind := r.b[r.pos]
+		r.pos++
 		switch kind {
 		case 'n':
 			t.Values = append(t.Values, ColumnValue{Null: true})
 		case 'u':
 			t.Values = append(t.Values, ColumnValue{Unchanged: true})
 		case 't':
-			length, err := r.uint32(fmt.Sprintf("%s column %d length", what, i))
-			if err != nil {
+			if r.pos+4 > len(r.b) {
+				_, err := r.uint32(fmt.Sprintf("%s column %d length", what, i))
 				return t, err
 			}
+			length := binary.BigEndian.Uint32(r.b[r.pos:])
+			r.pos += 4
 			// Guarded before the int conversion. On a 32-bit build int(length)
 			// for a length near 2^32 is negative, and a negative bound passes
 			// the check below before the slice expression panics — turning a bad
@@ -335,8 +342,8 @@ func (r *reader) tuple(what string) (Tuple, error) {
 				return t, fmt.Errorf("%s column %d claims %d bytes, the whole message is %d",
 					what, i, length, len(r.b))
 			}
-			if err := r.need(int(length), fmt.Sprintf("%s column %d value", what, i)); err != nil {
-				return t, err
+			if r.pos+int(length) > len(r.b) {
+				return t, r.need(int(length), fmt.Sprintf("%s column %d value", what, i))
 			}
 			t.Values = append(t.Values, ColumnValue{Text: string(r.b[r.pos : r.pos+int(length)])})
 			r.pos += int(length)

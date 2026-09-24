@@ -112,35 +112,19 @@ func (p *pruneLog) Prune(_ context.Context, _, _ string, before evidence.Positio
 	return 0, nil
 }
 
-// memoryBounded gives the memory ledger the byte-bounded read the windower
-// needs, with the same rule as ledger.File.SinceBytes: stop before the
-// envelope that would exceed the budget, but always return at least one.
+// memoryBounded is the memory ledger, counting how many transactions any one
+// decode handed out: the bound on what the windower ever holds decoded.
 type memoryBounded struct {
 	*ledger.Memory
-	// peak is the most decoded transactions any one read handed out: the
-	// bound on what the windower ever decodes at once.
 	peak *int
 }
 
-func (m memoryBounded) SinceBytes(ctx context.Context, sourceID, lineage string, after evidence.Position, budget int) ([]evidence.Envelope, error) {
-	all, err := m.Since(ctx, sourceID, lineage, after, 0)
-	if err != nil {
-		return nil, err
-	}
-	var out []evidence.Envelope
-	total := 0
-	for _, e := range all {
-		n := window.Size(e)
-		if len(out) > 0 && total+n > budget {
-			break
-		}
-		out = append(out, e)
-		total += n
-	}
+func (m memoryBounded) Range(ctx context.Context, sourceID, lineage string, after, through evidence.Position) ([]evidence.Envelope, error) {
+	out, err := m.Memory.Range(ctx, sourceID, lineage, after, through)
 	if m.peak != nil && len(out) > *m.peak {
 		*m.peak = len(out)
 	}
-	return out, nil
+	return out, err
 }
 
 type rig struct {

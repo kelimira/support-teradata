@@ -75,6 +75,9 @@ type File struct {
 
 	streams map[streamKey]*fileStream
 
+	// bw buffers Accept's writes; see Accept. Guarded by mu.
+	bw *bufio.Writer
+
 	// sync is what durability actually is here, held as a field so a test can
 	// make it fail. Nothing else could reach the rollback below: an fsync
 	// failure needs a full disk or failing hardware, and coverage showed the
@@ -106,6 +109,9 @@ type fileStream struct {
 type fileEntry struct {
 	ordinal   uint64
 	logicalID string
+	// at is the commit time, unix nanoseconds: what a reader needs to cut
+	// windows without decoding the record. See Meta.
+	at int64
 }
 
 // OpenFile opens or creates a ledger at path, recovering whatever is already
@@ -226,7 +232,7 @@ func (l *File) index(e evidence.Envelope, offset int64, length int) {
 		s = &fileStream{}
 		l.streams[key] = s
 	}
-	s.insert(fileEntry{ordinal: e.Commit.Ordinal, logicalID: id})
+	s.insert(fileEntry{ordinal: e.Commit.Ordinal, logicalID: id, at: e.CommitTime.Time().UnixNano()})
 	if !s.hasAny || s.accepted.Ordinal < e.Commit.Ordinal {
 		s.accepted, s.hasAny = e.Commit, true
 	}
@@ -250,17 +256,16 @@ func (l *File) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
 	if err := e.Validate(); err != nil {
 		return false, fmt.Errorf("%w: %w", ErrInvalidEvidence, err)
 	}
-	canonical, err := evidence.Marshal(e)
-	if err != nil {
-		return false, fmt.Errorf("%w: %w", ErrInvalidEvidence, err)
-	}
-
 	id := e.LogicalID()
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if stored, exists := l.byID[id]; exists {
+		canonical, err := evidence.Marshal(e)
+		if err != nil {
+			return false, fmt.Errorf("%w: %w", ErrInvalidEvidence, err)
+		}
 		have, err := l.readAt(stored)
 		if err != nil {
 			return false, err
@@ -271,15 +276,29 @@ func (l *File) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
 		return false, nil
 	}
 
-	line := append(append([]byte{}, canonical...), '\n')
-	n, err := l.f.WriteAt(line, l.size)
+	// Written change by change, straight to the file: the canonical bytes of
+	// a large transaction are never held as one buffer beside the decoded
+	// transaction they came from (evidence.WriteLine says what that cost).
+	// Nothing is indexed until the write and the sync have both succeeded,
+	// and a failure of either, a marshalling failure part-way included,
+	// truncates the file back to where it was, so a rejected envelope still
+	// leaves nothing behind and the next open does not recover a record this
+	// call reported as not accepted.
+	//
+	// The buffer is the ledger's own, reset per record: one per call cost
+	// 64 KB for every transaction, 80% of what the agent allocated under
+	// steady traffic of small ones.
+	if l.bw == nil {
+		l.bw = bufio.NewWriterSize(nil, 64<<10)
+	}
+	l.bw.Reset(io.NewOffsetWriter(l.f, l.size))
+	length, err := evidence.WriteLine(l.bw, e)
+	if err == nil {
+		err = l.bw.Flush()
+	}
+	l.bw.Reset(nil)
 	if err != nil {
-		// A short or failed write may have left bytes behind. Put the file back
-		// where it was, so the next open does not recover a record this call
-		// reported as not accepted.
-		if n > 0 {
-			_ = l.f.Truncate(l.size)
-		}
+		_ = l.f.Truncate(l.size)
 		return false, fmt.Errorf("writing to ledger %s: %w", l.path, err)
 	}
 	// BEFORE returning, not after. The caller acknowledges a replication
@@ -290,12 +309,17 @@ func (l *File) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
 	}
 	l.syncs++
 
-	l.index(e, l.size, len(line))
-	l.size += int64(len(line))
+	l.index(e, l.size, int(length))
+	l.size += length
 	return true, nil
 }
 
 // readAt returns the canonical bytes of one stored record, without its newline.
+//
+// Every record the index names was either parsed strictly when the file was
+// opened or written by Accept from Marshal, which is why the reads below
+// decode with evidence.UnmarshalCanonical rather than paying for a second
+// strict parse of bytes that already passed one.
 func (l *File) readAt(r record) ([]byte, error) {
 	buf := make([]byte, r.length)
 	if _, err := l.f.ReadAt(buf, r.offset); err != nil {
@@ -321,7 +345,7 @@ func (l *File) Get(ctx context.Context, logicalID string) (evidence.Envelope, bo
 	if err != nil {
 		return evidence.Envelope{}, false, err
 	}
-	env, err := evidence.Unmarshal(buf)
+	env, err := evidence.UnmarshalCanonical(buf)
 	if err != nil {
 		return evidence.Envelope{}, false, fmt.Errorf("ledger %s holds unreadable evidence for %s: %w", l.path, logicalID, err)
 	}
@@ -352,7 +376,7 @@ func (l *File) Since(ctx context.Context, sourceID, lineage string, after eviden
 		if err != nil {
 			return nil, err
 		}
-		env, err := evidence.Unmarshal(buf)
+		env, err := evidence.UnmarshalCanonical(buf)
 		if err != nil {
 			return nil, fmt.Errorf("ledger %s holds unreadable evidence for %s: %w", l.path, s.entries[i].logicalID, err)
 		}

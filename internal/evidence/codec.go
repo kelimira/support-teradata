@@ -19,13 +19,27 @@ import (
 
 // Marshal renders one envelope in canonical form, without a trailing newline.
 func Marshal(e Envelope) ([]byte, error) {
+	line, err := MarshalLine(e)
+	if err != nil {
+		return nil, err
+	}
+	return line[:len(line)-1], nil
+}
+
+// MarshalLine is Marshal with the newline that ends an NDJSON record, in one
+// buffer. A ledger writes exactly this, and appending the newline to
+// Marshal's result copies the whole transaction a second time: on a
+// transaction of a million rows that copy alone is ~100 MB.
+func MarshalLine(e Envelope) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(e); err != nil {
 		return nil, fmt.Errorf("marshal envelope %s: %w", e.LogicalID(), err)
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	// Encode ends every value with exactly one newline; the canonical form is
+	// the bytes before it.
+	return buf.Bytes(), nil
 }
 
 // Unmarshal parses one canonical envelope. It does not validate; callers decide
@@ -48,15 +62,106 @@ func Unmarshal(b []byte) (Envelope, error) {
 	return e, nil
 }
 
+// WriteLine writes what MarshalLine returns, byte for byte, without ever
+// holding more than one change's encoding in memory, and reports how many
+// bytes it wrote.
+//
+// A transaction is one line, and MarshalLine builds that line in a buffer
+// that grows by doubling: for a million-row DELETE, ~100 MB of JSON in a
+// buffer of up to twice that, beside the million decoded changes it was made
+// from. That was the largest thing the agent held while writing a large
+// transaction to its ledger. Written change by change, it holds one.
+//
+// The line is the envelope's encoding with its changes array spliced in
+// element by element. encoding/json encodes a slice element exactly as it
+// encodes the same value alone, so the bytes are the same; the tests hold it
+// to that over the corpus.
+func WriteLine(w io.Writer, e Envelope) (int64, error) {
+	if e.Changes == nil {
+		line, err := MarshalLine(e)
+		if err != nil {
+			return 0, err
+		}
+		n, err := w.Write(line)
+		return int64(n), err
+	}
+	changes := e.Changes
+	e.Changes = nil
+	head, err := MarshalLine(e)
+	if err != nil {
+		return 0, err
+	}
+	// Every string value is escaped, so an unescaped quote before "changes"
+	// can only be the field's own key.
+	const hole = `"changes":null`
+	i := bytes.Index(head, []byte(hole))
+	if i < 0 {
+		return 0, fmt.Errorf("marshal envelope %s: no changes field in its encoding", e.LogicalID())
+	}
+
+	var written int64
+	write := func(b []byte) error {
+		n, err := w.Write(b)
+		written += int64(n)
+		return err
+	}
+	if err := write(head[:i+len(hole)-len("null")]); err != nil {
+		return written, err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	buf.WriteByte('[')
+	for k := range changes {
+		if k > 0 {
+			buf.WriteByte(',')
+		}
+		if err := enc.Encode(changes[k]); err != nil {
+			return written, fmt.Errorf("marshal envelope %s: %w", e.LogicalID(), err)
+		}
+		buf.Truncate(buf.Len() - 1) // Encode's newline
+		if buf.Len() >= 32<<10 {
+			if err := write(buf.Bytes()); err != nil {
+				return written, err
+			}
+			buf.Reset()
+		}
+	}
+	buf.WriteByte(']')
+	if err := write(buf.Bytes()); err != nil {
+		return written, err
+	}
+	return written, write(head[i+len(hole):])
+}
+
+// UnmarshalCanonical parses bytes that are already known to be one canonical
+// envelope: a record a ledger wrote with Marshal, or one it read back through
+// Unmarshal when it opened. It refuses trailing data exactly as Unmarshal
+// does, and differs in one respect only: it does not re-check for unknown
+// fields, because bytes that passed that check once cannot have grown one.
+//
+// It exists for memory. Unmarshal needs a json.Decoder for
+// DisallowUnknownFields, and a Decoder copies its whole input into a buffer
+// of its own, growing it by doubling, before it decodes a byte: measured on a
+// one-million-row transaction, 192 MB held beside the decoded result, which
+// is the difference between a judged window and an out-of-memory kill.
+func UnmarshalCanonical(b []byte) (Envelope, error) {
+	var e Envelope
+	if err := json.Unmarshal(b, &e); err != nil {
+		return Envelope{}, fmt.Errorf("unmarshal envelope: %w", err)
+	}
+	return e, nil
+}
+
 // WriteNDJSON writes envelopes in order, one per line.
 func WriteNDJSON(w io.Writer, envelopes []Envelope) error {
 	bw := bufio.NewWriter(w)
 	for _, e := range envelopes {
-		line, err := Marshal(e)
+		line, err := MarshalLine(e)
 		if err != nil {
 			return err
 		}
-		if _, err := bw.Write(append(line, '\n')); err != nil {
+		if _, err := bw.Write(line); err != nil {
 			return err
 		}
 	}

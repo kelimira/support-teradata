@@ -1,0 +1,290 @@
+// Command elastio-dbmon-agent watches one PostgreSQL database for ever and reports
+// judged windows to a server.
+//
+// THIS IS THE CUSTOMER-SIDE PROCESS. quell-stream is the connector for one
+// capture: it reads until the stream goes quiet, writes a ledger, and exits,
+// and quell judges the ledger afterwards. This runs both, together, without
+// ending: it reads the replication stream into a local ledger, cuts the
+// ledger into windows on commit time, judges each window where it stands,
+// and pushes ONLY the judged window, its findings, coverage gaps and slot
+// observations to a server over HTTPS with a bearer token. No row content
+// and no keys leave the host; the ledger itself holds only minimised
+// evidence. The wire contract is api/agent/openapi.yaml and it is fixed.
+//
+// # What it is not
+//
+// It is not a second copy of the detectors: the rules, features and window
+// policy are the same packages quell and the corpus gate use. It is not a
+// platform component: it knows a base URL and a token, and any product that
+// answers the contract is a server it can report to. It has no AWS code.
+//
+// # The acknowledgement rule
+//
+// quell-stream acknowledges the slot once its own ledger is durable. This
+// acknowledges only up to positions the SERVER has accepted a window for.
+// The ledger here is a working file on a customer host; the record is the
+// server's, and write-ahead log is released only for evidence the record
+// holds a verdict on. On a quiet database the slot still advances: a
+// keepalive is confirmed when nothing is in flight and nothing in the ledger
+// is unaccepted, so an idle server does not retain log on the agent's
+// account.
+//
+// # It never creates or drops a slot
+//
+// A slot is what holds write-ahead log on the server, so creating one is an
+// operational act with a disk-space consequence and dropping one destroys the
+// client's place in the stream. Both belong to whoever runs the database.
+//
+// # Configuration
+//
+// Everything comes from the environment, so a container needs no file:
+//
+//	ELASTIO_DBMON_SERVER_URL    base URL the contract's paths are appended to (required)
+//	ELASTIO_DBMON_API_KEY       bearer token (required; never logged)
+//	ELASTIO_DBMON_DATABASE_URL  postgres:// URL (required); replication=database
+//	                            is added for the stream, sslmode=verify-full
+//	                            when unset
+//	ELASTIO_DBMON_SLOT          an existing pgoutput slot (required)
+//	ELASTIO_DBMON_PUBLICATION   the publication whose tables are streamed (required)
+//	ELASTIO_DBMON_AGENT_NAME    what the UI shows; default: the database host
+//	ELASTIO_DBMON_LEDGER_PATH   default /var/lib/elastio-dbmon/ledger
+//	ELASTIO_DBMON_HASH_SECRET   key for minimising evidence, at least 32 bytes;
+//	                            when unset one is generated and kept beside the
+//	                            ledger
+//	ELASTIO_DBMON_LOG_FORMAT    json (default) or text
+//
+// Every variable before ELASTIO_DBMON_LOG_FORMAT is also read under its old
+// name, QUELL_ in place of ELASTIO_DBMON_, so an agent deployed before 0.1.5
+// keeps working when only its image changes. The new name wins when both are
+// set.
+//
+// GOMEMLIMIT, when set, is honoured as the Go runtime documents. When it is
+// not, the agent sets a soft memory limit of 80% of its cgroup's memory limit,
+// if it has one, so the collector works harder near the limit instead of
+// letting garbage take the task past it.
+//
+// Logs are one JSON object per line on stderr, so CloudWatch Logs Insights
+// discovers msg, level, agent and version as fields without a parse step.
+//
+// Exit status: 0 on SIGINT or SIGTERM, 2 for configuration that cannot be
+// used, 1 for a failure the agent cannot retry (a protocol it does not speak,
+// a database name another server already owns, a ledger it cannot open).
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"syscall"
+
+	"github.com/elastio/database-monitoring-agent/internal/agent"
+)
+
+// name is what the logs call this process.
+const name = "elastio-dbmon-agent"
+
+// version is what the X-Quell-Agent header carries. Set at build time with
+// -ldflags "-X main.version=...".
+var version = "dev"
+
+// Where the ledger lives when nothing says. legacyLedgerDir is where agents
+// before 0.1.5 kept it; see defaultLedgerPath.
+const (
+	ledgerDir       = "/var/lib/elastio-dbmon"
+	legacyLedgerDir = "/var/lib/quell"
+)
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	get := os.Getenv
+	logger := newLogger(os.Stderr, get)
+
+	env := &environment{get: get}
+	cfg, err := configFromEnv(env, statPath)
+	if err != nil {
+		logger.Error(err.Error())
+		return 2
+	}
+	limit, limitFrom := applyMemoryLimit(get, readFile)
+	logger.Info("starting", "gomaxprocs", runtime.GOMAXPROCS(0), "memory_limit_bytes", limit,
+		"memory_limit_from", limitFrom, "ledger", cfg.LedgerPath)
+	if legacy := env.legacyUsed(); len(legacy) > 0 {
+		logger.Warn("configured by the old QUELL_* variable names; rename them to ELASTIO_DBMON_*, which win when both are set",
+			"legacy", strings.Join(legacy, ","))
+	}
+
+	cfg.Log = slog.NewLogLogger(logger.Handler(), slog.LevelInfo)
+	cfg.AgentVersion = version
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := agent.Run(ctx, cfg); err != nil {
+		logger.Error(err.Error())
+		return 1
+	}
+	logger.Info("stopped")
+	return 0
+}
+
+// newLogger writes one JSON object per line, or logfmt when
+// ELASTIO_DBMON_LOG_FORMAT is text. Every line carries the agent's name and
+// version, so a log group holding several agents can be filtered by either.
+func newLogger(w io.Writer, get func(string) string) *slog.Logger {
+	var h slog.Handler
+	if strings.EqualFold(get("ELASTIO_DBMON_LOG_FORMAT"), "text") {
+		h = slog.NewTextHandler(w, nil)
+	} else {
+		h = slog.NewJSONHandler(w, nil)
+	}
+	return slog.New(h).With("agent", name, "version", version)
+}
+
+// environment reads a variable under its name and, failing that, under the
+// name it had before 0.1.5, remembering which old names it had to use.
+type environment struct {
+	get    func(string) string
+	legacy []string
+}
+
+const (
+	prefix       = "ELASTIO_DBMON_"
+	legacyPrefix = "QUELL_"
+)
+
+func (e *environment) lookup(suffix string) string {
+	if v := e.get(prefix + suffix); v != "" {
+		return v
+	}
+	v := e.get(legacyPrefix + suffix)
+	if v != "" {
+		e.legacy = append(e.legacy, legacyPrefix+suffix)
+	}
+	return v
+}
+
+func (e *environment) legacyUsed() []string { return e.legacy }
+
+// configFromEnv reads the environment. It is a function of a lookup so the
+// refusals can be tested without touching the process environment.
+func configFromEnv(env *environment, exists func(string) bool) (agent.Config, error) {
+	cfg := agent.Config{
+		ServerURL:   env.lookup("SERVER_URL"),
+		APIKey:      env.lookup("API_KEY"),
+		DatabaseURL: env.lookup("DATABASE_URL"),
+		Slot:        env.lookup("SLOT"),
+		Publication: env.lookup("PUBLICATION"),
+		AgentName:   env.lookup("AGENT_NAME"),
+		LedgerPath:  env.lookup("LEDGER_PATH"),
+	}
+	if cfg.LedgerPath == "" {
+		cfg.LedgerPath = defaultLedgerPath(exists)
+	}
+	if s := env.lookup("HASH_SECRET"); s != "" {
+		if len(s) < 32 {
+			return cfg, errors.New(prefix + "HASH_SECRET must be at least 32 bytes; a short one makes hashed keys recoverable by enumeration")
+		}
+		cfg.HashSecret = []byte(s)
+	}
+	var missing []string
+	for _, v := range []struct{ name, value string }{
+		{"SERVER_URL", cfg.ServerURL},
+		{"API_KEY", cfg.APIKey},
+		{"DATABASE_URL", cfg.DatabaseURL},
+		{"SLOT", cfg.Slot},
+		{"PUBLICATION", cfg.Publication},
+	} {
+		if v.value == "" {
+			missing = append(missing, prefix+v.name)
+		}
+	}
+	if len(missing) > 0 {
+		return cfg, fmt.Errorf("not set: %s", strings.Join(missing, ", "))
+	}
+	return cfg, nil
+}
+
+// defaultLedgerPath is /var/lib/elastio-dbmon/ledger, unless this is an agent
+// from before 0.1.5 whose storage is mounted at the old place. Losing the
+// ledger costs a redelivery, and losing the generated hash key beside it
+// costs every finding under review its explanation, so an upgrade that
+// changes only the image must keep finding both. The image no longer creates
+// /var/lib/quell, so a directory there is a mount somebody configured.
+func defaultLedgerPath(exists func(string) bool) string {
+	switch {
+	case exists(ledgerDir + "/ledger"):
+		return ledgerDir + "/ledger"
+	case exists(legacyLedgerDir):
+		return legacyLedgerDir + "/ledger"
+	}
+	return ledgerDir + "/ledger"
+}
+
+func statPath(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func readFile(path string) ([]byte, error) { return os.ReadFile(path) }
+
+// memoryLimitShare is the part of the container's memory the Go heap may
+// plan to use. The rest is stacks, the runtime's own structures, and the
+// kernel's page cache of the ledger, which the cgroup charges too.
+const memoryLimitShare = 80
+
+// applyMemoryLimit sets the runtime's soft memory limit from the cgroup when
+// GOMEMLIMIT does not already set one, and reports the limit in force and
+// where it came from.
+//
+// Go does not do this by itself, as it does GOMAXPROCS from the CPU quota
+// since 1.25. Without it the collector paces on GOGC alone, and a heap whose
+// live size is half the container's memory is allowed to double before it is
+// collected: that is the arithmetic of an out-of-memory kill on a large
+// transaction, not a leak.
+func applyMemoryLimit(get func(string) string, read func(string) ([]byte, error)) (int64, string) {
+	if get("GOMEMLIMIT") != "" {
+		return debug.SetMemoryLimit(-1), "GOMEMLIMIT"
+	}
+	limit, ok := cgroupMemoryLimit(read)
+	if !ok {
+		return debug.SetMemoryLimit(-1), "none"
+	}
+	soft := limit / 100 * memoryLimitShare
+	debug.SetMemoryLimit(soft)
+	return soft, "cgroup"
+}
+
+// cgroupMemoryLimit reads the container's memory limit, cgroup v2 first and
+// v1 second. ok is false when there is none, or none that means anything.
+func cgroupMemoryLimit(read func(string) ([]byte, error)) (int64, bool) {
+	for _, path := range []string{
+		"/sys/fs/cgroup/memory.max",                   // v2
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes", // v1
+	} {
+		b, err := read(path)
+		if err != nil {
+			continue
+		}
+		s := strings.TrimSpace(string(b))
+		if s == "max" {
+			return 0, false
+		}
+		var n int64
+		if _, err := fmt.Sscan(s, &n); err != nil || n <= 0 || n >= 1<<60 {
+			// v1 reports "no limit" as a number near 2^63.
+			return 0, false
+		}
+		return n, true
+	}
+	return 0, false
+}

@@ -5,6 +5,13 @@
 // the previous process stopped and judges the same runs. That is also why it
 // reads the ledger and is not handed transactions as they arrive: a
 // transaction is only ever judged after it is durable.
+//
+// While a window is open it holds only what the ledger's index says of each
+// transaction: when it committed and what it weighs, which is all deciding
+// where a window closes needs. The window is decoded when it closes, judged,
+// and let go. A window open for fifteen minutes under steady traffic is
+// otherwise fifteen minutes of every transaction held decoded, which measured
+// 200 MB of a 512 MB agent at 200 transactions a second.
 package windower
 
 import (
@@ -21,12 +28,14 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/window"
 )
 
-// BoundedLedger is a ledger that can be read by size. *ledger.File satisfies
-// it. The window is held decoded, and decoding is what costs memory, so what
-// is read must be bounded before it is decoded; see ledger.File.SinceBytes.
+// BoundedLedger is a ledger that can describe its records without decoding
+// them, and decode a range of them. *ledger.File satisfies it. The window is
+// judged decoded, and decoding is what costs memory, so what is decoded is
+// decided from Meta first; see ledger.File.Meta.
 type BoundedLedger interface {
 	ledger.Ledger
-	SinceBytes(ctx context.Context, sourceID, lineage string, after evidence.Position, budget int) ([]evidence.Envelope, error)
+	Meta(ctx context.Context, sourceID, lineage string, after evidence.Position, limit int) ([]ledger.Meta, error)
+	Range(ctx context.Context, sourceID, lineage string, after, through evidence.Position) ([]evidence.Envelope, error)
 }
 
 // Pruner removes judged evidence strictly before a position. *ledger.File
@@ -95,12 +104,18 @@ type Windower struct {
 	// the sample predates it. Nil means time.Now.
 	Now func() time.Time
 
-	open       []evidence.Envelope
+	// Log is told what the windower chose not to do and why. Nil is allowed.
+	Log func(format string, args ...any)
+
+	open       []ledger.Meta     // the open window, as the index describes it
 	openBytes  int               // canonical bytes of open, for the size budget
 	openedAt   evidence.Position // exclusive start of the open window
 	before     map[string]int
 	beforeID   string
 	positioned bool
+	// tooBig names the findings review has already said it cannot afford,
+	// so each is logged once rather than on every close for an hour.
+	tooBig map[string]bool
 }
 
 // Tick reads what is newly durable and closes every window that is due.
@@ -120,8 +135,8 @@ func (w *Windower) Tick(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	first := w.open[0].CommitTime.Time()
-	last := w.open[len(w.open)-1].CommitTime.Time()
+	first := w.open[0].CommitTime
+	last := w.open[len(w.open)-1].CommitTime
 	if reason, closes := w.Policy.ClosesAt(first, last, last.Add(quiet)); closes {
 		return w.close(ctx, len(w.open), reason)
 	}
@@ -140,41 +155,39 @@ func (w *Windower) position(ctx context.Context) error {
 	return nil
 }
 
+// metaBatch is how many index entries one read describes. An entry is a few
+// dozen bytes, so this bounds a read after a long outage, not a window.
+const metaBatch = 10_000
+
 // read pulls newly accepted transactions into the open window, closing the
 // window each time the next transaction does not belong in it.
 func (w *Windower) read(ctx context.Context) error {
 	for {
 		after := w.openedAt
 		if n := len(w.open); n > 0 {
-			after = w.open[n-1].Commit
+			after = evidence.Position{Ordinal: w.open[n-1].Ordinal}
 		}
-		// Read at most a budget's worth past what is already open, so the
-		// decoded set never exceeds one budget plus one transaction.
-		room := w.Policy.MaxBytes - w.openBytes
-		if room < 1 {
-			room = 1
-		}
-		batch, err := w.Ledger.SinceBytes(ctx, w.SourceID, w.Lineage, after, room)
+		batch, err := w.Ledger.Meta(ctx, w.SourceID, w.Lineage, after, metaBatch)
 		if err != nil {
 			return fmt.Errorf("read ledger: %w", err)
 		}
-		for _, e := range batch {
+		for _, m := range batch {
 			if n := len(w.open); n > 0 {
-				first := w.open[0].CommitTime.Time()
-				last := w.open[n-1].CommitTime.Time()
-				if reason, closes := w.Policy.Closes(first, last, e.CommitTime.Time(), n, w.openBytes); closes {
+				first := w.open[0].CommitTime
+				last := w.open[n-1].CommitTime
+				if reason, closes := w.Policy.Closes(first, last, m.CommitTime, n, w.openBytes); closes {
 					if err = w.close(ctx, n, reason); err != nil {
 						return err
 					}
 				}
 			}
 			if len(w.open) == 0 {
-				w.before, w.beforeID = w.baseline(ctx, e.CommitTime.Time())
+				w.before, w.beforeID = w.baseline(ctx, m.CommitTime)
 			}
-			w.open = append(w.open, e)
-			w.openBytes += window.Size(e)
+			w.open = append(w.open, m)
+			w.openBytes += m.Size
 		}
-		if len(batch) == 0 {
+		if len(batch) < metaBatch {
 			return nil
 		}
 	}
@@ -223,28 +236,35 @@ func (w *Windower) now() time.Time {
 // close judges the first n transactions of the open window and saves the
 // result. Only once the server has accepted it does anything move: the open
 // window shrinks, the acknowledgement floor rises, and review and pruning run.
+//
+// The window is decoded here and nowhere else, at most one byte budget of it
+// plus a single transaction larger than the budget, and it is let go before
+// review decodes anything.
 func (w *Windower) close(ctx context.Context, n int, reason string) error {
-	closing := w.open[:n]
 	cfg, err := w.Store.RulesConfig(ctx)
+	if err != nil {
+		return err
+	}
+	closing, err := w.decode(ctx, w.open[:n])
 	if err != nil {
 		return err
 	}
 	after, afterID := w.sample(ctx)
 
+	bytes := 0
+	for _, m := range w.open[:n] {
+		bytes += m.Size
+	}
 	judged := judge.Window{
 		SourceID: w.SourceID, Envelopes: closing,
 		SizesBefore: w.before, SizesAfter: after,
 		ClosedBy: reason, Config: cfg,
 	}
-	last := closing[n-1]
-	bytes := 0
-	for _, e := range closing {
-		bytes += window.Size(e)
-	}
+	to, lastAt := closing[n-1].Commit, closing[n-1].CommitTime.Time()
 	err = w.Store.SaveWindow(ctx, protocol.JudgedWindow{
 		Lineage: w.Lineage,
-		From:    w.openedAt, To: last.Commit,
-		FirstCommitAt: closing[0].CommitTime.Time(), LastCommitAt: last.CommitTime.Time(),
+		From:    w.openedAt, To: to,
+		FirstCommitAt: closing[0].CommitTime.Time(), LastCommitAt: lastAt,
 		Transactions: n, Bytes: bytes, ClosedBy: reason,
 		SnapshotBefore: w.beforeID, SnapshotAfter: afterID,
 		Relations: Relations(closing, w.before),
@@ -253,22 +273,44 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 	if err != nil {
 		return err
 	}
+	closing, judged = nil, judge.Window{}
 
-	w.openedAt = last.Commit
-	w.open = append([]evidence.Envelope(nil), w.open[n:]...)
-	w.openBytes = 0
-	for _, e := range w.open {
-		w.openBytes += window.Size(e)
-	}
+	w.openedAt = to
+	w.open = append([]ledger.Meta(nil), w.open[n:]...)
+	w.openBytes -= bytes
 	w.before, w.beforeID = nil, ""
 	if w.Accepted != nil {
-		w.Accepted(last.Commit)
+		w.Accepted(to)
 	}
 
-	if err = w.review(ctx, cfg, last); err != nil {
+	if err = w.review(ctx, cfg, to, lastAt); err != nil {
 		return err
 	}
-	return w.prune(ctx, last)
+	return w.prune(ctx, to, lastAt)
+}
+
+// decode reads the transactions the open window describes. The ledger is
+// asked for its range and the result is matched to the window entry by entry,
+// so a record that arrived below the window's end after it was described,
+// which the window never contained, is not judged with it.
+func (w *Windower) decode(ctx context.Context, window []ledger.Meta) ([]evidence.Envelope, error) {
+	got, err := w.Ledger.Range(ctx, w.SourceID, w.Lineage, w.openedAt, evidence.Position{Ordinal: window[len(window)-1].Ordinal})
+	if err != nil {
+		return nil, fmt.Errorf("read ledger: %w", err)
+	}
+	out := got[:0]
+	i := 0
+	for _, e := range got {
+		if i < len(window) && e.Commit.Ordinal == window[i].Ordinal {
+			out = append(out, e)
+			i++
+		}
+	}
+	clear(got[len(out):])
+	if len(out) != len(window) {
+		return nil, fmt.Errorf("read ledger: the window holds %d transactions and the ledger returned %d of them", len(window), len(out))
+	}
+	return out, nil
 }
 
 // Relations counts what a window saw of each relation, in name order so the
@@ -313,20 +355,34 @@ func Relations(envelopes []evidence.Envelope, before map[string]int) []protocol.
 
 // review asks, of every standing finding still inside its review period,
 // whether what has happened since accounts for it.
-func (w *Windower) review(ctx context.Context, cfg rules.Config, now evidence.Envelope) error {
-	standing, err := w.standing(ctx, now)
+//
+// What review reads is bounded by the same byte budget as a window, and the
+// judged window is let go before it reads. Review re-reads a finding's whole
+// window and everything since, decoded, and on a large deletion that is the
+// largest thing the agent ever holds: measured on a one-million-row DELETE
+// followed by a 500,000-row reload, review alone decoded 750 MB, beside the
+// window it had just judged. A finding whose evidence is over the budget is
+// left standing and said so once. Leaving it standing is the direction this
+// is allowed to be wrong in: review only ever removes findings, and a human
+// can still resolve one.
+func (w *Windower) review(ctx context.Context, cfg rules.Config, now evidence.Position, nowAt time.Time) error {
+	standing, err := w.standing(ctx, nowAt)
 	if err != nil {
 		return err
 	}
 	for _, f := range standing {
-		if f.To.Ordinal >= now.Commit.Ordinal {
+		if f.To.Ordinal >= now.Ordinal {
 			continue
 		}
-		run, readErr := w.Ledger.Since(ctx, w.SourceID, w.Lineage, f.From, 0)
+		run, ok, readErr := w.readForReview(ctx, f, now)
 		if readErr != nil {
 			return fmt.Errorf("read ledger for review: %w", readErr)
 		}
+		if !ok {
+			continue
+		}
 		original, later, whole := splitForReview(run, f, now)
+		run = nil
 		if !whole {
 			// The ledger no longer holds the finding's own evidence: the task
 			// was replaced and its ledger lost, or it was pruned. Judging only
@@ -349,16 +405,53 @@ func (w *Windower) review(ctx context.Context, cfg rules.Config, now evidence.En
 	return nil
 }
 
+// readForReview reads a finding's window and what followed it, up to now. ok
+// is false when that is more than the budget allows; see review.
+func (w *Windower) readForReview(ctx context.Context, f protocol.UnderReview, now evidence.Position) ([]evidence.Envelope, bool, error) {
+	if w.Policy.MaxBytes > 0 {
+		metas, err := w.Ledger.Meta(ctx, w.SourceID, w.Lineage, f.From, 0)
+		if err != nil {
+			return nil, false, err
+		}
+		need := 0
+		for _, m := range metas {
+			if m.Ordinal > now.Ordinal {
+				break
+			}
+			need += m.Size
+		}
+		if need > w.Policy.MaxBytes {
+			if !w.tooBig[f.DetectionID] {
+				if w.tooBig == nil || len(w.tooBig) > 1000 {
+					w.tooBig = map[string]bool{}
+				}
+				w.tooBig[f.DetectionID] = true
+				w.logf("finding %s is left standing without review: its evidence and what followed are %d bytes, over the %d the agent may decode at once; it can still be resolved by hand",
+					f.DetectionID, need, w.Policy.MaxBytes)
+			}
+			return nil, false, nil
+		}
+	}
+	run, err := w.Ledger.Range(ctx, w.SourceID, w.Lineage, f.From, now)
+	return run, err == nil, err
+}
+
+func (w *Windower) logf(format string, args ...any) {
+	if w.Log != nil {
+		w.Log(format, args...)
+	}
+}
+
 // splitForReview divides what the ledger holds after a finding's start into
 // the finding's own window and what followed it, up to now. whole is false
 // when the ledger holds none of the finding's own window, which review must
 // never mistake for a window with nothing in it.
-func splitForReview(run []evidence.Envelope, f protocol.UnderReview, now evidence.Envelope) (original, later []evidence.Envelope, whole bool) {
+func splitForReview(run []evidence.Envelope, f protocol.UnderReview, now evidence.Position) (original, later []evidence.Envelope, whole bool) {
 	for _, e := range run {
 		switch {
 		case e.Commit.Ordinal <= f.To.Ordinal:
 			original = append(original, e)
-		case e.Commit.Ordinal <= now.Commit.Ordinal:
+		case e.Commit.Ordinal <= now.Ordinal:
 			later = append(later, e)
 		}
 	}
@@ -370,8 +463,8 @@ func splitForReview(run []evidence.Envelope, f protocol.UnderReview, now evidenc
 
 // standing is the findings under review on this lineage, in the order the
 // server lists them.
-func (w *Windower) standing(ctx context.Context, now evidence.Envelope) ([]protocol.UnderReview, error) {
-	since := now.CommitTime.Time().Add(-w.Policy.Review)
+func (w *Windower) standing(ctx context.Context, now time.Time) ([]protocol.UnderReview, error) {
+	since := now.Add(-w.Policy.Review)
 	all, err := w.Store.FindingsUnderReview(ctx, since)
 	if err != nil {
 		return nil, err
@@ -389,12 +482,12 @@ func (w *Windower) standing(ctx context.Context, now evidence.Envelope) ([]proto
 // what a standing finding under review still needs in order to be explained.
 // The floor is derived from the review list rather than asked for: the
 // protocol has no separate call, and the list is already in hand.
-func (w *Windower) prune(ctx context.Context, now evidence.Envelope) error {
+func (w *Windower) prune(ctx context.Context, now evidence.Position, nowAt time.Time) error {
 	if w.Pruner == nil {
 		return nil
 	}
-	before := now.Commit
-	standing, err := w.standing(ctx, now)
+	before := now
+	standing, err := w.standing(ctx, nowAt)
 	if err != nil {
 		return err
 	}

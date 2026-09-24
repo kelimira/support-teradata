@@ -207,7 +207,7 @@ func (r *runtime) run(parent context.Context, secret []byte) error {
 		SourceID: r.sourceID, Lineage: r.lineage,
 		Ledger: r.led, Pruner: r.led, Store: r.client, Policy: r.cfg.Policy,
 		Sizes: r.sizes, Baseline: r.baselines.before, Quiet: r.quiet,
-		Accepted: r.raiseFloor,
+		Accepted: r.raiseFloor, Log: r.log.Printf,
 	}
 
 	var jobs sync.WaitGroup
@@ -361,6 +361,12 @@ func (r *runtime) supervise(ctx context.Context, m *minimize.Minimizer) error {
 		}
 		clamp := &ackClamp{Replication: conn, rt: r}
 		r.setLive(clamp)
+		if t, ok := conn.(changeTransformer); ok {
+			// Minimised as each change is decoded, so an open transaction
+			// is never held with its row contents.
+			t.TransformChanges(m.Change)
+			return &minimizing{Replication: clamp, minimizer: m, atSource: true}, nil
+		}
 		return &minimizing{Replication: clamp, minimizer: m}, nil
 	}, noting{Ledger: r.led, rt: r}, supervisor.Options{
 		Observe: func(e supervisor.Event) {
@@ -777,12 +783,28 @@ func (a *ackClamp) reack(ctx context.Context) error {
 
 // minimizing strips row contents from every transaction before the pipeline
 // sees it, so nothing un-minimised can reach the ledger by any path.
+//
+// A source that can minimise each change as it decodes it (the live
+// pgoutput source) is told to, and atSource says it was: its transactions
+// arrive minimised and pass straight through. Any other source's are
+// minimised here, whole, at commit. The result is the same envelope either
+// way; minimize.Minimizer.Change says why.
 type minimizing struct {
 	Replication
 	minimizer *minimize.Minimizer
+	atSource  bool
+}
+
+// changeTransformer is a source that can apply a function to each change as
+// it decodes it. *pgoutput.Source is one.
+type changeTransformer interface {
+	TransformChanges(func(evidence.Change) evidence.Change)
 }
 
 func (m *minimizing) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-chan error) {
+	if m.atSource {
+		return m.Replication.Envelopes(ctx)
+	}
 	in, errs := m.Replication.Envelopes(ctx)
 	out := make(chan evidence.Envelope)
 	go func() {
@@ -885,6 +907,6 @@ func hashSecret(given []byte, ledgerPath string, log *log.Logger) ([]byte, error
 	if err := os.WriteFile(path, key, 0o600); err != nil {
 		return nil, fmt.Errorf("keeping the hashing key beside the ledger: %w", err)
 	}
-	log.Printf("no QUELL_HASH_SECRET; generated one at %s. Keep it with the ledger: evidence hashed under a different key cannot be compared with what the ledger holds", path)
+	log.Printf("no ELASTIO_DBMON_HASH_SECRET; generated one at %s. Keep it with the ledger: evidence hashed under a different key cannot be compared with what the ledger holds", path)
 	return key, nil
 }
