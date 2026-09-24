@@ -486,9 +486,23 @@ Envelope
     key                           replica identity or primary key
     old / new                     per operation and replica identity
     warnings[]
+  counts_only?                    set, with changes empty, when the transaction
+                                  was too large to hold (the agent only)
+    reason, changes, value_bytes, held_bytes, budget_bytes, memory_limit_bytes
+    relations[] { schema, table, relation_oid, inserted, updated, deleted,
+                  truncated, value_bytes }
   warnings[]                      unchanged TOAST, unsupported type, truncated
   actor { username, client_addr, application }   all nullable, never defaulted
 ```
+
+**`counts_only` is a transaction recorded as counts.** The agent holds a
+transaction whole until COMMIT, and past a memory budget it keeps only how
+many rows each relation had inserted, updated and deleted, and how many
+truncates. It is validated like changes are: every count names its relation,
+none is negative, and they add up to `changes`. Only the agent writes one;
+`quell-stream` sets no budget, and `quell-publish` refuses one, because the
+bus carries a row per event and a counted transaction has none to send.
+[`agent.md`](agent.md) says why it exists and what it costs.
 
 **Position is engine-neutral by construction.** `raw` is the engine's own
 rendering, kept for operators and for handing back to the engine — a PostgreSQL
@@ -666,6 +680,13 @@ carrying different evidence are refused, by comparing canonical bytes on the
 duplicate path. Redelivery reports itself through the returned flag; treating a
 conflict the same way is how a genuine identity collision hides, because the
 second transaction disappears and the ledger reports a healthy duplicate.
+
+One exception, and it is narrow: when either record is `counts_only`, the two
+are the same transaction at two resolutions if its identity, ref, positions
+and commit time agree, and the ledger keeps the record it has. A counted
+transaction is redelivered whole after the task is given more memory, and
+refused as conflicting, the agent the customer resized would stop at it. The
+stored header is read from a bounded prefix, never the whole record.
 
 `Accepted` is the load-bearing method. **A source may acknowledge up to that
 position and never past it.** The prototype advanced its replication position on

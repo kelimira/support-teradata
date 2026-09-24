@@ -134,13 +134,18 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
 		s.windows = append(s.windows, win)
 		var findings []string
+		var oversized *rules.Oversized
 		for _, f := range win.Findings {
-			findings = append(findings, string(f.Detector)+"/"+string(f.Verdict))
+			findings = append(findings, string(f.Detector)+"/"+string(f.Verdict)+"/"+string(f.Severity))
+			if f.Oversized != nil {
+				oversized = f.Oversized
+			}
 		}
 		_ = s.out.Encode(map[string]any{
 			"event": "window", "received_at": now, "to": win.To.Raw, "transactions": win.Transactions,
 			"bytes": win.Bytes, "closed_by": win.ClosedBy, "last_commit_at": win.LastCommitAt,
 			"seconds_after_last_commit": now.Sub(win.LastCommitAt).Seconds(), "findings": findings,
+			"relations": win.Relations, "oversized": oversized,
 		})
 		reply(protocol.WindowSaved{Accepted: true, WindowID: fmt.Sprintf("win-%d", len(s.windows))})
 	case r.Method == http.MethodGet && rest == "/review":

@@ -59,9 +59,18 @@
 // set.
 //
 // GOMEMLIMIT, when set, is honoured as the Go runtime documents. When it is
-// not, the agent sets a soft memory limit of 80% of its cgroup's memory limit,
-// if it has one, so the collector works harder near the limit instead of
-// letting garbage take the task past it.
+// not, the agent sets a soft memory limit of 80% of its memory limit, so the
+// collector works harder near the limit instead of letting garbage take the
+// task past it. The limit is the container's cgroup's, else the nearest
+// cgroup above it, else the ECS task metadata's (a Fargate task's limit is
+// on the task, where the container's own cgroup reads "max"); internal/limits
+// says why each. GOMAXPROCS, when not set, follows the metadata's CPU where
+// the Go runtime could not see a quota. The first log line says which source
+// each came from.
+//
+// One open transaction may hold 30% of the Go memory limit before it is
+// counted rather than held (internal/sizing), and with no limit found at all
+// the budget is that of the smallest task, 512 MiB.
 //
 // Logs are one JSON object per line on stderr, so CloudWatch Logs Insights
 // discovers msg, level, agent and version as fields without a parse step.
@@ -83,8 +92,11 @@ import (
 	"runtime/debug"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/agent"
+	"github.com/elastio/database-monitoring-agent/internal/limits"
+	"github.com/elastio/database-monitoring-agent/internal/sizing"
 )
 
 // name is what the logs call this process.
@@ -115,15 +127,25 @@ func run() int {
 		logger.Error(err.Error())
 		return 2
 	}
-	limit, limitFrom := applyMemoryLimit(get, readFile)
-	logger.Info("starting", "gomaxprocs", runtime.GOMAXPROCS(0), "memory_limit_bytes", limit,
-		"memory_limit_from", limitFrom, "ledger", cfg.LedgerPath)
+	found := detectLimits(get)
+	soft, softFrom := applyMemoryLimit(get, found)
+	procs, procsFrom := applyCPULimit(get, found)
+	logger.Info("starting",
+		"gomaxprocs", procs, "gomaxprocs_from", procsFrom, "num_cpu", runtime.NumCPU(),
+		"task_cpu_millis", found.CPUMillis, "task_cpu_from", found.CPUFrom,
+		"memory_limit_bytes", found.MemoryBytes, "memory_limit_from", found.MemoryFrom,
+		"go_memory_limit_bytes", soft, "go_memory_limit_from", softFrom,
+		"ledger", cfg.LedgerPath)
 	if legacy := env.legacyUsed(); len(legacy) > 0 {
 		logger.Warn("configured by the old QUELL_* variable names; rename them to ELASTIO_DBMON_*, which win when both are set",
 			"legacy", strings.Join(legacy, ","))
 	}
 
 	cfg.Log = slog.NewLogLogger(logger.Handler(), slog.LevelInfo)
+	cfg.Resources = agent.Resources{MemoryLimitBytes: found.MemoryBytes, CPUMillis: found.CPUMillis, PeakRSS: peakRSS}
+	if softFrom != limits.FromNone {
+		cfg.Resources.GoMemoryLimitBytes = soft
+	}
 	cfg.AgentVersion = version
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -237,54 +259,60 @@ func statPath(path string) bool {
 
 func readFile(path string) ([]byte, error) { return os.ReadFile(path) }
 
-// memoryLimitShare is the part of the container's memory the Go heap may
-// plan to use. The rest is stacks, the runtime's own structures, and the
-// kernel's page cache of the ledger, which the cgroup charges too.
-const memoryLimitShare = 80
+func peakRSS() (int64, bool) { return limits.PeakRSS(readFile) }
 
-// applyMemoryLimit sets the runtime's soft memory limit from the cgroup when
-// GOMEMLIMIT does not already set one, and reports the limit in force and
-// where it came from.
+// applyMemoryLimit sets the runtime's soft memory limit when GOMEMLIMIT does
+// not already set one, to sizing.GoLimitPercent of the memory limit found,
+// and reports the soft limit in force and where it came from.
 //
 // Go does not do this by itself, as it does GOMAXPROCS from the CPU quota
 // since 1.25. Without it the collector paces on GOGC alone, and a heap whose
 // live size is half the container's memory is allowed to double before it is
 // collected: that is the arithmetic of an out-of-memory kill on a large
 // transaction, not a leak.
-func applyMemoryLimit(get func(string) string, read func(string) ([]byte, error)) (int64, string) {
+func applyMemoryLimit(get func(string) string, found limits.Limits) (int64, string) {
 	if get("GOMEMLIMIT") != "" {
 		return debug.SetMemoryLimit(-1), "GOMEMLIMIT"
 	}
-	limit, ok := cgroupMemoryLimit(read)
-	if !ok {
-		return debug.SetMemoryLimit(-1), "none"
+	if found.MemoryBytes <= 0 {
+		return debug.SetMemoryLimit(-1), limits.FromNone
 	}
-	soft := limit / 100 * memoryLimitShare
+	soft := sizing.GoLimit(found.MemoryBytes)
 	debug.SetMemoryLimit(soft)
-	return soft, "cgroup"
+	return soft, found.MemoryFrom
 }
 
-// cgroupMemoryLimit reads the container's memory limit, cgroup v2 first and
-// v1 second. ok is false when there is none, or none that means anything.
-func cgroupMemoryLimit(read func(string) ([]byte, error)) (int64, bool) {
-	for _, path := range []string{
-		"/sys/fs/cgroup/memory.max",                   // v2
-		"/sys/fs/cgroup/memory/memory.limit_in_bytes", // v1
-	} {
-		b, err := read(path)
-		if err != nil {
-			continue
+// applyCPULimit sets GOMAXPROCS from a CPU limit the Go runtime cannot see,
+// and reports what it is and why.
+//
+// Go reads the CPU quota from the cgroup, its own and the ones above it as
+// far as they are visible, so a limit found there is one Go has already
+// applied, rounded up to at least two, and it is left alone. A Fargate
+// task's quota is on the task, outside the container's view, so Go sees none
+// and runs one P per CPU of the host: two at 0.25 vCPU, which is what the
+// UAT log shows. A limit found only in the task metadata is applied here,
+// as whole CPUs rounded up, at least one.
+func applyCPULimit(get func(string) string, found limits.Limits) (int, string) {
+	switch {
+	case get("GOMAXPROCS") != "":
+		return runtime.GOMAXPROCS(0), "GOMAXPROCS"
+	case found.CPUFrom == limits.FromECSMetadata:
+		n := limits.Procs(found.CPUMillis)
+		if n < runtime.GOMAXPROCS(0) {
+			runtime.GOMAXPROCS(n)
 		}
-		s := strings.TrimSpace(string(b))
-		if s == "max" {
-			return 0, false
-		}
-		var n int64
-		if _, err := fmt.Sscan(s, &n); err != nil || n <= 0 || n >= 1<<60 {
-			// v1 reports "no limit" as a number near 2^63.
-			return 0, false
-		}
-		return n, true
+		return runtime.GOMAXPROCS(0), found.CPUFrom
+	case found.CPUFrom != limits.FromNone:
+		return runtime.GOMAXPROCS(0), "go-runtime"
 	}
-	return 0, false
+	return runtime.GOMAXPROCS(0), limits.FromNone
+}
+
+// detectLimits looks for the limits with a deadline: the metadata endpoint
+// is a network call, and a start that hangs on it would be worse than one
+// that does without it.
+func detectLimits(get func(string) string) limits.Limits {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return limits.Detect(ctx, limits.Env{Getenv: get, ReadFile: readFile})
 }

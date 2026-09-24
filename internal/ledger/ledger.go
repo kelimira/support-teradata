@@ -91,3 +91,32 @@ type Meta struct {
 	// window.Size of the envelope, and what a window's byte budget counts.
 	Size int
 }
+
+// atAnotherResolution decides a redelivery in which either side is a
+// counts-only record: the same transaction, recorded once change by change
+// and once as counts, or twice as counts under different budgets.
+//
+// Whether a transaction is counted depends on the budget, and the budget on
+// the task's memory, so a restart on a larger task decodes whole what a
+// smaller one counted -- and a larger task is exactly what the agent tells
+// the customer to move to. The stream then redelivers the transactions past
+// the slot's position, which sits behind the ledger. Refused as conflicting,
+// every such restart would stop at the first one: the agent the customer
+// resized to fix a problem would stop with a new one.
+//
+// So the two are the same evidence at two resolutions, and the ledger keeps
+// the one it has. The comparison is the transaction's identity, ref,
+// positions and commit time -- everything that says WHICH transaction it is
+// -- and not its changes, which one of the two does not have. A genuine
+// identity collision still differs there and is still refused.
+//
+// decided is false when neither side is counts-only, and the caller compares
+// the records whole as it always has. stored is the start of the stored
+// record, at least its header.
+func atAnotherResolution(stored []byte, incoming evidence.Envelope) (same, decided bool) {
+	have, storedCounted, ok := evidence.Header(stored)
+	if !ok || (!storedCounted && incoming.CountsOnly == nil) {
+		return false, false
+	}
+	return have.SameTransaction(incoming), true
+}

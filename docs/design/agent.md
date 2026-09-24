@@ -95,6 +95,112 @@ need it, so the ledger is bounded by the review period. `ledger.File.Prune`
 compacts the file in the same call, because the file is the index's only
 source on open and a prune that came undone on restart would not be a prune.
 
+## A transaction too large to hold
+
+A transaction is held whole until COMMIT, because a window is judged on whole
+transactions. One large enough takes the agent past its memory: 0.1.5 at the
+Fargate floor (512 MiB) was killed at about 600,000 rows. The task is
+restarted, the slot redelivers the same transaction, and the agent dies on it
+again, while the slot retains write-ahead log on the customer's database for
+as long as that goes on. That crash loop is the worst way this product can
+fail, so the agent never holds a transaction past a budget.
+
+**The budget.** `pgoutput.Stream` estimates, change by change, what the open
+transaction costs to hold (`heldBytes`, 1.03 to 1.10 times the measured heap
+for every change shape, and never below it: `TestTheEstimateIsNotLowerThanTheHeap`).
+Past `sizing.TransactionPercent`, 30% of the Go memory limit, it lets go of
+every change it holds and counts the rest. Not 50%: judging the window the
+transaction lands in decodes it again and builds the feature maps over it, a
+peak of 1.3 to 1.6 times the held size in `bench/burst`, and the stream may be
+assembling the next transaction to the same budget meanwhile. That worst case
+is about 2.6 budgets, 78% of the Go limit at 30% and 130% at 50%. At 512 MiB
+the budget is 123 MiB: about 275,000 rows deleted, or 170,000 inserted, under
+a single integer key.
+
+The Go memory limit is `GOMEMLIMIT` when set, else 80% of the memory limit the
+agent finds (`internal/limits`): its cgroup's, the nearest cgroup above it,
+or the ECS task metadata's `Limits.Memory`. The third exists because a Fargate
+task's limit is on the task and the container's own cgroup reads `max`: 0.1.5
+found no limit on UAT and set no `GOMEMLIMIT` at all. With no limit found, the
+budget is the smallest task's, so an agent that cannot see its limit counts
+early rather than dies. The first log line names where each limit came from.
+`GOMAXPROCS` follows the metadata's `Limits.CPU` (whole CPUs, rounded up)
+only where the Go runtime could not see a quota itself.
+
+**What is persisted.** A counted transaction is written to the ledger as
+`evidence.CountsOnly`: per relation, rows inserted, updated and deleted,
+truncates, and the bytes of column values the stream carried; the total, the
+estimate of what holding it would have cost, the budget, and the memory limit.
+No changes, no keys. A million-row DELETE is a 705-byte record, so the next
+start reads nothing large back and no window decodes anything large.
+
+**How it is judged.** From the counts, in a window like any other. The
+proportion of a table removed needs only counts and a table size, so bulk
+deletion fires as it would held (invariant 8), and declared limits apply.
+Everything that needs a row's identity withholds its claim, in the direction
+that cannot hide destruction, and says so (invariant 7): the refill check and
+review (`explained-by-later-activity`) are not applied, with the reason
+"transaction too large to hold in memory", and a counted relation is never
+refilled, so counts never buy suppression; churn is zero, key shape unknown,
+and counted updates are unidentified, so rows rewritten is a floor and the
+overwrite finding carries a not-applied `row-identity` check. The copy
+detector needs only counts and is unaffected.
+
+The window also carries one observation, detector
+`quell.oversized_transaction`, verdict `undecidable`, severity `none`, whose
+`oversized` object is the shape the server reads (shared-services#357):
+`rows_by_relation` (rows inserted, updated or deleted, per relation),
+`bytes_seen`, `memory_limit_bytes`, `budget_bytes`, and
+`recommended_task_memory_mib`, the smallest preset (512, 1024, 2048 or 4096)
+whose budget holds the largest counted transaction with 25% headroom, or past
+xlarge the smallest multiple of 1024 MiB that would, which can exceed what
+Fargate allows and then says so (`sizing.Recommend`). A `transactions` list
+beside them carries each counted transaction's commit position and time,
+rows by relation, and held-size estimate, which `observed` also points at.
+One observation per window, not one per transaction, because the server
+keeps one detection per detector per window. All of it is in the finding's
+identity.
+
+**Progress.** Nothing about the acknowledgement rule changes. The counted
+transaction is accepted into the ledger, the window is offered, and once the
+server accepts it the slot advances past the transaction as for any other.
+`TestAnOversizedTransactionIsJudgedFromCountsAndTheSlotMovesOn` drives 19,000
+deletes through the real decoder under a 64 KiB budget and holds each step.
+
+**Redelivery at another resolution.** Whether a transaction is counted
+depends on the budget, and the budget on the task's memory, so the task the
+customer resizes to can decode whole a transaction the smaller one counted,
+when the slot redelivers it. The ledger treats the two records as one
+transaction at two resolutions: when either is counts-only it compares the
+transaction's identity, ref, positions and commit time, read from a bounded
+prefix of the stored record, and keeps the record it has. A genuine identity
+collision still differs there and is still refused. The reverse direction, a
+transaction held whole by a larger task and then a smaller one, keeps the
+whole record, which the smaller task decodes when it judges the window.
+
+**Measured** (`bench/run.sh burst`, 0.25 vCPU, 512 MiB, linux/arm64, one
+DELETE of 1,000,000 rows then one INSERT of 500,000, 2026-09-24). 0.1.5 was
+OOM-killed 42 s after the DELETE committed, at 468 MiB peak RSS, and judged
+nothing. This agent: peak RSS 235 MiB, not OOM-killed, both windows judged,
+75 s and 69 s after commit including the 60 s idle close, each from a
+705-byte ledger record. The DELETE window is a HIGH bulk-deletion finding and
+an observation recommending 4096 MiB (446 MiB estimated to hold, 123 MiB
+budget); the INSERT window, an observation recommending 2048 MiB. In
+`bench/burst`, the same DELETE under a 4096 MiB task is held whole.
+
+**A size estimate older than the stream.** The bench run above found the
+INSERT window reporting 500,000 rows gone that the stream had carried in the
+DELETE window before it: the before sample's `reltuples` had not been
+refreshed. A gap now credits the removals the stream carried after each
+estimate was made, from a log of judged windows kept at
+`<ledger>.removals`; [`enrichment.md`](enrichment.md) has the mechanism and
+the two properties it is held to.
+
+**The heartbeat** reports what the agent runs in, each field absent when
+unknown: `memory_limit_bytes` (the limit found above), `memory_peak_bytes`
+(the process's peak resident set, `VmHWM`: resident memory, which is what the
+limit is enforced against, not Go heap) and `task_cpu_millis`.
+
 ## What is interpreted, not specified
 
 Three things the contract leaves to the agent, and what this one does:

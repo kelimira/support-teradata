@@ -21,6 +21,7 @@ CPUS=${CPUS:-0.25}
 MEMORY=${MEMORY:-512m}
 PLATFORM=${PLATFORM:-linux/arm64}
 STUB_PORT=${STUB_PORT:-18080}
+PG_PORT=${PG_PORT:-55433}            # host port for psql from outside; the rig itself uses docker exec
 EXTRA_ENV=${EXTRA_ENV:-}              # e.g. "GOGC=50 GOMEMLIMIT=400MiB"
 PPROF=${PPROF:-0}                     # 1: the image is built with GOTAGS=dbmon_pprof; collect profiles
 
@@ -59,7 +60,7 @@ log "postgres"
 # logging every statement the agent's own role runs, so its load on the
 # customer's database can be counted.
 docker run -d --rm --name "$PG" --network "$NET" -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
-  -p 55433:5432 postgres:16-alpine \
+  -p "$PG_PORT":5432 postgres:16-alpine \
   -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10 \
   -c log_line_prefix='%m [%u] ' >/dev/null
 for _ in $(seq 60); do

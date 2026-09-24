@@ -31,7 +31,28 @@ type Stream struct {
 	// transform, when set, is applied to every change as it is decoded,
 	// before it joins the open transaction. See SetChangeTransform.
 	transform func(evidence.Change) evidence.Change
+
+	// budget bounds the open transaction; see SetBudget. held is the
+	// estimated size of what the open transaction holds, counting says it
+	// has crossed the budget and holds nothing, and tally counts it either
+	// way. All three are touched only when a budget is set.
+	budget   Budget
+	held     int64
+	counting bool
+	tally    tally
 }
+
+// SetBudget bounds how much of one open transaction the stream holds. Past
+// b.Bytes, estimated, it drops the changes it holds and counts the rest, and
+// the transaction is emitted as evidence.CountsOnly. A zero budget, the
+// default, holds every transaction whole however large.
+//
+// Whether a transaction crosses the budget depends only on the transaction
+// and the budget, so the same stream under the same budget always yields the
+// same record, which is what lets a redelivered transaction be recognised.
+//
+// Set it before the first message is applied.
+func (s *Stream) SetBudget(b Budget) { s.budget = b }
 
 // SetChangeTransform makes the stream apply f to every change as it is
 // decoded, so that what the open transaction holds is f's result and never
@@ -75,6 +96,8 @@ func (s *Stream) Apply(msg any) (*evidence.Envelope, error) {
 			return nil, fmt.Errorf("BEGIN for xid %d arrived while xid %s was still open",
 				m.XID, s.open.TransactionRef)
 		}
+		s.held, s.counting = 0, false
+		s.tally.reset()
 		s.open = &evidence.Envelope{
 			SchemaVersion:  evidence.SchemaVersion,
 			SourceID:       s.sourceID,
@@ -100,6 +123,12 @@ func (s *Stream) Apply(msg any) (*evidence.Envelope, error) {
 		// removable without any test noticing, because the redundant one covered
 		// for it. One source, and ordering is defined by commit.
 		env.CommitTime = evidence.NewTimestamp(m.CommitTime)
+		if s.counting {
+			env.Changes = nil
+			env.CountsOnly = s.tally.countsOnly(s.budget)
+		}
+		s.held, s.counting = 0, false
+		s.tally.reset()
 		return env, nil
 
 	case Insert:
@@ -152,7 +181,9 @@ func (s *Stream) Apply(msg any) (*evidence.Envelope, error) {
 			}
 			staged = append(staged, c)
 		}
-		s.open.Changes = append(s.open.Changes, staged...)
+		for _, c := range staged {
+			s.hold(c, 0)
+		}
 		return nil, nil
 	}
 
@@ -175,9 +206,46 @@ func (s *Stream) change(oid uint32, op evidence.Operation, old, new *Tuple) erro
 	if s.transform != nil {
 		c = s.transform(c)
 	}
-	s.open.Changes = append(s.open.Changes, c)
+	var values int64
+	if s.budget.Bytes > 0 {
+		values = valueBytes(old) + valueBytes(new)
+	}
+	s.hold(c, values)
 	return nil
 }
+
+// hold adds one decoded change to the open transaction, or only to its
+// counts once the transaction has crossed the budget.
+//
+// The change that would cross the budget is the one that switches: every
+// change held so far is let go at once, and from then on each change is
+// described, counted and dropped. Described rather than skipped, because the
+// description is what refuses a change the stream cannot name, and a counted
+// transaction must be refused for exactly what a held one would be.
+func (s *Stream) hold(c evidence.Change, values int64) {
+	if s.budget.Bytes <= 0 {
+		s.open.Changes = append(s.open.Changes, c)
+		return
+	}
+	cost := heldBytes(c)
+	s.tally.held += cost
+	s.tally.add(c, values)
+	if s.counting {
+		return
+	}
+	if s.held+cost > s.budget.Bytes {
+		s.counting = true
+		s.open.Changes = nil
+		s.held = 0
+		return
+	}
+	s.held += cost
+	s.open.Changes = append(s.open.Changes, c)
+}
+
+// Counting reports whether the open transaction has crossed its budget and
+// is being counted rather than held.
+func (s *Stream) Counting() bool { return s.counting }
 
 // describe builds one change without recording it, so a caller producing several
 // from one message can stage them and append only if every one succeeds.

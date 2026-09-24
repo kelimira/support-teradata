@@ -24,7 +24,7 @@ work rather than in whichever backup happened to run last.
 > softening or dropping the claim is a product decision, not an engineering one.
 
 
-> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 27 packages,
+> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 29 packages,
 > 27 corpus scenarios and 9 commands exist, and the connector streams from a live
 > PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,
 > and a slot-retention valve that fires: the first two hold — against a ledger

@@ -355,6 +355,9 @@ components:
             status: { type: string, description: wal_status as the server reports it }
             held_bytes: { type: integer, format: uint64 }
         last_accepted_at: { type: string, format: date-time, description: When a transaction last entered the agent's ledger }
+        memory_limit_bytes: { type: integer, format: int64, description: "The task's or container's memory limit, as the agent found it (cgroup, a cgroup above it, or the ECS task metadata). Absent when none was found. Optional; a server that does not know it ignores it." }
+        memory_peak_bytes: { type: integer, format: int64, description: "The agent process's peak resident set size since it started (VmHWM). Resident memory, which the limit is enforced against, not Go heap. Absent where it cannot be read. Optional." }
+        task_cpu_millis: { type: integer, format: int64, description: "The CPU limit in thousandths of a vCPU; 250 for Fargate's 256 CPU units. Absent when unknown. Optional." }
 
     HeartbeatReply:
       type: object
@@ -415,7 +418,7 @@ components:
 
     Finding:
       type: object
-      description: quell's rules.Finding, exactly as it serialises (finding_id, detector, verdict, severity, ruleset_version, feature_version, checks, explanation, observed, coverage, relations ...). The server stores it as it is and keys the detection on finding_id.
+      description: "quell's rules.Finding, exactly as it serialises (finding_id, detector, verdict, severity, ruleset_version, feature_version, checks, explanation, observed, coverage, relations ...). The server stores it as it is and keys the detection on finding_id. Detectors: quell.bulk_deletion, quell.bulk_overwrite, quell.bulk_copy, quell.coverage_gap, and quell.oversized_transaction, an observation (verdict undecidable, severity none) that a window was judged from row counts because a transaction was too large to hold; its oversized object carries rows_by_relation (relation to rows changed), bytes_seen, memory_limit_bytes, budget_bytes, recommended_task_memory_mib (the smallest of the presets 512, 1024, 2048, 4096 that would have held it, or past xlarge the smallest multiple of 1024 that would), and transactions[] (commit_position, commit_time, changes, bytes_seen, held_bytes, relations[])."
       required: [finding_id, detector, verdict, severity]
       additionalProperties: true
       properties:

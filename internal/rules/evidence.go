@@ -81,6 +81,13 @@ func ObserveRewritesOf(envelopes []evidence.Envelope, relations []string) Observ
 		want[r] = struct{}{}
 	}
 	return observe(envelopes, func(e evidence.Envelope) bool {
+		if co := e.CountsOnly; co != nil {
+			for _, r := range co.Relations {
+				if _, ok := want[r.Relation()]; ok && r.Updated > 0 {
+					return true
+				}
+			}
+		}
 		for _, c := range e.Changes {
 			if c.Operation != evidence.OpUpdate {
 				continue
@@ -120,6 +127,13 @@ func observe(envelopes []evidence.Envelope, interesting func(evidence.Envelope) 
 }
 
 func destroys(e evidence.Envelope) bool {
+	if co := e.CountsOnly; co != nil {
+		for _, r := range co.Relations {
+			if r.Deleted > 0 || r.Truncated > 0 {
+				return true
+			}
+		}
+	}
 	for _, c := range e.Changes {
 		if c.Operation == evidence.OpDelete || c.Operation == evidence.OpTruncate {
 			return true
@@ -129,6 +143,13 @@ func destroys(e evidence.Envelope) bool {
 }
 
 func rewrites(e evidence.Envelope) bool {
+	if co := e.CountsOnly; co != nil {
+		for _, r := range co.Relations {
+			if r.Updated > 0 {
+				return true
+			}
+		}
+	}
 	for _, c := range e.Changes {
 		if c.Operation == evidence.OpUpdate {
 			return true

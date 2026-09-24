@@ -1,6 +1,8 @@
 // Package windower turns the ledger into judged windows for one source.
 //
-// It holds nothing that cannot be rebuilt. The open window is whatever the
+// It holds nothing that cannot be rebuilt, except a small log of what judged
+// windows removed from each relation (carried.go), which it keeps beside the
+// ledger when told where. The open window is whatever the
 // ledger holds past the last saved window, so a restart resumes exactly where
 // the previous process stopped and judges the same runs. That is also why it
 // reads the ledger and is not handed transactions as they arrive: a
@@ -25,6 +27,7 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/ledger"
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/sizes"
 	"github.com/elastio/database-monitoring-agent/internal/window"
 )
 
@@ -60,10 +63,11 @@ type Store interface {
 	ResolveExplained(ctx context.Context, detectionID, detail string) error
 }
 
-// Sizes samples table sizes from the database. A nil map with a nil error
-// means "could not sample right now": the window is still judged, without
-// proportions, which the rules report as undecidable and never as clean.
-type Sizes func(ctx context.Context) (map[string]int, error)
+// Sizes samples table sizes from the database, with when each estimate was
+// made. Nil Rows with a nil error means "could not sample right now": the
+// window is still judged, without proportions, which the rules report as
+// undecidable and never as clean.
+type Sizes func(ctx context.Context) (sizes.Estimate, error)
 
 // Baseline returns the newest stored size sample taken before a moment, with
 // its id. ok is false when there is none.
@@ -73,7 +77,7 @@ type Sizes func(ctx context.Context) (map[string]int, error)
 // taken then describes the damage, not the table: after a TRUNCATE PostgreSQL
 // reports the table's size as unknown, and the window that emptied it would be
 // judged undecidable for want of the very number the truncate destroyed.
-type Baseline func(before time.Time) (sizes map[string]int, id string, ok bool)
+type Baseline func(before time.Time) (sample sizes.Estimate, id string, ok bool)
 
 // Quiet reports how long the stream has been caught up with nothing to send:
 // connected, hearing keepalives, and receiving no transactions. ok is false
@@ -107,12 +111,21 @@ type Windower struct {
 	// Log is told what the windower chose not to do and why. Nil is allowed.
 	Log func(format string, args ...any)
 
-	open       []ledger.Meta     // the open window, as the index describes it
-	openBytes  int               // canonical bytes of open, for the size budget
-	openedAt   evidence.Position // exclusive start of the open window
-	before     map[string]int
-	beforeID   string
-	positioned bool
+	// HistoryPath, when set, is where the log of what judged windows removed
+	// is kept across restarts; see carriedBefore. Empty keeps it in memory,
+	// and a restart then starts it empty.
+	HistoryPath string
+
+	open      []ledger.Meta     // the open window, as the index describes it
+	openBytes int               // canonical bytes of open, for the size budget
+	openedAt  evidence.Position // exclusive start of the open window
+	before    sizes.Estimate
+	beforeID  string
+	// history is what each judged window removed from each relation, and
+	// when; see carriedBefore.
+	history       []removal
+	historyLoaded bool
+	positioned    bool
 	// tooBig names the findings review has already said it cannot afford,
 	// so each is logged once rather than on every close for an hour.
 	tooBig map[string]bool
@@ -152,6 +165,7 @@ func (w *Windower) position(ctx context.Context) error {
 		return err
 	}
 	w.openedAt, w.positioned = end, true
+	w.loadHistory()
 	return nil
 }
 
@@ -196,7 +210,7 @@ func (w *Windower) read(ctx context.Context) error {
 // baseline finds the sizes to measure a window against: the newest sample that
 // predates it. With none on hand it samples now, which is right for a quiet
 // table and better than nothing for the rest.
-func (w *Windower) baseline(ctx context.Context, opens time.Time) (map[string]int, string) {
+func (w *Windower) baseline(ctx context.Context, opens time.Time) (sizes.Estimate, string) {
 	if w.Baseline != nil {
 		if sizes, id, ok := w.Baseline(opens); ok {
 			return sizes, id
@@ -210,20 +224,20 @@ func (w *Windower) baseline(ctx context.Context, opens time.Time) (map[string]in
 //
 // The time is taken BEFORE the query runs. Taken after, a sample that raced
 // a transaction could claim to predate it.
-func (w *Windower) sample(ctx context.Context) (map[string]int, string) {
+func (w *Windower) sample(ctx context.Context) (sizes.Estimate, string) {
 	if w.Sizes == nil {
-		return nil, ""
+		return sizes.Estimate{}, ""
 	}
 	at := w.now()
-	sizes, err := w.Sizes(ctx)
-	if err != nil || sizes == nil {
-		return nil, ""
+	sample, err := w.Sizes(ctx)
+	if err != nil || sample.Rows == nil {
+		return sizes.Estimate{}, ""
 	}
-	id, err := w.Store.SaveSnapshot(ctx, at, sizes)
+	id, err := w.Store.SaveSnapshot(ctx, at, sample.Rows)
 	if err != nil {
-		return sizes, ""
+		return sample, ""
 	}
-	return sizes, id
+	return sample, id
 }
 
 func (w *Windower) now() time.Time {
@@ -257,9 +271,11 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 	}
 	judged := judge.Window{
 		SourceID: w.SourceID, Envelopes: closing,
-		SizesBefore: w.before, SizesAfter: after,
-		ClosedBy: reason, Config: cfg,
+		SizesBefore: w.before.Rows, SizesAfter: after.Rows,
+		CarriedBefore: w.carriedBefore(w.before),
+		ClosedBy:      reason, Config: cfg,
 	}
+	relations := Relations(closing, w.before.Rows)
 	to, lastAt := closing[n-1].Commit, closing[n-1].CommitTime.Time()
 	err = w.Store.SaveWindow(ctx, protocol.JudgedWindow{
 		Lineage: w.Lineage,
@@ -267,7 +283,7 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 		FirstCommitAt: closing[0].CommitTime.Time(), LastCommitAt: lastAt,
 		Transactions: n, Bytes: bytes, ClosedBy: reason,
 		SnapshotBefore: w.beforeID, SnapshotAfter: afterID,
-		Relations: Relations(closing, w.before),
+		Relations: relations,
 		Findings:  judge.Findings(judged),
 	})
 	if err != nil {
@@ -278,7 +294,8 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 	w.openedAt = to
 	w.open = append([]ledger.Meta(nil), w.open[n:]...)
 	w.openBytes -= bytes
-	w.before, w.beforeID = nil, ""
+	w.before, w.beforeID = sizes.Estimate{}, ""
+	w.remember(relations, lastAt)
 	if w.Accepted != nil {
 		w.Accepted(to)
 	}
@@ -317,18 +334,30 @@ func (w *Windower) decode(ctx context.Context, window []ledger.Meta) ([]evidence
 // same window always serialises the same way.
 func Relations(envelopes []evidence.Envelope, before map[string]int) []protocol.RelationCounts {
 	byName := map[string]*protocol.RelationCounts{}
-	for _, e := range envelopes {
-		for _, c := range e.Changes {
-			rel := c.Schema + "." + c.Table
-			r := byName[rel]
-			if r == nil {
-				r = &protocol.RelationCounts{Relation: rel}
-				if n, ok := before[rel]; ok {
-					size := n
-					r.SizeBefore = &size
-				}
-				byName[rel] = r
+	counts := func(rel string) *protocol.RelationCounts {
+		r := byName[rel]
+		if r == nil {
+			r = &protocol.RelationCounts{Relation: rel}
+			if n, ok := before[rel]; ok {
+				size := n
+				r.SizeBefore = &size
 			}
+			byName[rel] = r
+		}
+		return r
+	}
+	for _, e := range envelopes {
+		if co := e.CountsOnly; co != nil {
+			for _, c := range co.Relations {
+				r := counts(c.Relation())
+				r.Inserted += c.Inserted
+				r.Updated += c.Updated
+				r.Deleted += c.Deleted
+				r.Truncated = r.Truncated || c.Truncated > 0
+			}
+		}
+		for _, c := range e.Changes {
+			r := counts(c.Schema + "." + c.Table)
 			switch c.Operation {
 			case evidence.OpInsert:
 				r.Inserted++

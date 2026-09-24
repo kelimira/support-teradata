@@ -13,6 +13,7 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/ledger"
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/sizes"
 	"github.com/elastio/database-monitoring-agent/internal/window"
 	"github.com/elastio/database-monitoring-agent/internal/windower"
 )
@@ -137,8 +138,11 @@ type rig struct {
 	accepted []uint64
 	// baseline, when set, is a periodic sample that predates every window.
 	baseline map[string]int
-	quiet    time.Duration
-	caught   bool
+	// sizesAt and baselineAt are when each estimate in sizes and baseline
+	// was made; absent means unknown.
+	sizesAt, baselineAt map[string]time.Time
+	quiet               time.Duration
+	caught              bool
 }
 
 func newRig(t *testing.T, sizes map[string]int) *rig {
@@ -150,8 +154,12 @@ func (r *rig) windower(sourceID, lineage string) *windower.Windower {
 	return &windower.Windower{
 		SourceID: sourceID, Lineage: lineage,
 		Ledger: memoryBounded{Memory: r.ledger, peak: &r.peak}, Pruner: r.pruned, Store: r.store, Policy: window.DefaultPolicy(),
-		Sizes:    func(context.Context) (map[string]int, error) { return r.sizes, nil },
-		Baseline: func(time.Time) (map[string]int, string, bool) { return r.baseline, "", r.baseline != nil },
+		Sizes: func(context.Context) (sizes.Estimate, error) {
+			return sizes.Estimate{Rows: r.sizes, EstimatedAt: r.sizesAt}, nil
+		},
+		Baseline: func(time.Time) (sizes.Estimate, string, bool) {
+			return sizes.Estimate{Rows: r.baseline, EstimatedAt: r.baselineAt}, "", r.baseline != nil
+		},
 		Quiet:    func() (time.Duration, bool) { return r.quiet, r.caught },
 		Accepted: func(to evidence.Position) { r.accepted = append(r.accepted, to.Ordinal) },
 	}

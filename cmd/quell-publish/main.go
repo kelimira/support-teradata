@@ -75,6 +75,14 @@ func main() {
 
 	rows := 0
 	for i, env := range envelopes {
+		if env.CountsOnly != nil {
+			// The bus carries one event per row, and a counts-only
+			// transaction has no rows to send: encoded, it would vanish
+			// without an error (invariant 6). Only an agent's ledger holds
+			// one, and an agent's ledger is not published.
+			fail("transaction %d of %d (%s) is recorded as counts only, which the bus's row events cannot carry",
+				i+1, len(envelopes), env.TransactionRef)
+		}
 		events := bus.Encode(env)
 		if err := transport.Publish(ctx, events); err != nil {
 			// Named precisely. A transaction published in part is one the

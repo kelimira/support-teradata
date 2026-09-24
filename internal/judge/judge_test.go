@@ -60,6 +60,18 @@ var cases = []struct {
 		detector: rules.DetectorBulkCopy, verdict: rules.VerdictFinding,
 		shape: func(sc corpus.Entry, w *judge.Window) { w.Config.CopyLimits = ceilingsForTouched(w, 0) },
 	},
+	{
+		// The same 95% deletion, in a transaction too large for the agent to
+		// hold: judged from its counts, and still a finding.
+		name: "bulk-deletion-finding-from-counts", scenario: "mal-01-mass-delete",
+		detector: rules.DetectorBulkDeletion, verdict: rules.VerdictFinding,
+		shape: func(_ corpus.Entry, w *judge.Window) { w.Envelopes = countedAll(w.Envelopes) },
+	},
+	{
+		name: "oversized-transaction-observation", scenario: "mal-01-mass-delete",
+		detector: rules.DetectorOversizedTransaction, verdict: rules.VerdictUndecidable,
+		shape: func(_ corpus.Entry, w *judge.Window) { w.Envelopes = countedAll(w.Envelopes) },
+	},
 }
 
 func TestFindingsAgainstTheCorpus(t *testing.T) {

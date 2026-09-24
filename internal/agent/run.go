@@ -30,8 +30,11 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
 	"github.com/elastio/database-monitoring-agent/internal/ledger"
 	"github.com/elastio/database-monitoring-agent/internal/minimize"
+	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
 	"github.com/elastio/database-monitoring-agent/internal/retention"
+	"github.com/elastio/database-monitoring-agent/internal/sizes"
+	"github.com/elastio/database-monitoring-agent/internal/sizing"
 	"github.com/elastio/database-monitoring-agent/internal/source"
 	"github.com/elastio/database-monitoring-agent/internal/supervisor"
 	"github.com/elastio/database-monitoring-agent/internal/window"
@@ -79,9 +82,49 @@ type Config struct {
 	Intervals Intervals     // zero means DefaultIntervals
 	Log       *log.Logger   // nil means stderr
 
+	// Resources is what the agent was given to run in, as the command found
+	// it. It sets the budget for one open transaction and is reported in the
+	// heartbeat. Zero means nothing was found.
+	Resources Resources
+
+	// TransactionBudget overrides the budget Resources imply, in bytes of
+	// one open transaction held; see Resources.Budget. Zero means derived.
+	// For tests, which need a budget small enough to cross with a few rows.
+	TransactionBudget int64
+
 	// Seams for tests. Nil means the real thing.
 	Dialer Dialer
 	Client *Client
+}
+
+// Resources is the memory and CPU the agent runs with.
+type Resources struct {
+	// MemoryLimitBytes is the task's or container's memory limit, zero when
+	// none was found.
+	MemoryLimitBytes int64
+	// GoMemoryLimitBytes is the Go runtime's soft limit in force, zero when
+	// none is set.
+	GoMemoryLimitBytes int64
+	// CPUMillis is thousandths of a vCPU, zero when unknown.
+	CPUMillis int64
+	// PeakRSS reports the most memory the process has held resident since
+	// it started. Nil, or ok false, means it cannot be read here.
+	PeakRSS func() (int64, bool)
+}
+
+// Budget is how many bytes of one open transaction the agent holds before it
+// counts the transaction instead: sizing.TransactionPercent of the Go memory
+// limit, of the one the task's limit implies when none is set, and of the
+// smallest task's when there is neither. Never zero: an agent that cannot
+// see its limit is exactly the one that must not hold without bound.
+func (r Resources) Budget() int64 {
+	switch {
+	case r.GoMemoryLimitBytes > 0:
+		return sizing.Budget(r.GoMemoryLimitBytes)
+	case r.MemoryLimitBytes > 0:
+		return sizing.Budget(sizing.GoLimit(r.MemoryLimitBytes))
+	}
+	return sizing.TaskBudget(sizing.AssumedTaskMiB)
 }
 
 // Run watches the database until ctx ends. It returns nil on cancellation and
@@ -131,6 +174,11 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	r := &runtime{cfg: cfg, dialer: dialer, client: client, led: led, log: cfg.Log, toggle: make(chan struct{}, 1)}
+	r.budget = pgoutput.Budget{Bytes: cfg.Resources.Budget(), MemoryLimit: cfg.Resources.MemoryLimitBytes}
+	if cfg.TransactionBudget > 0 {
+		r.budget.Bytes = cfg.TransactionBudget
+	}
+	cfg.Log.Printf("one open transaction is held up to %d bytes; past that it is judged from its row counts", r.budget.Bytes)
 	return r.run(ctx, secret)
 }
 
@@ -146,6 +194,7 @@ type runtime struct {
 	sourceID string
 	lineage  string
 	name     string
+	budget   pgoutput.Budget
 
 	mu sync.Mutex
 	// floor is the last position the server accepted a window for. The
@@ -208,6 +257,10 @@ func (r *runtime) run(parent context.Context, secret []byte) error {
 		Ledger: r.led, Pruner: r.led, Store: r.client, Policy: r.cfg.Policy,
 		Sizes: r.sizes, Baseline: r.baselines.before, Quiet: r.quiet,
 		Accepted: r.raiseFloor, Log: r.log.Printf,
+		// Beside the ledger, like the hash key: what judged windows removed,
+		// so a size estimate PostgreSQL has not yet refreshed is not read as
+		// rows that vanished (windower.carriedBefore).
+		HistoryPath: r.cfg.LedgerPath + ".removals",
 	}
 
 	var jobs sync.WaitGroup
@@ -359,6 +412,12 @@ func (r *runtime) supervise(ctx context.Context, m *minimize.Minimizer) error {
 		if err != nil {
 			return nil, err
 		}
+		if b, ok := conn.(budgeted); ok {
+			// Bounded as each change is decoded: a transaction too large
+			// to hold is counted, rather than taking the agent past its
+			// memory and into a restart that decodes it again.
+			b.SetBudget(r.budget)
+		}
 		clamp := &ackClamp{Replication: conn, rt: r}
 		r.setLive(clamp)
 		if t, ok := conn.(changeTransformer); ok {
@@ -497,6 +556,19 @@ func (r *runtime) heartbeatBody() protocol.Heartbeat {
 		}
 	}
 	h.Stream = s
+
+	res := r.cfg.Resources
+	if res.MemoryLimitBytes > 0 {
+		h.MemoryLimitBytes = &res.MemoryLimitBytes
+	}
+	if res.PeakRSS != nil {
+		if peak, ok := res.PeakRSS(); ok {
+			h.MemoryPeakBytes = &peak
+		}
+	}
+	if res.CPUMillis > 0 {
+		h.TaskCPUMillis = &res.CPUMillis
+	}
 	return h
 }
 
@@ -633,24 +705,24 @@ func (r *runtime) observeOnce(ctx context.Context, mon Monitor) error {
 // to predate it.
 func (r *runtime) recordBaseline(ctx context.Context, mon Monitor) error {
 	at := time.Now()
-	sizes, err := mon.Sizes(ctx, r.cfg.Publication)
+	sample, err := mon.Sizes(ctx, r.cfg.Publication)
 	if err != nil {
 		return err
 	}
-	id, err := r.client.SaveSnapshot(ctx, at, sizes)
+	id, err := r.client.SaveSnapshot(ctx, at, sample.Rows)
 	if err != nil {
 		return err
 	}
-	r.baselines.add(at, id, sizes)
+	r.baselines.add(at, id, sample)
 	return nil
 }
 
 // sizes samples table sizes through a short-lived monitoring connection, for
 // the windower's after-sample and for a window no baseline predates.
-func (r *runtime) sizes(ctx context.Context) (map[string]int, error) {
+func (r *runtime) sizes(ctx context.Context) (sizes.Estimate, error) {
 	mon, err := r.dialer.Monitor(ctx)
 	if err != nil {
-		return nil, err
+		return sizes.Estimate{}, err
 	}
 	defer closeQuietly(mon)
 	return mon.Sizes(ctx, r.cfg.Publication)
@@ -795,6 +867,12 @@ type minimizing struct {
 	atSource  bool
 }
 
+// budgeted is a source that can bound how much of one open transaction it
+// holds. *pgoutput.Source is one.
+type budgeted interface {
+	SetBudget(pgoutput.Budget)
+}
+
 // changeTransformer is a source that can apply a function to each change as
 // it decodes it. *pgoutput.Source is one.
 type changeTransformer interface {
@@ -848,29 +926,29 @@ type baselines struct {
 }
 
 type baselineSample struct {
-	at    time.Time
-	id    string
-	sizes map[string]int
+	at     time.Time
+	id     string
+	sample sizes.Estimate
 }
 
-func (b *baselines) add(at time.Time, id string, sizes map[string]int) {
+func (b *baselines) add(at time.Time, id string, sample sizes.Estimate) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.samples = append(b.samples, baselineSample{at: at, id: id, sizes: sizes})
+	b.samples = append(b.samples, baselineSample{at: at, id: id, sample: sample})
 	if len(b.samples) > baselinesKept {
 		b.samples = b.samples[len(b.samples)-baselinesKept:]
 	}
 }
 
-func (b *baselines) before(t time.Time) (map[string]int, string, bool) {
+func (b *baselines) before(t time.Time) (sizes.Estimate, string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for i := len(b.samples) - 1; i >= 0; i-- {
 		if b.samples[i].at.Before(t) {
-			return b.samples[i].sizes, b.samples[i].id, true
+			return b.samples[i].sample, b.samples[i].id, true
 		}
 	}
-	return nil, "", false
+	return sizes.Estimate{}, "", false
 }
 
 func closeQuietly(m Monitor) {

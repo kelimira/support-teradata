@@ -57,7 +57,7 @@ type Replication interface {
 // stream is the thing that broke.
 type Monitor interface {
 	Observe(ctx context.Context, slot string) (retention.Observation, error)
-	Sizes(ctx context.Context, publication string) (map[string]int, error)
+	Sizes(ctx context.Context, publication string) (sizes.Estimate, error)
 	Close(ctx context.Context) error
 }
 
@@ -203,7 +203,7 @@ func (m *pgMonitor) Observe(ctx context.Context, slot string) (retention.Observa
 	return m.ret.Observe(ctx, slot)
 }
 
-func (m *pgMonitor) Sizes(ctx context.Context, publication string) (map[string]int, error) {
+func (m *pgMonitor) Sizes(ctx context.Context, publication string) (sizes.Estimate, error) {
 	return sizes.Sample(ctx, sizes.Conn{PG: m.pg}, publication)
 }
 

@@ -155,7 +155,98 @@ type Envelope struct {
 	Commit     Position  `json:"commit"`
 	CommitTime Timestamp `json:"commit_time"`
 
-	Changes  []Change  `json:"changes"`
+	Changes []Change `json:"changes"`
+
+	// CountsOnly is set, and Changes is empty, when the transaction was too
+	// large to hold in memory. See CountsOnly.
+	CountsOnly *CountsOnly `json:"counts_only,omitempty"`
+
 	Warnings []Warning `json:"warnings,omitempty"`
 	Actor    Actor     `json:"actor"`
 }
+
+// ReasonTooLarge is why a transaction is recorded as counts only. It is
+// quoted on every check a counts-only transaction keeps from running, so a
+// finding that is weaker than usual says why in the same words everywhere.
+const ReasonTooLarge = "transaction too large to hold in memory"
+
+// CountsOnly is a transaction recorded as how many rows it changed in each
+// relation, rather than as the changes themselves.
+//
+// It exists because the alternative is worse for everyone. A transaction is
+// held whole until COMMIT, and one large enough can take the process past
+// its memory limit. The process is restarted, the stream redelivers the same
+// transaction from the slot, and it dies again, while the slot retains
+// write-ahead log on the customer's database for as long as that goes on.
+// Past a byte budget the decoder stops keeping row identities and keeps these
+// counts; the window is still judged on them, and every check that needed
+// the identities says it was not applied and why.
+//
+// What survives is exactly what does not need a row's identity: how many
+// rows were inserted, updated and deleted in each relation, and how many
+// truncates. That is enough for the proportion of a table removed, which is
+// the primary signal (invariant 8), and not enough for refill by identity,
+// churn, key shape, or rows rewritten counted by identity.
+type CountsOnly struct {
+	// Reason is ReasonTooLarge.
+	Reason string `json:"reason"`
+
+	// Changes is how many changes the transaction carried in total, the sum
+	// of every count in Relations.
+	Changes int `json:"changes"`
+
+	// ValueBytes is the bytes of column values the stream carried for the
+	// transaction: every value of every tuple, before minimisation.
+	ValueBytes int64 `json:"value_bytes"`
+
+	// HeldBytes is the decoder's estimate of what holding the transaction
+	// whole would have cost in memory, minimised, which is what a larger
+	// task would have to accommodate.
+	HeldBytes int64 `json:"held_bytes"`
+
+	// BudgetBytes is the in-memory budget the transaction crossed.
+	BudgetBytes int64 `json:"budget_bytes"`
+
+	// MemoryLimitBytes is the memory limit the budget was derived from: the
+	// task's or container's own limit when one was found, zero when none was.
+	MemoryLimitBytes int64 `json:"memory_limit_bytes,omitempty"`
+
+	// Relations is one entry per relation, sorted by schema, then table.
+	Relations []RelationCount `json:"relations"`
+}
+
+// RelationCount is what one counts-only transaction did to one relation.
+type RelationCount struct {
+	Schema      string `json:"schema"`
+	Table       string `json:"table"`
+	RelationOID uint32 `json:"relation_oid,omitempty"`
+	Inserted    int    `json:"inserted"`
+	Updated     int    `json:"updated"`
+	Deleted     int    `json:"deleted"`
+	// Truncated counts TRUNCATE operations, not rows: a truncate carries no
+	// row count, here as anywhere else.
+	Truncated  int   `json:"truncated"`
+	ValueBytes int64 `json:"value_bytes"`
+}
+
+// Relation is the "schema.table" every other stage keys a relation by.
+func (r RelationCount) Relation() string { return r.Schema + "." + r.Table }
+
+// Count reports how many changes of op this relation received.
+func (r RelationCount) Count(op Operation) int {
+	switch op {
+	case OpInsert:
+		return r.Inserted
+	case OpUpdate:
+		return r.Updated
+	case OpDelete:
+		return r.Deleted
+	case OpTruncate:
+		return r.Truncated
+	}
+	return 0
+}
+
+// Operations lists the four operations in a fixed order, for a caller that
+// walks a RelationCount the way it would walk changes.
+var Operations = [...]Operation{OpInsert, OpUpdate, OpDelete, OpTruncate}

@@ -63,6 +63,26 @@ for phase in ("delete", "insert"):
         res[f"{phase}_commit_to_judged_s"] = marks[f"{phase}-judged"] - marks[f"{phase}-commit"]
     if f"{phase}-failed" in marks:
         res[f"{phase}_judged"] = "NEVER (agent died or timed out)"
+res["judged"] = [{"to": w["to"], "transactions": w["transactions"], "bytes": w["bytes"],
+                  "findings": w.get("findings"),
+                  "rows": {r["relation"]: {k: r.get(k, 0) for k in ("inserted", "updated", "deleted")}
+                           for r in (w.get("relations") or []) if r.get("inserted") or r.get("updated") or r.get("deleted")},
+                  **({"oversized": {"recommended_task_memory_mib": w["oversized"]["recommended_task_memory_mib"],
+                                    "budget_mib": round(w["oversized"]["budget_bytes"] / 2**20, 1),
+                                    "memory_limit_mib": round(w["oversized"]["memory_limit_bytes"] / 2**20, 1),
+                                    "held_mib": [round(t["held_bytes"] / 2**20, 1) for t in w["oversized"]["transactions"]]}}
+                     if w.get("oversized") else {})}
+                 for w in windows if w.get("transactions", 0) and (w.get("oversized") or w.get("bytes", 0) > 1 << 20)]
+# What the agent found it was given, from its first log line.
+for line in read("agent.log").splitlines():
+    if '"msg":"starting"' in line:
+        try:
+            sl = json.loads(line)
+            res["limits"] = {k: sl.get(k) for k in ("memory_limit_bytes", "memory_limit_from", "go_memory_limit_bytes",
+                                                     "go_memory_limit_from", "gomaxprocs", "gomaxprocs_from")}
+        except json.JSONDecodeError:
+            pass
+        break
 big = [w for w in windows if w.get("bytes", 0) > 1 << 20]
 if big:
     res["big_windows"] = [{k: w[k] for k in ("transactions", "bytes", "closed_by", "seconds_after_last_commit", "findings")} for w in big]

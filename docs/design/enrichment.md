@@ -51,6 +51,45 @@ exit status should not be told there is nothing to look at.
 The corpus could not find either. `mal-16` is inserts-only, which is the one
 stream shape that dodged the gate, and no fixture drops a relation outright.
 
+#### A third way it cried wolf: an estimate older than the stream
+
+Found on the agent's bench rig on 2026-09-24, and it is the worst false signal
+this product can raise: a gap is the claim that rows left with no event, and
+here every row it named had left through the stream. `reltuples` moves only
+when the table is vacuumed or analysed. After a DELETE of 1,000,000 rows, the
+window carrying the DELETE was judged correctly. The sample before the next
+window, an INSERT of 500,000, still read 1,000,000. Autoanalyze ran during
+that window, so the sample after it read 500,000. Nothing in the second window
+removed anything, and 1,000,000 to 500,000 was reported as 500,000 rows gone
+(`observation_with_gap`). The comparison took each sample as the table's size
+when it was read, but an estimate describes the table when it was computed.
+
+So each sample now carries that moment: the latest of the table's last
+VACUUM, autovacuum, ANALYZE and autoanalyze, from `pg_stat_user_tables`
+(`sizes.Estimate.EstimatedAt`). The windower keeps a small log of what each
+judged window removed from each relation, and when (`windower/carried.go`,
+kept beside the agent's ledger so a restart does not lose it). Removals the
+stream carried after the before sample's estimate, in earlier windows, are
+credited against the shrink as though this window had carried them
+(`judge.Window.CarriedBefore`).
+
+Two properties, and a test for each (`windower/stale_size_test.go`):
+
+- **No false gap.** The sequence above reports nothing, whether the estimate's
+  time is known or not, and across a restart.
+- **A real invisible loss still fires, with only its own rows.** 300 rows
+  deleted through the stream, then a partition holding the other 700 dropped
+  before the table is analysed: 699 unexplained (one row was inserted since),
+  not 0 and not 999. A removal the estimate already reflects is not credited
+  again.
+
+It errs in one direction only, toward crediting a little too much: a removal
+in a window that straddles the estimate is credited whole, and when the
+estimate's time is unknown every logged removal is. The log covers a week of
+windows, and after a first start with no log the old behaviour returns for
+relations not analysed since. The corpus and every golden finding are
+unchanged: `mal-16` is judged from fixture sizes with nothing carried.
+
 #### Unexplained size collapse is a state, not an absence
 
 Sampling table size does something the change stream cannot: it notices data that

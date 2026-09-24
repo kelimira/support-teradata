@@ -230,6 +230,16 @@ type Set struct {
 	DistinctDays int     `json:"distinct_days"`
 	SpanSeconds  float64 `json:"span_seconds"`
 	MedianGap    float64 `json:"median_gap_seconds"`
+
+	// CountsOnlyRelations are the relations a counts-only transaction changed
+	// in this window (evidence.CountsOnly): their rows are counted, and which
+	// rows they were is not known. Every feature that needs a row's identity
+	// withholds its claim about them, in the direction that cannot hide
+	// destruction -- they are never refilled, never churned, their key shape
+	// is unknown and their updates cannot be counted by row -- and the rules
+	// say which checks that kept from running. Empty for every window without
+	// such a transaction, which is every window before it existed.
+	CountsOnlyRelations []string `json:"counts_only_relations,omitempty"`
 }
 
 // RelationDestruction is what happened to one relation.
@@ -514,8 +524,19 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	var sizes []int
 	var changes int
 
+	// Relations some transaction in this window was counted in rather than
+	// held; see Set.CountsOnlyRelations.
+	countsOnly := map[string]bool{}
+
 	for _, e := range envelopes {
 		destructiveHere := 0
+		if co := e.CountsOnly; co != nil {
+			destructiveHere = countOnly(&s, co, e.TransactionRef, countsOnly,
+				relations, deletedPerRelation, insertedPerRelation, insertTxns,
+				truncatedPerRelation, destroyedYet, insertedAfterDestruction, refilledKeys,
+				unidentifiedRewrites)
+			changes += co.Changes
+		}
 		for _, c := range e.Changes {
 			changes++
 			rel := c.Schema + "." + c.Table
@@ -704,6 +725,19 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	s.CompositeKeys = len(sawComposite) > 0
 	s.RefillRatio = refill(deletedKeys, refilledKeys)
 	s.RefillAfterTruncate = refillAfterTruncate(truncatedPerRelation, insertedAfterDestruction)
+	for rel := range countsOnly {
+		s.CountsOnlyRelations = append(s.CountsOnlyRelations, rel)
+		// No identity-measured refill exists for a relation deleted from by
+		// counts alone, and none is claimed: its ratio is zero, and a
+		// truncate in it is not refilled, whatever followed.
+		if deletedPerRelation[rel] > 0 {
+			s.RefillRatio = 0
+		}
+		if truncatedPerRelation[rel] {
+			s.RefillAfterTruncate = false
+		}
+	}
+	sort.Strings(s.CountsOnlyRelations)
 
 	for rel := range deletedPerRelation {
 		s.DestroyedRelations = append(s.DestroyedRelations, rel)
@@ -715,6 +749,15 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	}
 	sort.Strings(s.DestroyedRelations)
 	s.UnrefilledRelations = unrefilled(deletedKeys, truncatedPerRelation, refilledKeys, insertedAfterDestruction)
+	for _, rel := range s.DestroyedRelations {
+		// Refill suppresses a finding, and a relation whose rows cannot be
+		// named cannot be shown to have come back.
+		if countsOnly[rel] {
+			s.UnrefilledRelations = append(s.UnrefilledRelations, rel)
+		}
+	}
+	sort.Strings(s.UnrefilledRelations)
+	s.UnrefilledRelations = dedupe(s.UnrefilledRelations)
 
 	unrefilledSet := map[string]bool{}
 	for _, rel := range s.UnrefilledRelations {
@@ -733,7 +776,10 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 		d.KeysUnkeyed = sawUnkeyed[rel]
 		d.KeysNumeric = sawNumeric[rel] && !sawNonNumeric[rel] && !sawComposite[rel] && !sawUnkeyed[rel]
 		_, d.ExtentObserved = nonDeleteKeys[rel]
-		if d.RowsDeleted > 0 && d.KeysNumeric && d.ExtentObserved {
+		// Key shape describes the deleted keys, and a counted transaction's
+		// were never seen: an extent over the rest would describe a part as
+		// though it were the whole.
+		if d.RowsDeleted > 0 && d.KeysNumeric && d.ExtentObserved && !countsOnly[rel] {
 			d.PrefixExtent, d.KeyDensity, d.KeyShapeKnown = relationKeyShape(
 				minKey, maxKey, maxSeen, rel, d.RowsDeleted)
 		}
@@ -796,6 +842,59 @@ func Compute(envelopes []evidence.Envelope, tables map[string]int) Set {
 	s.SpanSeconds = round(last.Sub(first).Seconds())
 
 	return s
+}
+
+// countOnly adds one counts-only transaction to the accumulators Compute
+// keeps, and returns how many destructive changes it carried.
+//
+// Counts go where counts go: operation totals, rows deleted and inserted per
+// relation, truncates, and the transaction behind each insert. Identities go
+// nowhere, because there are none, and two accumulators are adjusted so that
+// their absence is not read as a fact. Every update is unidentified, so rows
+// rewritten is a floor with CountExact false. And a truncate revokes refill
+// exactly as a held one does; the order of changes inside the transaction is
+// unknown, so its own inserts are taken to precede the truncate, which is
+// the reading that cannot explain the truncate away.
+func countOnly(s *Set, co *evidence.CountsOnly, txn string, countsOnly map[string]bool,
+	relations map[string]struct{}, deleted, inserted map[string]int, insertTxns map[string]map[string]struct{},
+	truncated, destroyedYet map[string]bool, insertedAfter map[string]int,
+	refilled map[string]map[string]struct{}, unidentified map[string]int) int {
+	destructive := 0
+	for _, r := range co.Relations {
+		rel := r.Relation()
+		relations[rel] = struct{}{}
+		countsOnly[rel] = true
+		if r.Inserted > 0 {
+			s.Inserts += r.Inserted
+			inserted[rel] += r.Inserted
+			if insertTxns[rel] == nil {
+				insertTxns[rel] = map[string]struct{}{}
+			}
+			insertTxns[rel][txn] = struct{}{}
+			if destroyedYet[rel] {
+				insertedAfter[rel] += r.Inserted
+			}
+		}
+		if r.Updated > 0 {
+			s.Updates += r.Updated
+			unidentified[rel] += r.Updated
+		}
+		if r.Deleted > 0 {
+			s.Deletes += r.Deleted
+			destructive += r.Deleted
+			deleted[rel] += r.Deleted
+			destroyedYet[rel] = true
+		}
+		if r.Truncated > 0 {
+			s.Truncates += r.Truncated
+			destructive += r.Truncated
+			truncated[rel] = true
+			destroyedYet[rel] = true
+			insertedAfter[rel] = 0
+			delete(refilled, rel)
+		}
+	}
+	return destructive
 }
 
 // quantisation reports the modal destructive transaction size, the share of

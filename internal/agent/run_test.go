@@ -19,6 +19,7 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
 	"github.com/elastio/database-monitoring-agent/internal/retention"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/sizes"
 	"github.com/elastio/database-monitoring-agent/internal/window"
 )
 
@@ -153,8 +154,10 @@ func (m *fakeMonitor) Observe(_ context.Context, slot string) (retention.Observa
 	}
 	return obs, nil
 }
-func (m *fakeMonitor) Sizes(context.Context, string) (map[string]int, error) { return m.sizes, nil }
-func (m *fakeMonitor) Close(context.Context) error                           { return nil }
+func (m *fakeMonitor) Sizes(context.Context, string) (sizes.Estimate, error) {
+	return sizes.Estimate{Rows: m.sizes}, nil
+}
+func (m *fakeMonitor) Close(context.Context) error { return nil }
 
 // fakeDialer hands out scripted sources and remembers every one.
 type fakeDialer struct {

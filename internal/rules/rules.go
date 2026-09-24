@@ -319,6 +319,11 @@ type Finding struct {
 	// blind period after recovery would have deduplicated into an old one.
 	Coverage *Coverage `json:"coverage,omitempty"`
 
+	// Oversized is the transactions this window counted rather than held, on
+	// an oversized-transaction observation. Part of the identity: it is all
+	// the observation says.
+	Oversized *Oversized `json:"oversized,omitempty"`
+
 	// Checks is every discriminator that was considered. Named
 	// benign_patterns_checked in the design: the point is that a suppressed
 	// finding explains itself.
@@ -420,6 +425,26 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 	if c := f.Coverage; c != nil {
 		fmt.Fprintf(h, "\x01coverage\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
 			c.Slot, c.Lineage, c.Reason, c.ObservedAt, c.LastAccepted, c.ServerConfirmed)
+	}
+	if o := f.Oversized; o != nil {
+		fmt.Fprintf(h, "\x01oversized\x00%d\x00%d\x00%d\x00%d\x00",
+			o.BytesSeen, o.MemoryLimitBytes, o.BudgetBytes, o.RecommendedTaskMemoryMiB)
+		rels := make([]string, 0, len(o.RowsByRelation))
+		for rel := range o.RowsByRelation {
+			rels = append(rels, rel)
+		}
+		sort.Strings(rels)
+		for _, rel := range rels {
+			fmt.Fprintf(h, "rows:%s\x00%d\x00", rel, o.RowsByRelation[rel])
+		}
+		for _, t := range o.Transactions {
+			fmt.Fprintf(h, "t:%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00",
+				t.TransactionRef, t.CommitPosition, t.CommitTime, t.Changes, t.BytesSeen, t.HeldBytes)
+			for _, r := range t.Relations {
+				fmt.Fprintf(h, "r:%s\x00%d\x00%d\x00%d\x00%d\x00%d\x00",
+					r.Relation, r.Inserted, r.Updated, r.Deleted, r.Truncated, r.BytesSeen)
+			}
+		}
 	}
 	f.FindingID = hex.EncodeToString(h.Sum(nil))[:16]
 	return f
@@ -963,6 +988,16 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	// suppressed finding carries the same explanation whatever its size.
 	out.Checks = []Check{refillCheck(f), quantisationNote(f), declaredLimitCheck(f, cfg.Limits)}
 
+	// A transaction too large to hold was counted, and the checks that match
+	// rows by identity cannot run over what it destroyed. They say so, rather
+	// than reading as checks that ran and found nothing (invariant 7).
+	if rels := countsOnlyAmong(f, f.DestroyedRelations); len(rels) > 0 {
+		out.Checks[0] = Check{Name: out.Checks[0].Name,
+			Reason: tooLargeReason("the rows that left cannot be named, so whether they came back cannot be measured, in", rels)}
+		out.Checks = append(out.Checks, Check{Name: checkExplainedLater,
+			Reason: tooLargeReason("review matches the rows that left against rows that return later, and cannot for", rels)})
+	}
+
 	// Suppression requires that EVERY destroyed relation was explained. A
 	// window-level average or boolean cannot say which relations were, and a
 	// discriminator that vetoes a finding without knowing is defeated by one
@@ -1351,6 +1386,15 @@ func EvaluateOverwrite(f features.Set, cfg Config) Finding {
 		out.Checks = []Check{{Name: "declared-limit", Applied: true,
 			Detail: "every relation rewritten stayed within the limit declared for it"}}
 		out.Explanation = "rows were rewritten in place, all within their declared limits"
+	}
+
+	var rewritten []string
+	for _, o := range f.Overwritten {
+		rewritten = append(rewritten, o.Relation)
+	}
+	if rels := countsOnlyAmong(f, rewritten); len(rels) > 0 {
+		out.Checks = append(out.Checks, Check{Name: checkRowIdentity,
+			Reason: tooLargeReason("updates were counted, not identified to a row, so rows rewritten is a floor, in", rels)})
 	}
 
 	// CONTENT ANALYSIS RAISES, AND ONLY RAISES. It runs after the ceiling

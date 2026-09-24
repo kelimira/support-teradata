@@ -42,7 +42,13 @@ as JSON. Present today: `finding_id`, `ruleset_version`, `feature_version`,
 destruction was seen. Since 2026-09-02 also: `detector` (three detectors share
 the shape), `window_closed_by` (the rule that bounded the window), `overwritten`
 on an overwrite finding, `deciding_limits` when a declared ceiling decided, and
-`coverage` on a coverage-gap finding.
+`coverage` on a coverage-gap finding. Since 2026-09-24 also `oversized`, on a
+`quell.oversized_transaction` observation: the transactions a window judged
+from counts because they were too large to hold, and the task memory that
+would have held them. A window with such a transaction still gets its
+deletion finding from the counts; its refill and review checks carry
+`applied: false` with the reason `transaction too large to hold in memory`,
+and never suppress. [`agent.md`](agent.md) has the whole of it.
 
 **That block is deliberately not a boundary, and the distinction is the reason it
 could ship while `boundary` could not.** *Which transactions removed data* is a

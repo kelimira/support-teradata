@@ -403,6 +403,20 @@ repopulated**, which is a claim about size recovered rather than about
 identities. `refill_after_truncate` is that claim for the truncate path and
 there is no equivalent for delete-then-reload-with-new-rows. Filed as #131.
 
+#### A counted transaction: counts, and no claims past them
+
+A transaction the agent was too large to hold arrives as counts per relation
+(`evidence.CountsOnly`, [`agent.md`](agent.md)). `Compute` adds its counts where
+counts go -- operation totals, rows deleted and inserted per relation,
+truncates, the transaction behind each insert -- and every feature that needs
+a row's identity withholds its claim, in the direction that cannot hide
+destruction: the relation is always unrefilled (so refill ratio is zero and a
+truncate in it is never refilled), churn is zero, key shape is unknown, and
+its updates are unidentified, so rows rewritten is a floor. Order inside the
+transaction is unknown, so its own inserts are taken to precede its truncate.
+`CountsOnlyRelations` names the relations, and is empty, and absent from the
+JSON, for every window without such a transaction.
+
 #### Tenant correlation: what it would have needed
 
 The earlier design listed tenant correlation as the discriminator separating a GDPR

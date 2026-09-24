@@ -262,6 +262,19 @@ func (l *File) Accept(ctx context.Context, e evidence.Envelope) (bool, error) {
 	defer l.mu.Unlock()
 
 	if stored, exists := l.byID[id]; exists {
+		// The header first, from a bounded read: a record too large to
+		// hold is exactly the one that must not be read whole to find out
+		// it was already stored. See atAnotherResolution.
+		prefix, err := l.readPrefix(stored, headerRead)
+		if err != nil {
+			return false, err
+		}
+		if same, decided := atAnotherResolution(prefix, e); decided {
+			if !same {
+				return false, fmt.Errorf("%w: %s", ErrConflictingEvidence, id)
+			}
+			return false, nil
+		}
 		canonical, err := evidence.Marshal(e)
 		if err != nil {
 			return false, fmt.Errorf("%w: %w", ErrInvalidEvidence, err)
@@ -326,6 +339,22 @@ func (l *File) readAt(r record) ([]byte, error) {
 		return nil, fmt.Errorf("reading ledger %s at %d: %w", l.path, r.offset, err)
 	}
 	return bytes.TrimRight(buf, "\n"), nil
+}
+
+// headerRead is how much of a stored record is read to find its header. The
+// header is a few hundred bytes; the rest is margin for a long source id.
+const headerRead = 4 << 10
+
+// readPrefix returns up to n bytes from the start of one stored record.
+func (l *File) readPrefix(r record, n int) ([]byte, error) {
+	if r.length < n {
+		n = r.length
+	}
+	buf := make([]byte, n)
+	if _, err := l.f.ReadAt(buf, r.offset); err != nil {
+		return nil, fmt.Errorf("reading ledger %s at %d: %w", l.path, r.offset, err)
+	}
+	return buf, nil
 }
 
 // Get retrieves accepted evidence by logical id.

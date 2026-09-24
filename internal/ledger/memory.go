@@ -82,6 +82,12 @@ func (m *Memory) Accept(ctx context.Context, e evidence.Envelope) (bool, error) 
 	// a conflict as redelivery is how an identity collision hides: the second
 	// transaction disappears and the ledger reports a healthy duplicate.
 	if stored, exists := m.byID[id]; exists {
+		if same, decided := atAnotherResolution(stored, e); decided {
+			if !same {
+				return false, fmt.Errorf("%w: %s", ErrConflictingEvidence, id)
+			}
+			return false, nil
+		}
 		if !bytes.Equal(stored, canonical) {
 			return false, fmt.Errorf("%w: %s", ErrConflictingEvidence, id)
 		}

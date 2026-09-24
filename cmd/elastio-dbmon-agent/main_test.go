@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
+	"math"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
+
+	"github.com/elastio/database-monitoring-agent/internal/limits"
 )
 
 func env(m map[string]string) *environment {
@@ -138,31 +142,50 @@ func TestTheDefaultLedgerFollowsStorageMountedAtTheOldPlace(t *testing.T) {
 	}
 }
 
-func TestTheCgroupMemoryLimit(t *testing.T) {
-	files := func(m map[string]string) func(string) ([]byte, error) {
-		return func(p string) ([]byte, error) {
-			if v, ok := m[p]; ok {
-				return []byte(v), nil
-			}
-			return nil, errors.New("no such file")
-		}
+// The limits found are applied, and the source of each is what the first
+// log line reports. Where each is found is internal/limits' test; this is
+// what the command does with it.
+func TestTheLimitsFoundAreApplied(t *testing.T) {
+	prevMem := debug.SetMemoryLimit(-1)
+	prevProcs := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() {
+		debug.SetMemoryLimit(prevMem)
+		runtime.GOMAXPROCS(prevProcs)
+	})
+	unset := func(string) string { return "" }
+
+	soft, from := applyMemoryLimit(unset, limits.Limits{MemoryBytes: 512 << 20, MemoryFrom: limits.FromECSMetadata})
+	if want := int64(512<<20) / 100 * 80; soft != want || from != limits.FromECSMetadata || debug.SetMemoryLimit(-1) != want {
+		t.Errorf("a 512 MiB task from the metadata set %d from %q, want %d from %q", soft, from, want, limits.FromECSMetadata)
 	}
-	for _, c := range []struct {
-		name  string
-		files map[string]string
-		want  int64
-		ok    bool
-	}{
-		{"v2", map[string]string{"/sys/fs/cgroup/memory.max": "536870912\n"}, 536870912, true},
-		{"v2 unlimited", map[string]string{"/sys/fs/cgroup/memory.max": "max\n"}, 0, false},
-		{"v1", map[string]string{"/sys/fs/cgroup/memory/memory.limit_in_bytes": "536870912\n"}, 536870912, true},
-		{"v1 unlimited", map[string]string{"/sys/fs/cgroup/memory/memory.limit_in_bytes": "9223372036854771712\n"}, 0, false},
-		{"none", nil, 0, false},
-	} {
-		got, ok := cgroupMemoryLimit(files(c.files))
-		if got != c.want || ok != c.ok {
-			t.Errorf("%s: %d %v, want %d %v", c.name, got, ok, c.want, c.ok)
+	if _, from := applyMemoryLimit(func(k string) string {
+		if k == "GOMEMLIMIT" {
+			return "300MiB"
 		}
+		return ""
+	}, limits.Limits{MemoryBytes: 512 << 20, MemoryFrom: limits.FromCgroup}); from != "GOMEMLIMIT" {
+		t.Errorf("an explicit GOMEMLIMIT reported as from %q", from)
+	}
+	debug.SetMemoryLimit(math.MaxInt64)
+	if soft, from := applyMemoryLimit(unset, limits.Limits{MemoryFrom: limits.FromNone}); from != limits.FromNone || soft != math.MaxInt64 {
+		t.Errorf("with no limit found the soft limit is %d from %q; nothing may be set", soft, from)
+	}
+
+	runtime.GOMAXPROCS(4)
+	if n, from := applyCPULimit(unset, limits.Limits{CPUMillis: 250, CPUFrom: limits.FromECSMetadata}); n != 1 || from != limits.FromECSMetadata {
+		t.Errorf("0.25 vCPU from the metadata gave GOMAXPROCS %d from %q, want 1", n, from)
+	}
+	runtime.GOMAXPROCS(4)
+	if n, from := applyCPULimit(unset, limits.Limits{CPUMillis: 250, CPUFrom: limits.FromParentCgroup}); n != 4 || from != "go-runtime" {
+		t.Errorf("a quota in a visible cgroup is the Go runtime's to apply; got %d from %q", n, from)
+	}
+	if n, from := applyCPULimit(func(k string) string {
+		if k == "GOMAXPROCS" {
+			return "4"
+		}
+		return ""
+	}, limits.Limits{CPUMillis: 250, CPUFrom: limits.FromECSMetadata}); n != 4 || from != "GOMAXPROCS" {
+		t.Errorf("an explicit GOMAXPROCS was overridden: %d from %q", n, from)
 	}
 }
 

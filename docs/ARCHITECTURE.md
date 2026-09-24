@@ -168,7 +168,7 @@ reader cannot `cd` into fails a test.
 | `internal/judge` | One window in, findings out. No clock, no connection | No |
 | `internal/minimize` | Row contents removed before the ledger; keys kept, non-integer key values hashed. Changes no finding, and the corpus proves it | No |
 | `internal/coverage` | A lost or missing slot as a finding. The boundary is the ledger's last accepted position, never the server's | Yes |
-| `internal/sizes` | `pg_class.reltuples` per published relation; -1 is absent, never zero | Yes |
+| `internal/sizes` | `pg_class.reltuples` per published relation, and when PostgreSQL last computed it; -1 is absent, never zero | Yes |
 | `internal/windower` | The ledger becomes judged windows; saves through the agent protocol and raises the acknowledgement floor on acceptance | No |
 | `internal/protocol` | `api/agent/openapi.yaml` as Go types. The JSON field names are the contract | No |
 | `internal/agent` | The forever loop: stream, judge, heartbeat, observe, with the server-floor acknowledgement rule. The only package that speaks HTTP | No |
@@ -319,6 +319,14 @@ ledger holds nothing past the floor. A token the server refuses stops
 reporting and never the stream: the ledger keeps filling, bounded by the
 window budget, and the backlog is judged when the token works again.
 
+**No transaction is held past a memory budget**, 30% of the Go memory limit.
+Past it the decoder counts rows per relation instead of holding them, the
+ledger stores the counts, the window is judged from them, and the window
+carries a `quell.oversized_transaction` observation naming the task memory
+that would have held it. A transaction too large to hold would otherwise kill
+the agent on every redelivery while the slot retained write-ahead log. See
+[`design/agent.md`](design/agent.md).
+
 **What leaves the host:** a registration, heartbeats, size samples
 (`reltuples` per relation), judged windows with per-relation counts and their
 findings, coverage gaps and retention observations. No row content and no
@@ -415,6 +423,13 @@ saves it.
 `reltuples` reads 0 as well. There is a race between Quell noticing destruction
 and the database forgetting how big the table was, which is why a sampler must
 **retain** what it read rather than re-derive it at verdict time.
+
+**And staleness is a property of the estimate, not of the read.** The same lag
+that saves the denominator makes the silent-collapse check wrong in the window
+*after* a large deletion: its before sample still counts the deleted rows. Each
+sample therefore carries when PostgreSQL computed it, and removals the stream
+carried after that moment are credited to the comparison
+([`design/enrichment.md`](design/enrichment.md)).
 
 **So: an all-clear requires a denominator the caller vouches for.** A *finding*
 needs no permission — destruction is destruction whatever the divisor — but

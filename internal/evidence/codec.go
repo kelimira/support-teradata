@@ -241,3 +241,45 @@ func ReadNDJSON(r io.Reader, opts ...ReadOption) ([]Envelope, error) {
 	}
 	return out, nil
 }
+
+// headerEnd is where an envelope's header ends in its canonical encoding:
+// the key of the changes array, which follows every field that identifies
+// the transaction. Every string value is escaped, so an unescaped quote
+// before "changes" can only be the field's own key.
+const headerEnd = `,"changes":`
+
+// Header parses the fields that identify a transaction -- source, lineage,
+// transaction ref, positions and commit time -- from the start of one
+// canonical envelope, without decoding its changes. prefix may be the whole
+// record or only its first few kilobytes. countsOnly reports whether the
+// record is a counts-only transaction. ok is false when prefix does not reach
+// the end of the header.
+//
+// It exists so a ledger can recognise a redelivered transaction without
+// decoding a record that may be as large as the transaction that could not
+// be held.
+func Header(prefix []byte) (e Envelope, countsOnly, ok bool) {
+	i := bytes.Index(prefix, []byte(headerEnd))
+	if i < 0 {
+		return Envelope{}, false, false
+	}
+	head := make([]byte, 0, i+1)
+	head = append(append(head, prefix[:i]...), '}')
+	if err := json.Unmarshal(head, &e); err != nil {
+		return Envelope{}, false, false
+	}
+	rest := prefix[i+len(headerEnd):]
+	countsOnly = bytes.HasPrefix(rest, []byte(`null,"counts_only":`))
+	return e, countsOnly, true
+}
+
+// SameTransaction reports whether two envelopes describe the same committed
+// transaction: the same identity, transaction ref, positions and commit time.
+// It says nothing about whether they carry the same changes.
+func (e Envelope) SameTransaction(o Envelope) bool {
+	return e.SchemaVersion == o.SchemaVersion &&
+		e.SourceID == o.SourceID && e.SourceType == o.SourceType && e.Lineage == o.Lineage &&
+		e.TransactionRef == o.TransactionRef &&
+		e.Begin == o.Begin && e.Commit == o.Commit &&
+		e.CommitTime.Time().Equal(o.CommitTime.Time())
+}

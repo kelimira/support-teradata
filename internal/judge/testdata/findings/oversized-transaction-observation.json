@@ -1,0 +1,76 @@
+{
+  "finding_id": "88264fc5110974f9",
+  "ruleset_version": "8",
+  "feature_version": "4",
+  "detector": "quell.oversized_transaction",
+  "source_id": "db-prod-01",
+  "verdict": "undecidable",
+  "severity": "none",
+  "tables": null,
+  "relations": [
+    "public.orders"
+  ],
+  "relations_touched": [
+    "public.orders"
+  ],
+  "rows_deleted": 0,
+  "relations_truncated": 0,
+  "proportion": 0,
+  "proportion_known": false,
+  "proportion_coverage": 0,
+  "observed": {
+    "first_destructive": {
+      "transaction_ref": "100000",
+      "commit_position": "0/1244",
+      "commit_time": "2026-08-19T02:14:07.318000Z"
+    },
+    "last_destructive": {
+      "transaction_ref": "100000",
+      "commit_position": "0/1244",
+      "commit_time": "2026-08-19T02:14:07.318000Z"
+    },
+    "destructive_transactions": 1,
+    "evidence_ids": [
+      "mal-01-mass-delete:1:0000000000001244"
+    ]
+  },
+  "window_closed_by": "idle 1m0s",
+  "oversized": {
+    "rows_by_relation": {
+      "public.orders": 572
+    },
+    "bytes_seen": 9152,
+    "memory_limit_bytes": 536870912,
+    "budget_bytes": 128849010,
+    "recommended_task_memory_mib": 2048,
+    "transactions": [
+      {
+        "transaction_ref": "100000",
+        "commit_position": "0/1244",
+        "commit_time": "2026-08-19T02:14:07.318000Z",
+        "changes": 572,
+        "bytes_seen": 9152,
+        "held_bytes": 292864000,
+        "relations": [
+          {
+            "relation": "public.orders",
+            "inserted": 0,
+            "updated": 0,
+            "deleted": 572,
+            "truncated": 0,
+            "bytes_seen": 9152
+          }
+        ]
+      }
+    ]
+  },
+  "benign_patterns_checked": [
+    {
+      "name": "transaction-budget",
+      "applied": true,
+      "suppresses": false,
+      "detail": "transaction 0/1244 changed 572 rows (public.orders 572 deleted): estimated 280 MiB to hold whole, against a budget of 123 MiB under a 512 MiB memory limit"
+    }
+  ],
+  "explanation": "transaction 0/1244 changed 572 rows (public.orders 572 deleted), too large for this agent to hold in memory (estimated 280 MiB against a budget of 123 MiB under a 512 MiB memory limit), so this window was judged from its row counts: proportions and declared limits applied, and the checks that match rows by identity did not. A task with 2048 MiB of memory would hold it whole"
+}

@@ -126,6 +126,9 @@ func (e Envelope) Validate() error {
 		}
 		validateChange(i, c, add)
 	}
+	if e.CountsOnly != nil {
+		validateCountsOnly(e, add)
+	}
 
 	if len(errs) == 0 {
 		return nil
@@ -246,6 +249,45 @@ func validateChange(i int, c Change, add func(field, reason string)) {
 		if len(c.Key) > 0 || len(c.Old) > 0 || len(c.New) > 0 {
 			add(at("operation"), "TRUNCATE is table-level and must carry no key, old or new values")
 		}
+	}
+}
+
+// validateCountsOnly holds a counts-only transaction to the same standard as
+// one carried change by change: every count names its relation, and the counts
+// add up to what the record says it saw.
+func validateCountsOnly(e Envelope, add func(field, reason string)) {
+	s := e.CountsOnly
+	if len(e.Changes) > 0 {
+		// Both at once would count every held change twice.
+		add("changes", "must be empty when counts_only is set; the counts already include every change")
+	}
+	if s.Reason == "" {
+		add("counts_only.reason", "is required; a transaction recorded without its changes must say why")
+	}
+	if s.BudgetBytes <= 0 {
+		add("counts_only.budget_bytes", "must be positive; a transaction is counted only when it crossed a budget")
+	}
+	if len(s.Relations) == 0 {
+		add("counts_only.relations", "is required; a transaction too large to hold changed at least one relation")
+	}
+	total := 0
+	for i, r := range s.Relations {
+		at := func(f string) string { return fmt.Sprintf("counts_only.relations[%d].%s", i, f) }
+		if r.Schema == "" {
+			add(at("schema"), "is required")
+		}
+		if r.Table == "" {
+			add(at("table"), "is required")
+		}
+		checkUTF8(at("schema"), r.Schema, add)
+		checkUTF8(at("table"), r.Table, add)
+		if r.Inserted < 0 || r.Updated < 0 || r.Deleted < 0 || r.Truncated < 0 || r.ValueBytes < 0 {
+			add(at("counts"), "must not be negative")
+		}
+		total += r.Inserted + r.Updated + r.Deleted + r.Truncated
+	}
+	if total != s.Changes {
+		add("counts_only.changes", fmt.Sprintf("is %d but the relations count %d; a total that disagrees with its parts is not a count", s.Changes, total))
 	}
 }
 

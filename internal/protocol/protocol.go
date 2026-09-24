@@ -62,6 +62,19 @@ type Heartbeat struct {
 	Stream         *Stream    `json:"stream,omitempty"`
 	Slot           *Slot      `json:"slot,omitempty"`
 	LastAcceptedAt *time.Time `json:"last_accepted_at,omitempty"`
+
+	// What the agent runs in, so the server can tell a customer when to size
+	// up. Each is absent when the agent cannot read it.
+	//
+	// MemoryLimitBytes is the task's or container's memory limit.
+	MemoryLimitBytes *int64 `json:"memory_limit_bytes,omitempty"`
+	// MemoryPeakBytes is the process's peak resident set size since it
+	// started: the kernel's VmHWM. Resident memory, not Go heap: it is the
+	// number the memory limit is enforced against.
+	MemoryPeakBytes *int64 `json:"memory_peak_bytes,omitempty"`
+	// TaskCPUMillis is the CPU limit in thousandths of a vCPU: 256 CPU units
+	// on Fargate is 250.
+	TaskCPUMillis *int64 `json:"task_cpu_millis,omitempty"`
 }
 
 // Stream is the replication connection as the agent sees it.

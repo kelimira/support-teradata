@@ -144,6 +144,10 @@ func (s *Source) TransformChanges(f func(evidence.Change) evidence.Change) {
 	s.stream.SetChangeTransform(f)
 }
 
+// SetBudget bounds how much of one open transaction is held; see
+// Stream.SetBudget. Call it before Envelopes.
+func (s *Source) SetBudget(b Budget) { s.stream.SetBudget(b) }
+
 // Envelopes streams committed transactions until the context is cancelled or
 // the transport ends. Both channels are closed on exit.
 //

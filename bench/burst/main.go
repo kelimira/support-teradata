@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"runtime/metrics"
 	"runtime/pprof"
 	"strconv"
@@ -35,6 +36,8 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/pipeline"
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/sizes"
+	"github.com/elastio/database-monitoring-agent/internal/sizing"
 	"github.com/elastio/database-monitoring-agent/internal/window"
 	"github.com/elastio/database-monitoring-agent/internal/windower"
 )
@@ -44,7 +47,17 @@ func main() {
 	inserts := flag.Int("insert", 500_000, "rows in the INSERT transaction")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile here")
 	heapProfile := flag.String("heapprofile", "", "write a heap profile, taken at the peak sample, here")
+	memory := flag.Int("memory", 512, "the task memory, MiB, to set GOMEMLIMIT and the transaction budget from as the agent does; 0 for neither")
 	flag.Parse()
+
+	var budget pgoutput.Budget
+	if *memory > 0 {
+		task := int64(*memory) << 20
+		debug.SetMemoryLimit(sizing.GoLimit(task))
+		budget = pgoutput.Budget{Bytes: sizing.TaskBudget(*memory), MemoryLimit: task}
+		fmt.Printf("task %d MiB: GOMEMLIMIT %d MiB, transaction budget %d MiB\n",
+			*memory, sizing.GoLimit(task)>>20, budget.Bytes>>20)
+	}
 
 	dir, err := os.MkdirTemp("", "dbmon-burst-")
 	must(err)
@@ -67,8 +80,8 @@ func main() {
 	w := &windower.Windower{
 		SourceID: "sys", Lineage: "sys-1", Ledger: led, Pruner: led, Store: store,
 		Policy: window.DefaultPolicy(),
-		Sizes: func(context.Context) (map[string]int, error) {
-			return map[string]int{"public.bench_burst": *deletes}, nil
+		Sizes: func(context.Context) (sizes.Estimate, error) {
+			return sizes.Estimate{Rows: map[string]int{"public.bench_burst": *deletes}}, nil
 		},
 		Quiet: func() (time.Duration, bool) { return 2 * time.Minute, true },
 	}
@@ -85,6 +98,7 @@ func main() {
 		t := &transport{}
 		msgs(t.add)
 		src := pgoutput.NewSource("sys", "sys-1", t)
+		src.SetBudget(budget)
 		// The agent minimises every change; how depends on the build.
 		var s interface {
 			Envelopes(context.Context) (<-chan evidence.Envelope, <-chan error)
@@ -92,7 +106,9 @@ func main() {
 		if pc, ok := any(src).(interface {
 			TransformChanges(func(evidence.Change) evidence.Change)
 		}); ok {
-			if mc, ok := any(m).(interface{ Change(evidence.Change) evidence.Change }); ok {
+			if mc, ok := any(m).(interface {
+				Change(evidence.Change) evidence.Change
+			}); ok {
 				pc.TransformChanges(mc.Change)
 				s = src
 			}
@@ -107,7 +123,7 @@ func main() {
 		var after runtime.MemStats
 		runtime.ReadMemStats(&after)
 		stage = append(stage, fmt.Sprintf("%-7s ingest %6.2fs  judge %6.2fs  allocs %d  alloc %.0f MiB",
-			name, ingested.Seconds(), (time.Since(start) - ingested).Seconds(),
+			name, ingested.Seconds(), (time.Since(start)-ingested).Seconds(),
 			after.Mallocs-before.Mallocs, float64(after.TotalAlloc-before.TotalAlloc)/(1<<20)))
 	}
 
@@ -139,6 +155,14 @@ func main() {
 	}
 	rows := *deletes + *inserts
 	fmt.Printf("windows %d, findings %v\n", len(store.windows), store.findings())
+	for _, w := range store.windows {
+		for _, f := range w.Findings {
+			if o := f.Oversized; o != nil {
+				fmt.Printf("oversized: %d transaction(s), held %d MiB estimated, budget %d MiB, recommended %d MiB\n",
+					len(o.Transactions), o.Transactions[0].HeldBytes>>20, o.BudgetBytes>>20, o.RecommendedTaskMemoryMiB)
+			}
+		}
+	}
 	heap, live := peak()
 	fmt.Printf("peak heap %.1f MiB, peak live heap %.1f MiB, allocs/row %.1f, alloc bytes/row %.0f\n",
 		float64(heap)/(1<<20), float64(live)/(1<<20), float64(total.Mallocs)/float64(rows), float64(total.TotalAlloc)/float64(rows))
@@ -267,7 +291,7 @@ func (s *store) findings() []string {
 	var out []string
 	for _, w := range s.windows {
 		for _, f := range w.Findings {
-			out = append(out, string(f.Detector)+"/"+string(f.Verdict))
+			out = append(out, string(f.Detector)+"/"+string(f.Verdict)+"/"+string(f.Severity))
 		}
 	}
 	return out
@@ -275,9 +299,9 @@ func (s *store) findings() []string {
 
 // pgoutput wire messages, as PostgreSQL sends them.
 
-func u16(v uint16) []byte { return binary.BigEndian.AppendUint16(nil, v) }
-func u32(v uint32) []byte { return binary.BigEndian.AppendUint32(nil, v) }
-func u64(v uint64) []byte { return binary.BigEndian.AppendUint64(nil, v) }
+func u16(v uint16) []byte  { return binary.BigEndian.AppendUint16(nil, v) }
+func u32(v uint32) []byte  { return binary.BigEndian.AppendUint32(nil, v) }
+func u64(v uint64) []byte  { return binary.BigEndian.AppendUint64(nil, v) }
 func cstr(s string) []byte { return append([]byte(s), 0) }
 
 var pgEpoch = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)

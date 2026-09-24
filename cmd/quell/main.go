@@ -456,6 +456,16 @@ func removedPerRelation(envelopes []evidence.Envelope, before map[string]int) ma
 				truncated[rel] = true
 			}
 		}
+		if co := e.CountsOnly; co != nil {
+			for _, r := range co.Relations {
+				if r.Deleted > 0 {
+					out[r.Relation()] += int64(r.Deleted)
+				}
+				if r.Truncated > 0 {
+					truncated[r.Relation()] = true
+				}
+			}
+		}
 	}
 	for rel := range truncated {
 		if n, ok := before[rel]; ok {

@@ -24,6 +24,17 @@ type Window struct {
 	SizesBefore map[string]int
 	SizesAfter  map[string]int
 
+	// CarriedBefore is rows the stream carried out of each relation BEFORE
+	// this window and after SizesBefore's estimate was made: removals the
+	// before size does not yet reflect. PostgreSQL's estimate moves only
+	// when the table is vacuumed or analysed, so after a large DELETE the
+	// next window's before size still counts the deleted rows. Without this
+	// they read as rows that vanished with no event, in the window after
+	// the one that carried them. Nil means none. It changes only the
+	// accounting for silent collapses; nothing about this window's own
+	// destruction.
+	CarriedBefore map[string]int64
+
 	// ClosedBy states why the window ended where it did. It is carried onto
 	// every finding so nothing downstream has to guess what a row-count limit
 	// was measured over.
@@ -45,7 +56,7 @@ func Findings(w Window) []rules.Finding {
 		collapses = enrich.Collapses(enrich.Compare(
 			snapshot(w.SizesBefore, 1),
 			snapshot(w.SizesAfter, 2),
-			removedPerRelation(w.Envelopes, w.SizesBefore)))
+			carried(removedPerRelation(w.Envelopes, w.SizesBefore), w.CarriedBefore)))
 	}
 
 	deletion := rules.EvaluateWithEnrichment(set, collapses, w.Config).
@@ -62,6 +73,9 @@ func Findings(w Window) []rules.Finding {
 		if f.Verdict != rules.VerdictNoDestruction {
 			out = append(out, f)
 		}
+	}
+	if o, ok := rules.EvaluateOversized(w.Envelopes); ok {
+		out = append(out, o.WithIdentity(w.SourceID))
 	}
 	for i := range out {
 		out[i].WindowClosedBy = w.ClosedBy
@@ -93,6 +107,16 @@ func removedPerRelation(envelopes []evidence.Envelope, before map[string]int) ma
 				truncated[rel] = true
 			}
 		}
+		if co := e.CountsOnly; co != nil {
+			for _, r := range co.Relations {
+				if r.Deleted > 0 {
+					out[r.Relation()] += int64(r.Deleted)
+				}
+				if r.Truncated > 0 {
+					truncated[r.Relation()] = true
+				}
+			}
+		}
 	}
 	for rel := range truncated {
 		if n, ok := before[rel]; ok {
@@ -100,4 +124,15 @@ func removedPerRelation(envelopes []evidence.Envelope, before map[string]int) ma
 		}
 	}
 	return out
+}
+
+// carried adds removals the stream carried before the window to what it
+// carried within it.
+func carried(within, before map[string]int64) map[string]int64 {
+	for rel, n := range before {
+		if n > 0 {
+			within[rel] += n
+		}
+	}
+	return within
 }
