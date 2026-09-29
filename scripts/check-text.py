@@ -27,7 +27,7 @@ FORBIDDEN.update({cp: "BIDIRECTIONAL CONTROL" for cp in range(0x202A, 0x202F)})
 FORBIDDEN.update({cp: "BIDIRECTIONAL ISOLATE" for cp in range(0x2066, 0x206A)})
 
 SUFFIXES = {".md", ".yml", ".yaml", ".txt", ".go", ".sql", ".json", ".py", ".sh"}
-SKIP_DIRS = {".git", "node_modules", "vendor", ".venv"}
+SKIP_DIRS = {".git", "node_modules", "vendor", ".venv", "third_party"}
 
 
 def scan(text):

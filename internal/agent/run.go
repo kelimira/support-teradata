@@ -23,16 +23,21 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/elastio/database-monitoring-agent/internal/content"
 	"github.com/elastio/database-monitoring-agent/internal/coverage"
+	"github.com/elastio/database-monitoring-agent/internal/ed"
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
 	"github.com/elastio/database-monitoring-agent/internal/ledger"
 	"github.com/elastio/database-monitoring-agent/internal/minimize"
 	"github.com/elastio/database-monitoring-agent/internal/pgoutput"
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
 	"github.com/elastio/database-monitoring-agent/internal/retention"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 	"github.com/elastio/database-monitoring-agent/internal/sizes"
 	"github.com/elastio/database-monitoring-agent/internal/sizing"
 	"github.com/elastio/database-monitoring-agent/internal/source"
@@ -92,9 +97,38 @@ type Config struct {
 	// For tests, which need a budget small enough to cross with a few rows.
 	TransactionBudget int64
 
+	// ContentAnalysis, when set, asks Elastio's encryption detector what the
+	// values each window rewrote now are. Nil turns it off, which is the
+	// default: it is the one part of the agent that holds row contents,
+	// in memory and briefly, and so it is opted into.
+	ContentAnalysis *ContentAnalysis
+
 	// Seams for tests. Nil means the real thing.
 	Dialer Dialer
 	Client *Client
+}
+
+// ContentAnalysis is how the agent reaches Elastio's encryption detector (ED).
+//
+// Values are sampled from each rewritten row as it is decoded, BEFORE the row
+// is minimised, and held in memory (content.Collector) -- never in the ledger,
+// never sent to the server. When a window closes, its sample is written to
+// ScratchDir, which ED shares at the same path, ED is asked, and the files are
+// removed. Only the verdict leaves the agent, as part of the finding.
+type ContentAnalysis struct {
+	// Addr is ED's gRPC address, host:port. In the Fargate task it is the
+	// sidecar, 127.0.0.1:50051.
+	Addr string
+	// ScratchDir is where a sample is written for ED to read. Task-local
+	// storage, never the ledger's.
+	ScratchDir string
+	// ColumnBytes and TotalBytes bound what is held in memory: per column,
+	// and altogether. Zero means content.DefaultColumnBytes and
+	// content.DefaultTotalBytes.
+	ColumnBytes, TotalBytes int
+
+	// Detector replaces the gRPC client, for tests.
+	Detector content.Detector
 }
 
 // Resources is the memory and CPU the agent runs with.
@@ -179,6 +213,11 @@ func Run(ctx context.Context, cfg Config) error {
 		r.budget.Bytes = cfg.TransactionBudget
 	}
 	cfg.Log.Printf("one open transaction is held up to %d bytes; past that it is judged from its row counts", r.budget.Bytes)
+	if ca := cfg.ContentAnalysis; ca != nil {
+		if err := r.contentAnalysis(ca); err != nil {
+			return err
+		}
+	}
 	return r.run(ctx, secret)
 }
 
@@ -214,6 +253,15 @@ type runtime struct {
 
 	// toggle says the disabled flag changed; the stream manager re-reads it.
 	toggle chan struct{}
+
+	// collector and analyzer are content analysis; collector is nil when it
+	// is off. lastVerdict is the answer for the window last asked about, so a
+	// window the server did not accept is judged the same way when retried:
+	// its sample was taken out of the collector the first time.
+	collector   *content.Collector
+	analyzer    content.Analyzer
+	lastThrough uint64
+	lastVerdict []rules.EncryptedColumn
 }
 
 func (r *runtime) run(parent context.Context, secret []byte) error {
@@ -261,6 +309,9 @@ func (r *runtime) run(parent context.Context, secret []byte) error {
 		// so a size estimate PostgreSQL has not yet refreshed is not read as
 		// rows that vanished (windower.carriedBefore).
 		HistoryPath: r.cfg.LedgerPath + ".removals",
+	}
+	if r.collector != nil {
+		w.Content = r.analyse
 	}
 
 	var jobs sync.WaitGroup
@@ -422,11 +473,19 @@ func (r *runtime) supervise(ctx context.Context, m *minimize.Minimizer) error {
 		r.setLive(clamp)
 		if t, ok := conn.(changeTransformer); ok {
 			// Minimised as each change is decoded, so an open transaction
-			// is never held with its row contents.
-			t.TransformChanges(m.Change)
-			return &minimizing{Replication: clamp, minimizer: m, atSource: true}, nil
+			// is never held with its row contents. Content analysis, when
+			// on, samples the change first: after this it has no values.
+			transform := m.Change
+			if col := r.collector; col != nil {
+				transform = func(c evidence.Change) evidence.Change {
+					col.Observe(content.Rewrite(c))
+					return m.Change(c)
+				}
+			}
+			t.TransformChanges(transform)
+			return &minimizing{Replication: clamp, minimizer: m, atSource: true, collector: r.collector}, nil
 		}
-		return &minimizing{Replication: clamp, minimizer: m}, nil
+		return &minimizing{Replication: clamp, minimizer: m, collector: r.collector}, nil
 	}, noting{Ledger: r.led, rt: r}, supervisor.Options{
 		Observe: func(e supervisor.Event) {
 			r.setLive(nil)
@@ -861,10 +920,15 @@ func (a *ackClamp) reack(ctx context.Context) error {
 // arrive minimised and pass straight through. Any other source's are
 // minimised here, whole, at commit. The result is the same envelope either
 // way; minimize.Minimizer.Change says why.
+//
+// With content analysis on, it also tells the collector where each
+// transaction ends: values observed before an envelope arrives belong to that
+// envelope's commit.
 type minimizing struct {
 	Replication
 	minimizer *minimize.Minimizer
 	atSource  bool
+	collector *content.Collector
 }
 
 // budgeted is a source that can bound how much of one open transaction it
@@ -880,22 +944,110 @@ type changeTransformer interface {
 }
 
 func (m *minimizing) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-chan error) {
-	if m.atSource {
+	if m.atSource && m.collector == nil {
 		return m.Replication.Envelopes(ctx)
 	}
 	in, errs := m.Replication.Envelopes(ctx)
 	out := make(chan evidence.Envelope)
 	go func() {
 		defer close(out)
+		if m.collector != nil {
+			// A stream that ends mid-transaction leaves values no commit
+			// will claim; they must not be filed under the next one.
+			defer m.collector.Discard()
+		}
 		for e := range in {
+			if m.collector != nil {
+				if !m.atSource {
+					for _, c := range e.Changes {
+						m.collector.Observe(content.Rewrite(c))
+					}
+				}
+				m.collector.Commit(e.Commit.Ordinal)
+			}
+			if !m.atSource {
+				e = m.minimizer.Envelope(e)
+			}
 			select {
-			case out <- m.minimizer.Envelope(e):
+			case out <- e:
 			case <-ctx.Done():
 				return
 			}
 		}
 	}()
 	return out, errs
+}
+
+// contentAnalysis prepares the collector and the analyser, and says so.
+func (r *runtime) contentAnalysis(ca *ContentAnalysis) error {
+	if ca.ScratchDir == "" {
+		return errors.New("content analysis needs a scratch directory the encryption detector shares")
+	}
+	if err := os.MkdirAll(ca.ScratchDir, 0o700); err != nil {
+		return fmt.Errorf("content analysis scratch directory: %w", err)
+	}
+	det := ca.Detector
+	if det == nil {
+		c, err := ed.New(ca.Addr)
+		if err != nil {
+			return err
+		}
+		det = c
+	}
+	perColumn, total := ca.ColumnBytes, ca.TotalBytes
+	if perColumn <= 0 {
+		perColumn = content.DefaultColumnBytes
+	}
+	if total <= 0 {
+		total = content.DefaultTotalBytes
+	}
+	r.collector = content.NewCollector(perColumn, total)
+	r.analyzer = content.Analyzer{
+		Detector: det, Dir: ca.ScratchDir,
+		MinBytes: content.DefaultMinBytes, MaxBytes: content.DefaultMaxBytes,
+		Timeout: content.DefaultTimeout,
+	}
+	r.log.Printf("content analysis is on: rewritten values are sampled in memory (at most %d bytes) and the encryption detector at %s is asked about them when a window closes; they are never stored", total, ca.Addr)
+	return nil
+}
+
+// analyse is the windower's Content: what the encryption detector says about
+// the values a closing window rewrote. It raises and never silences, so a
+// detector that cannot be reached costs the window its verdict and nothing
+// else -- and says so.
+func (r *runtime) analyse(ctx context.Context, closing []evidence.Envelope, through evidence.Position) []rules.EncryptedColumn {
+	if through.Ordinal == r.lastThrough && r.lastThrough != 0 {
+		return r.lastVerdict
+	}
+	values, thinned := r.collector.Take(through.Ordinal)
+	var enc []rules.EncryptedColumn
+	if len(values) > 0 {
+		v, err := r.analyzer.Analyze(ctx, values, thinned, content.Rewritten(closing))
+		switch {
+		case err != nil:
+			r.log.Printf("content analysis: %v; the window ending at %s is judged without it", err, through.Raw)
+		case v.Asked > 0:
+			r.log.Printf("content analysis: the encryption detector judged %d column(s) of the window ending at %s: %s",
+				v.Asked, through.Raw, describeAnswers(v.Answers))
+		}
+		enc = v.Encrypted
+	}
+	r.lastThrough, r.lastVerdict = through.Ordinal, enc
+	return enc
+}
+
+// describeAnswers names each column and its verdict, never a value.
+func describeAnswers(answers map[string]string) string {
+	cols := make([]string, 0, len(answers))
+	for c := range answers {
+		cols = append(cols, c)
+	}
+	sort.Strings(cols)
+	parts := make([]string, 0, len(cols))
+	for _, c := range cols {
+		parts = append(parts, c+" "+answers[c])
+	}
+	return strings.Join(parts, ", ")
 }
 
 // noting records when evidence last became durable, for the heartbeat.

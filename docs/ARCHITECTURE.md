@@ -176,7 +176,7 @@ reader cannot `cd` into fails a test.
 | Command | What it is |
 |---|---|
 | `cmd/quell-stream` | The connector. Owns the slot and the acknowledgement; writes the capture ledger; reports retention |
-| `cmd/elastio-dbmon-agent` | The customer-side process (the `quell-agent` of earlier releases): connector and detectors in one, for ever, reporting judged windows to a server. See **The agent** below |
+| `cmd/elastio-dbmon-agent` | The customer-side process (the `quell-agent` of earlier releases): connector and detectors in one, for ever, reporting judged windows to a server. With `ELASTIO_DBMON_ED_ADDR` set, asks the encryption detector beside it about each window's rewritten values ([`design/agent.md`](design/agent.md), "Content analysis"). See **The agent** below |
 | `cmd/quell` | The detectors. Judges a ledger — a file, or the bus with `-bus` — one finding per detector; `-json`, `-signal` |
 | `cmd/quell-publish` | Capture ledger → Redis Streams, in the platform's format |
 | `cmd/quell-ui` | The demo's incident view: the platform's own page, its endpoints answered directly |

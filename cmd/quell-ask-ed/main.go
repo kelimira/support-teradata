@@ -5,9 +5,8 @@
 //	quell-ask-ed -ed 127.0.0.1:50051 "$DIR/manifest.json" > verdicts.json
 //	quell -encryption verdicts.json < window.ndjson
 //
-// It calls ED the way the data plane does: over gRPC, against the server ED
-// publishes as public.ecr.aws/elastio-development/elastio-ed-server.
-// scripts/ed-server.sh runs that image. ED reads each file from its OWN
+// It calls ED over its gRPC contract, against ED's own server built from the
+// commit pinned at third_party/ed; scripts/ed-server.sh runs it. ED reads each file from its OWN
 // filesystem, so the directory quell-classify wrote must be visible to the
 // server at the same path -- ed-server.sh mounts it that way.
 //

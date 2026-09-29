@@ -143,9 +143,27 @@ jobs:
       # a TestLive, so the guard below fails if it skips. The image is public:
       # no credentials. ED reads files from its own filesystem, so the test's
       # directory is mounted at the same path.
+      # The ED this repository pins (third_party/ed). ed-server.sh pulls it
+      # from ECR Public when release-agent.yml has published that commit, and
+      # otherwise builds it from the submodule -- which is private, so the
+      # source is fetched with the elastio-read-app token.
+      - name: Mint a token that can read elastio/ed
+        id: ed-token
+        if: steps.detect.outputs.module == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.ELASTIO_READ_APP_ID }}
+          private-key: ${{ secrets.ELASTIO_READ_PRIVATE_KEY }}
+          owner: elastio
+          repositories: ed
+
       - name: Elastio encryption detector
         if: steps.detect.outputs.module == 'true'
+        env:
+          TOKEN: ${{ steps.ed-token.outputs.token }}
         run: |
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            submodule update --init third_party/ed
           mkdir -p "$RUNNER_TEMP/ed"
           bash scripts/ed-server.sh start "$RUNNER_TEMP/ed"
 

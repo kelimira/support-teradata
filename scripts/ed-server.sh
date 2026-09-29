@@ -1,32 +1,73 @@
 #!/usr/bin/env bash
-# Run Elastio's encryption detector (ED) the way the data plane does: the
-# gRPC server ED publishes, from its published image.
+# Run Elastio's encryption detector (ED): its gRPC server, built from the
+# elastio/ed commit this repository pins at third_party/ed.
 #
 #   bash scripts/ed-server.sh start DIR [DIR ...]   # serve, reading DIR
 #   bash scripts/ed-server.sh stop
 #   bash scripts/ed-server.sh status
+#   bash scripts/ed-server.sh image                 # print the image it would run
 #
 # ED reads each file from its OWN filesystem, by the path it is given, so every
-# DIR is mounted read-only at the same path inside the container. quell-ask-ed
-# then sends the paths quell-classify wrote, unchanged.
+# DIR is mounted read-only at the same path inside the container.
 #
-# ALWAYS CURRENT BY DEFAULT. omen-stack builds from elastio-ed-server:latest,
-# so this pulls :latest on every start -- what the data plane runs is what
-# Quell is tested against. Offline, it falls back to the copy already pulled.
-# Pin a version for a recording or a bisect:
+# WHICH ED. The one pinned here, the way the data plane pins it
+# (elastio/elastio docker/elastio-ed/ed.commit): a submodule at a commit, so
+# what is tested is what ships, and Dependabot proposes each new ED commit as
+# a pull request that CI tests against the detector it would build. The image
+# is found, in order:
 #
-#   QUELL_ED_IMAGE=public.ecr.aws/elastio-development/elastio-ed-server:0.12
+#   1. QUELL_ED_IMAGE, when set -- any image serving ED's gRPC contract.
+#   2. elastio-database-monitoring-ed:<pin>, as release-agent.yml publishes it
+#      for amd64 and arm64 on every push to master.
+#   3. Built here from third_party/ed with ED's own Dockerfile, when the
+#      submodule is checked out (git submodule update --init third_party/ed;
+#      elastio/ed is private).
 #
-# Environment: QUELL_ED_IMAGE, QUELL_ED_PORT (50051), QUELL_ED_NAME (quell-ed),
-# QUELL_ED_PULL (always | never).
+# It runs on this machine's own architecture: ED builds for both.
+#
+# Environment: QUELL_ED_IMAGE, QUELL_ED_PORT (50051), QUELL_ED_NAME (quell-ed).
 set -uo pipefail
 
-IMAGE="${QUELL_ED_IMAGE:-public.ecr.aws/elastio-development/elastio-ed-server:latest}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${QUELL_ED_PORT:-50051}"
 NAME="${QUELL_ED_NAME:-quell-ed}"
-PULL="${QUELL_ED_PULL:-always}"
+REPO="public.ecr.aws/elastio-development/elastio-database-monitoring-ed"
 
 die() { echo "ed-server: $*" >&2; exit 1; }
+
+# The pinned commit, from the index: known whether or not the submodule is
+# checked out.
+pin() {
+  git -C "$ROOT" ls-tree HEAD third_party/ed 2>/dev/null | awk '{print substr($3,1,12)}'
+}
+
+# resolve prints the image to run, pulling or building it if it must.
+resolve() {
+  if [ -n "${QUELL_ED_IMAGE:-}" ]; then
+    docker image inspect "$QUELL_ED_IMAGE" >/dev/null 2>&1 ||
+      docker pull -q "$QUELL_ED_IMAGE" >/dev/null 2>&1 ||
+      die "could not pull $QUELL_ED_IMAGE"
+    echo "$QUELL_ED_IMAGE"; return
+  fi
+  local p; p="$(pin)"
+  [ -n "$p" ] || die "no ED commit is pinned at third_party/ed"
+  local published="$REPO:$p" local_tag="elastio-database-monitoring-ed:$p"
+  if docker image inspect "$published" >/dev/null 2>&1 ||
+     docker pull -q "$published" >/dev/null 2>&1; then
+    echo "$published"; return
+  fi
+  if docker image inspect "$local_tag" >/dev/null 2>&1; then
+    echo "$local_tag"; return
+  fi
+  [ -f "$ROOT/third_party/ed/Dockerfile" ] ||
+    die "ED $p is not published and third_party/ed is not checked out; run: git submodule update --init third_party/ed"
+  local have; have="$(git -C "$ROOT/third_party/ed" rev-parse HEAD 2>/dev/null | cut -c1-12)"
+  [ "$have" = "$p" ] || die "third_party/ed is at ${have:-nothing}, the pin is $p; run: git submodule update third_party/ed"
+  echo "ed-server: building ED $p from third_party/ed (a few minutes, once)" >&2
+  docker build -q -t "$local_tag" "$ROOT/third_party/ed" >/dev/null || die "could not build ED from third_party/ed"
+  echo "$local_tag"
+}
+
 command -v docker >/dev/null || die "docker not found"
 docker info >/dev/null 2>&1 || die "docker is not running"
 
@@ -40,17 +81,10 @@ start)
     abs="$(cd "$d" && pwd)"
     mounts+=(-v "$abs:$abs:ro")
   done
-
-  if [ "$PULL" = "always" ]; then
-    # The image is published for amd64 only; on arm64 it runs emulated.
-    docker pull -q --platform linux/amd64 "$IMAGE" >/dev/null 2>&1 ||
-      { docker image inspect "$IMAGE" >/dev/null 2>&1 &&
-          echo "ed-server: could not pull $IMAGE; using the copy already here" >&2 ||
-          die "could not pull $IMAGE and there is no local copy"; }
-  fi
+  IMAGE="$(resolve)" || exit 1
 
   docker rm -f "$NAME" >/dev/null 2>&1
-  docker run -d --name "$NAME" --platform linux/amd64 \
+  docker run -d --name "$NAME" \
     -p "127.0.0.1:$PORT:80" "${mounts[@]}" \
     "$IMAGE" --host 0.0.0.0 --port 80 --metrics-port 8080 >/dev/null ||
     die "could not start $IMAGE"
@@ -59,8 +93,7 @@ start)
   # connection before anything behind it is listening.
   for _ in $(seq 1 60); do
     if docker logs "$NAME" 2>&1 | grep -q 'Server started'; then
-      digest=$(docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}' 2>/dev/null)
-      echo "ed-server: $NAME on 127.0.0.1:$PORT (${digest:-$IMAGE})" >&2
+      echo "ed-server: $NAME on 127.0.0.1:$PORT ($IMAGE, $(docker inspect -f '{{.Platform}}' "$NAME" 2>/dev/null) $(docker image inspect -f '{{.Architecture}}' "$IMAGE" 2>/dev/null))" >&2
       exit 0
     fi
     [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = "true" ] || break
@@ -75,8 +108,11 @@ stop)
 status)
   docker inspect -f '{{.State.Status}} {{.Config.Image}}' "$NAME" 2>/dev/null || { echo "not running"; exit 1; }
   ;;
+image)
+  resolve
+  ;;
 *)
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
   ;;
 esac

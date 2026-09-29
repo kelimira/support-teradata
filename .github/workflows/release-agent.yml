@@ -19,6 +19,20 @@ name: Release agent
 # image-signing key; --recursive also signs each per-platform image, as
 # sign_image does for the per-arch digest and the manifest.
 #
+# The same run publishes Elastio's encryption detector, built here from the
+# elastio/ed commit pinned at third_party/ed, the way elastio/elastio builds
+# `8ball` for elastio-bg-job (docker/elastio-ed): ED's own Dockerfile, both
+# platforms, one manifest list, signed the same way.
+#
+#   push to master    -> public.ecr.aws/elastio-development/elastio-database-monitoring-ed:<ed-commit-12>
+#   tag agent-vX.Y.Z  -> public.ecr.aws/elastio/elastio-database-monitoring-ed:<ed-commit-12>
+#                        public.ecr.aws/elastio/elastio-database-monitoring-ed:X.Y.Z
+#
+# Keyed by the ED commit, so a push that does not move the pin finds the image
+# already there and builds nothing. elastio/ed is private: the source is
+# fetched with a token minted from the elastio-read-app GitHub App, the same
+# org secrets elastio/elastio uses for it.
+#
 # Each account's Github-Actions-OIDC-Role must list this repository and ref in
 # its subjects, the ECR Public repository must exist in that account, and the
 # signing-key org variables must be visible to this repository.
@@ -145,4 +159,134 @@ jobs:
           {
             echo "**${IMAGE_NAME}** (signed, \`${DIGEST}\`)"
             while read -r tag; do echo "- \`${tag}\`"; done <<<"$TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ed:
+    name: Build, push and sign the encryption detector
+    runs-on: ubuntu-latest
+    env:
+      ED_IMAGE_NAME: elastio-database-monitoring-ed
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pinned ED commit
+        id: pin
+        run: |
+          commit=$(git ls-tree HEAD third_party/ed | awk '{print $3}')
+          if [ -z "$commit" ]; then
+            echo "::error::no elastio/ed commit is pinned at third_party/ed"
+            exit 1
+          fi
+          repo="public.ecr.aws/${AWS_ECR_PUBLIC_REGISTRY}/${ED_IMAGE_NAME}"
+          key="${commit::12}"
+          tags="${repo}:${key}"
+          if [[ "$GITHUB_REF" == refs/tags/agent-v* ]]; then
+            tags+=$'\n'"${repo}:${GITHUB_REF_NAME#agent-v}"
+          fi
+          {
+            echo "commit=${commit}"
+            echo "key=${key}"
+            echo "repo=${repo}"
+            echo "tags<<EOF"
+            echo "${tags}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check the signing key is configured
+        run: |
+          if [ -z "$IMAGE_SIGNING_KEY_ARN" ]; then
+            echo "::error::the aws_elastio_{prod,dev}_artifacts_signing_key_arn org variable is not visible to this repository"
+            exit 1
+          fi
+
+      - name: Configure AWS credentials for the artifacts account
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Log in to ECR Public
+        run: |
+          aws ecr-public get-login-password --region us-east-1 \
+            | docker login --username AWS --password-stdin "public.ecr.aws/${AWS_ECR_PUBLIC_REGISTRY}"
+
+      # On master, an ED commit already published is not built again. A
+      # release tag always pushes, because it adds the agent's version tag.
+      - name: Already published?
+        id: cached
+        env:
+          IMAGE: ${{ steps.pin.outputs.repo }}:${{ steps.pin.outputs.key }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/agent-v* ]] && docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "**${ED_IMAGE_NAME}** \`${IMAGE}\` already published; nothing built" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint a token that can read elastio/ed
+        if: steps.cached.outputs.hit != 'true'
+        id: token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.ELASTIO_READ_APP_ID }}
+          private-key: ${{ secrets.ELASTIO_READ_PRIVATE_KEY }}
+          owner: elastio
+          repositories: ed
+
+      - name: Fetch the pinned ED source
+        if: steps.cached.outputs.hit != 'true'
+        env:
+          TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            submodule update --init --depth 1 third_party/ed || {
+            # --depth 1 cannot fetch a commit that is not a branch tip.
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+              submodule update --init third_party/ed
+          }
+          test "$(git -C third_party/ed rev-parse HEAD)" = "${{ steps.pin.outputs.commit }}"
+
+      - if: steps.cached.outputs.hit != 'true'
+        uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.4.1
+      - if: steps.cached.outputs.hit != 'true'
+        uses: docker/setup-qemu-action@v3
+      - if: steps.cached.outputs.hit != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        if: steps.cached.outputs.hit != 'true'
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: third_party/ed
+          file: third_party/ed/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/elastio/ed
+            org.opencontainers.image.revision=${{ steps.pin.outputs.commit }}
+          tags: ${{ steps.pin.outputs.tags }}
+
+      - name: Sign
+        if: steps.cached.outputs.hit != 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPO: ${{ steps.pin.outputs.repo }}
+          KEY: ${{ steps.pin.outputs.key }}
+          COMMIT: ${{ steps.pin.outputs.commit }}
+        run: |
+          cosign sign --yes --recursive \
+            --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" \
+            --annotations "git-hash=${GITHUB_SHA}" \
+            --annotations "ed-commit=${COMMIT}" \
+            --annotations "original-image=${REPO}:${KEY}" \
+            "${REPO}@${DIGEST}"
+          {
+            echo "**${ED_IMAGE_NAME}** (elastio/ed ${COMMIT::12}, signed, \`${DIGEST}\`)"
+            while read -r tag; do echo "- \`${tag}\`"; done <<<"${{ steps.pin.outputs.tags }}"
           } >> "$GITHUB_STEP_SUMMARY"

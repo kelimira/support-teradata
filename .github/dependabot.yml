@@ -1,0 +1,16 @@
+# Keeps Elastio's encryption detector current. third_party/ed pins an
+# elastio/ed commit (the way elastio/elastio pins it in
+# docker/elastio-ed/ed.commit); Dependabot proposes each new commit as a pull
+# request, and CI builds that ED and runs the contract tests against it before
+# anything merges. elastio/ed is private: the organisation must grant
+# Dependabot access to it (Settings > Code security > Dependabot > Grant
+# Dependabot access to private repositories).
+version: 2
+updates:
+  - package-ecosystem: gitsubmodule
+    directory: /
+    schedule:
+      interval: daily
+    labels: [dependencies, encryption-detector]
+    commit-message:
+      prefix: "deps(ed):"

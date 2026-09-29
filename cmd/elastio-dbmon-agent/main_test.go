@@ -216,3 +216,38 @@ func TestLogLinesAreJSONAndNameTheAgent(t *testing.T) {
 		t.Errorf("text format: %q", buf.String())
 	}
 }
+
+// Content analysis is off unless the detector is named, and naming it is all
+// it takes: the scratch directory has a default the image creates.
+func TestContentAnalysisIsOptedInto(t *testing.T) {
+	cfg, err := configFromEnv(env(complete), nothingExists)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ContentAnalysis != nil {
+		t.Fatalf("content analysis is on with no detector named: %+v", cfg.ContentAnalysis)
+	}
+	cfg, err = configFromEnv(env(with(complete, "ELASTIO_DBMON_ED_ADDR", "127.0.0.1:50051")), nothingExists)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := cfg.ContentAnalysis
+	if ca == nil || ca.Addr != "127.0.0.1:50051" || ca.ScratchDir != "/var/lib/elastio-dbmon-ed" {
+		t.Fatalf("got %+v", ca)
+	}
+	cfg, _ = configFromEnv(env(with(complete, "ELASTIO_DBMON_ED_ADDR", "ed:80", "ELASTIO_DBMON_ED_SCRATCH_DIR", "/scratch")), nothingExists)
+	if cfg.ContentAnalysis.ScratchDir != "/scratch" {
+		t.Errorf("scratch directory %q", cfg.ContentAnalysis.ScratchDir)
+	}
+}
+
+// A window's values are never kept, so the scratch directory must not be the
+// ledger's durable storage -- refused, not warned about.
+func TestTheScratchDirectoryIsNeverTheLedgers(t *testing.T) {
+	for _, dir := range []string{"/var/lib/elastio-dbmon", "/var/lib/elastio-dbmon/ed"} {
+		_, err := configFromEnv(env(with(complete, "ELASTIO_DBMON_ED_ADDR", "ed:80", "ELASTIO_DBMON_ED_SCRATCH_DIR", dir)), nothingExists)
+		if err == nil || !strings.Contains(err.Error(), "ED_SCRATCH_DIR") {
+			t.Errorf("%s was accepted as scratch space: %v", dir, err)
+		}
+	}
+}

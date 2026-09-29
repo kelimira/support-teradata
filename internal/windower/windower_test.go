@@ -477,3 +477,80 @@ func TestAFirstTickAfterARestartNeverDecodesMoreThanTheBudget(t *testing.T) {
 		t.Error("nothing was ever read")
 	}
 }
+
+// CONTENT ANALYSIS REACHES THE FINDING. What the analyser says about a
+// closing window goes into the rule stage for that window, and the finding the
+// server receives carries it: the encrypted columns and the check that raised.
+func TestWhatTheAnalyserSaysReachesTheFinding(t *testing.T) {
+	envelopes, sizes := scenario(t, "mal-14-in-place-overwrite")
+	r := newRig(t, sizes)
+	w := r.windower(envelopes[0].SourceID, envelopes[0].Lineage)
+	var asked []evidence.Position
+	w.Content = func(_ context.Context, closing []evidence.Envelope, through evidence.Position) []rules.EncryptedColumn {
+		asked = append(asked, through)
+		if len(closing) != len(envelopes) {
+			t.Errorf("the analyser was shown %d transactions of a %d-transaction window", len(closing), len(envelopes))
+		}
+		return []rules.EncryptedColumn{{Relation: "public.accounts", Column: "iban", Rows: 360, Sampled: true}}
+	}
+	r.accept(envelopes...)
+	r.quiet = 2 * time.Minute
+	r.tick(w)
+
+	if len(asked) != 1 || asked[0].Ordinal != envelopes[len(envelopes)-1].Commit.Ordinal {
+		t.Fatalf("the analyser was asked through %v, want the window's last commit %d", asked, envelopes[len(envelopes)-1].Commit.Ordinal)
+	}
+	f := overwrite(t, r.store)
+	if len(f.Encrypted) != 1 || f.Encrypted[0].Column != "iban" {
+		t.Errorf("the finding carries %+v, want the analyser's verdict", f.Encrypted)
+	}
+	if !hasCheck(f, "content-analysis") {
+		t.Errorf("the finding records no content-analysis check: %+v", f.Checks)
+	}
+}
+
+// NO ANALYSER, NO CHANGE. The same window without one is judged exactly as it
+// always was -- and an analyser that answers nothing, because it failed, is
+// the same as none.
+func TestNoAnalyserAndASilentOneJudgeAlike(t *testing.T) {
+	envelopes, sizes := scenario(t, "mal-14-in-place-overwrite")
+	judgeWith := func(content func(context.Context, []evidence.Envelope, evidence.Position) []rules.EncryptedColumn) rules.Finding {
+		r := newRig(t, sizes)
+		w := r.windower(envelopes[0].SourceID, envelopes[0].Lineage)
+		w.Content = content
+		r.accept(envelopes...)
+		r.quiet = 2 * time.Minute
+		r.tick(w)
+		return overwrite(t, r.store)
+	}
+	none := judgeWith(nil)
+	silent := judgeWith(func(context.Context, []evidence.Envelope, evidence.Position) []rules.EncryptedColumn { return nil })
+	if none.FindingID != silent.FindingID || none.Verdict != silent.Verdict {
+		t.Errorf("a silent analyser changed the finding: %s/%s against %s/%s", silent.FindingID, silent.Verdict, none.FindingID, none.Verdict)
+	}
+	if hasCheck(none, "content-analysis") || len(none.Encrypted) != 0 {
+		t.Error("a window judged with no analyser records content analysis")
+	}
+}
+
+func overwrite(t *testing.T, s *memStore) rules.Finding {
+	t.Helper()
+	for _, w := range s.windows {
+		for _, f := range w.Findings {
+			if f.Detector == rules.DetectorBulkOverwrite {
+				return f
+			}
+		}
+	}
+	t.Fatal("no overwrite finding was saved")
+	return rules.Finding{}
+}
+
+func hasCheck(f rules.Finding, name string) bool {
+	for _, c := range f.Checks {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
+}

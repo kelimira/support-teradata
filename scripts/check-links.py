@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-SKIP_DIRS = {".git", "node_modules", "vendor", ".venv"}
+SKIP_DIRS = {".git", "node_modules", "vendor", ".venv", "third_party"}
 
 
 def links_in(text):

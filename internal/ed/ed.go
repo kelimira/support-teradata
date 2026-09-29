@@ -1,6 +1,6 @@
-// Package ed calls Elastio's encryption detector (ED) the way the data plane
-// does: over gRPC, against the EncryptionDetector service ED publishes as
-// public.ecr.aws/elastio-development/elastio-ed-server.
+// Package ed calls Elastio's encryption detector (ED) over gRPC: the
+// EncryptionDetector service of ED's own server, built from the elastio/ed
+// commit pinned at third_party/ed.
 //
 // THE CONTRACT IS ED'S PROTO, NOT ITS CODE. The earlier stand-in imported ED's
 // Python modules from a local checkout, which is an internal layout that ED
@@ -13,8 +13,8 @@
 // an HTTP/2 POST of one length-prefixed protobuf message, and the standard
 // library speaks unencrypted HTTP/2 since Go 1.24. What that costs is that a
 // change to ED's proto is not a compile error here -- so the integration test
-// runs against the published image, in CI and nightly against :latest, and a
-// contract change fails there instead.
+// runs against the pinned ED in CI and nightly -- and against each new ED
+// commit Dependabot proposes -- and a contract change fails there instead.
 //
 // ED resolves a file path ON ITS OWN FILESYSTEM. The caller and the server
 // must share the directory, at the same path; scripts/ed-server.sh mounts it

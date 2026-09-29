@@ -34,7 +34,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     -o /out/elastio-dbmon-agent ./cmd/elastio-dbmon-agent
 # An empty directory to copy into the final stage with the right owner; the
 # distroless image has no shell, so it cannot be created there.
-RUN mkdir -p /out/var/lib/elastio-dbmon
+RUN mkdir -p /out/var/lib/elastio-dbmon /out/var/lib/elastio-dbmon-ed
 
 # distroless nonroot is uid:gid 65532:65532. The Fargate Terraform module, in
 # elastio/elastio-stack under database-monitoring/terraform, pins the same
@@ -48,6 +48,11 @@ LABEL org.opencontainers.image.title="elastio-dbmon-agent" \
       org.opencontainers.image.version="${VERSION}"
 COPY --from=build /out/elastio-dbmon-agent /usr/local/bin/elastio-dbmon-agent
 COPY --from=build --chown=65532:65532 /out/var/lib/elastio-dbmon /var/lib/elastio-dbmon
+# Content analysis scratch (ELASTIO_DBMON_ED_SCRATCH_DIR): a window's sample,
+# written for the encryption detector sidecar and removed once it answers.
+# Its own volume, never the ledger's, so it can be task-local storage.
+COPY --from=build --chown=65532:65532 /out/var/lib/elastio-dbmon-ed /var/lib/elastio-dbmon-ed
 USER nonroot:nonroot
 VOLUME /var/lib/elastio-dbmon
+VOLUME /var/lib/elastio-dbmon-ed
 ENTRYPOINT ["/usr/local/bin/elastio-dbmon-agent"]

@@ -13,8 +13,8 @@ import (
 
 // The contract test: this client against ED's published server. The
 // encoding here is written by hand, so this is what proves it matches the
-// proto -- and run nightly against :latest, it is what notices when ED
-// changes.
+// proto -- and run against every ED commit Dependabot proposes, it is what
+// notices when ED changes.
 //
 //	bash scripts/ed-server.sh start "$DIR"
 //	QUELL_ED_ADDR=127.0.0.1:50051 QUELL_ED_DIR="$DIR" go test ./internal/ed -run Live
@@ -99,8 +99,11 @@ func TestLiveProseIsNotEncrypted(t *testing.T) {
 	c, dir := liveClient(t)
 	prose := strings.Repeat("Invoice 4471 for Acme Corp, net thirty days, paid by wire. ", 1200)
 	r := analyze(t, c, writeFile(t, dir, []byte(prose)), Parameters{CSThreshold: 2048})
-	if r.Classification == Encrypted {
-		t.Fatalf("prose classified ENCRYPTED: %s", r.ReportJSON)
+	// NOT_ENCRYPTED, stated -- not merely "anything but ENCRYPTED". A server
+	// that could not see the file answers FILE_NOT_FOUND, and a test that
+	// accepted that passed against a detector with the wrong mount.
+	if r.Classification != NotEncrypted {
+		t.Fatalf("prose classified %s: %s", r.Classification, r.ReportJSON)
 	}
 }
 

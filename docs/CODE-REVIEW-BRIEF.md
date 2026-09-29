@@ -75,14 +75,15 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/minimize` | 153 | 315 | Row contents removed before the ledger; every finding provably identical with and without it |
 | `internal/coverage` | 127 | 132 | A lost or missing slot as a finding, worded for a customer |
 | `internal/sizes` | 119 | 78 | `pg_class.reltuples` per published relation, and when PostgreSQL last computed it; -1 is absent, never zero |
-| `internal/windower` | 671 | 843 | The ledger becomes judged windows; holds nothing a restart cannot rebuild, except a small log of what judged windows removed, kept beside the ledger so a stale size estimate is not read as a loss |
+| `internal/windower` | 683 | 920 | The ledger becomes judged windows; holds nothing a restart cannot rebuild, except a small log of what judged windows removed, kept beside the ledger so a stale size estimate is not read as a loss |
 | `internal/protocol` | 239 | 0 | `api/agent/openapi.yaml` as Go types; the JSON names are the contract. No logic to test |
-| `internal/agent` | 1538 | 1370 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
+| `internal/agent` | 1690 | 1687 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
 | `internal/sizing` | 86 | 52 | The arithmetic between a task's memory and the largest transaction held whole; one place, so the budget and the recommendation cannot disagree |
 | `internal/limits` | 262 | 198 | The memory and CPU the agent was given: its cgroup, the cgroups above it, or the ECS task metadata, because a Fargate task's limit is not in the container's own cgroup |
-| `internal/ed` | 339 | 453 | Elastio's encryption detector, called over its published gRPC contract the way the data plane calls it; the protobuf is hand-encoded, so the contract test runs against the real image |
+| `internal/ed` | 339 | 456 | Elastio's encryption detector, called over its published gRPC contract the way the data plane calls it; the protobuf is hand-encoded, so the contract test runs against the real image |
+| `internal/content` | 623 | 526 | The values a window rewrote, gathered for the encryption detector: two gates, decoding, and in the agent a bounded in-memory sample taken before minimising. Nothing here reaches the ledger; only the verdict leaves |
 
-184 Go files, 696 test functions, 27 corpus scenarios, 10 commands. Every figure in this section is recomputed by
+192 Go files, 715 test functions, 27 corpus scenarios, 10 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -310,8 +311,8 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 696 test functions,
-184 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
+people act on. The figures here: 20 captures, 27 scenarios, 715 test functions,
+192 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
 A mutation that fails to compile does not count.

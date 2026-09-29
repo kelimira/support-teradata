@@ -111,6 +111,15 @@ type Windower struct {
 	// Log is told what the windower chose not to do and why. Nil is allowed.
 	Log func(format string, args ...any)
 
+	// Content, when set, is asked what the values a closing window rewrote
+	// now are -- Elastio's encryption detector, in the agent -- and its
+	// answer goes into the rule stage as rules.Config.Encrypted for that
+	// window alone. It can only raise: whatever it returns, including nothing
+	// because it failed, no finding is withheld. Through is the window's last
+	// commit, so the values it holds for later windows stay where they are.
+	// Nil means no content analysis, which is the default.
+	Content func(ctx context.Context, closing []evidence.Envelope, through evidence.Position) []rules.EncryptedColumn
+
 	// HistoryPath, when set, is where the log of what judged windows removed
 	// is kept across restarts; see carriedBefore. Empty keeps it in memory,
 	// and a restart then starts it empty.
@@ -264,6 +273,9 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 		return err
 	}
 	after, afterID := w.sample(ctx)
+	if w.Content != nil {
+		cfg.Encrypted = w.Content(ctx, closing, closing[n-1].Commit)
+	}
 
 	bytes := 0
 	for _, m := range w.open[:n] {

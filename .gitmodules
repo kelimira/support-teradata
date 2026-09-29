@@ -1,0 +1,3 @@
+[submodule "third_party/ed"]
+	path = third_party/ed
+	url = https://github.com/elastio/ed.git

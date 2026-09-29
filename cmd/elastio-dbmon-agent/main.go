@@ -52,6 +52,12 @@
 //	                            when unset one is generated and kept beside the
 //	                            ledger
 //	ELASTIO_DBMON_LOG_FORMAT    json (default) or text
+//	ELASTIO_DBMON_ED_ADDR       Elastio's encryption detector, host:port; when
+//	                            set, content analysis is on (default: off)
+//	ELASTIO_DBMON_ED_SCRATCH_DIR  where a window's sample is written for the
+//	                            detector to read, at the same path in both
+//	                            containers; default /var/lib/elastio-dbmon-ed.
+//	                            Task-local storage, never the ledger's
 //
 // Every variable before ELASTIO_DBMON_LOG_FORMAT is also read under its old
 // name, QUELL_ in place of ELASTIO_DBMON_, so an agent deployed before 0.1.5
@@ -88,6 +94,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -105,6 +112,11 @@ const name = "elastio-dbmon-agent"
 // version is what the X-Quell-Agent header carries. Set at build time with
 // -ldflags "-X main.version=...".
 var version = "dev"
+
+// edScratchDir is where content analysis writes a window's sample for the
+// encryption detector. The image creates it, owned by the agent's user, so a
+// task-local volume mounted there is writable.
+const edScratchDir = "/var/lib/elastio-dbmon-ed"
 
 // Where the ledger lives when nothing says. legacyLedgerDir is where agents
 // before 0.1.5 kept it; see defaultLedgerPath.
@@ -217,6 +229,19 @@ func configFromEnv(env *environment, exists func(string) bool) (agent.Config, er
 			return cfg, errors.New(prefix + "HASH_SECRET must be at least 32 bytes; a short one makes hashed keys recoverable by enumeration")
 		}
 		cfg.HashSecret = []byte(s)
+	}
+	// CONTENT ANALYSIS IS OPTED INTO. It is the one part of the agent that
+	// holds row contents, in memory and briefly, so naming the detector is
+	// what turns it on.
+	if addr := env.lookup("ED_ADDR"); addr != "" {
+		dir := env.lookup("ED_SCRATCH_DIR")
+		if dir == "" {
+			dir = edScratchDir
+		}
+		if dir == filepath.Dir(cfg.LedgerPath) || strings.HasPrefix(dir, filepath.Dir(cfg.LedgerPath)+"/") {
+			return cfg, errors.New(prefix + "ED_SCRATCH_DIR must not be inside the ledger's directory: that is durable storage, and a window's values must never be kept")
+		}
+		cfg.ContentAnalysis = &agent.ContentAnalysis{Addr: addr, ScratchDir: dir}
 	}
 	var missing []string
 	for _, v := range []struct{ name, value string }{

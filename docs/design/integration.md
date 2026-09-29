@@ -307,32 +307,44 @@ holds no network connection, so the same evidence still produces the same
 finding, and a finding stays defensible months later. Table sizes are handled
 exactly this way and for exactly this reason.
 
-**The analyser is ED, called the way the data plane calls it.** `omen-stack`
-takes ED's gRPC server from `public.ecr.aws/elastio-development/elastio-ed-server`
-and `omen` calls it through `ed-client`; `cmd/quell-ask-ed` makes the same
-`EncryptionDetector.AnalyzeFile` call (`internal/ed`) against the same image,
-which `scripts/ed-server.sh` runs. The contract is ED's proto
-(`elastio/ed`, `protos/encryption_detector.proto`) and nothing else — the
-earlier stand-in imported ED's Python modules from a local checkout, an internal
-layout ED has since replaced with a native engine, and it ran on one machine.
+**The analyser is ED, built from the commit this repository pins.** The
+contract is ED's proto (`elastio/ed`, `protos/encryption_detector.proto`) and
+nothing else: `internal/ed` makes the `EncryptionDetector.AnalyzeFile` call that
+`omen` makes through `ed-client`, against ED's own gRPC server. The earlier
+stand-in imported ED's Python modules from a local checkout, an internal layout
+ED has since replaced with a native engine, and it ran on one machine.
 
-Three choices follow, each for a reason:
+Four choices follow, each for a reason:
 
-- **The image, not a submodule.** `elastio/ed` is private, so a submodule would
-  make every clone and CI run need access to it; a pinned submodule goes stale
-  (`omen` pins `624e66b`; ED's master was `1ebb3be` on 2026-09-29); and the image is what
-  production runs. `ed-server.sh` pulls `:latest` on every start, and
-  `QUELL_ED_IMAGE` pins a version when a run must not move.
+- **Built here, from a pinned commit, the way the data plane builds it.**
+  `elastio/elastio` pins an ED commit (`docker/elastio-ed/ed.commit`) and builds
+  `8ball` from it for amd64 and arm64 into `elastio-bg-job`. Quell pins ED as a
+  submodule, `third_party/ed`, at the same commit (`624e66b` on 2026-09-29), and
+  `release-agent.yml` builds ED's own Dockerfile from it for both platforms as
+  `elastio-database-monitoring-ed:<commit>`. ED's team also publishes
+  `elastio-ed-server`, but for amd64 only -- a gap in its publishing workflow,
+  not in ED, which builds and passes the contract tests natively on arm64 --
+  and the agent's Fargate task is ARM64. Their Rust engine,
+  `elastio-ed-rusted`, is published for both and passes the same contract
+  tests, but ED calls it pre-production; it is the image to switch to when
+  that changes.
+- **Kept current by Dependabot, tested before it moves.** A pinned commit goes
+  stale unless something moves it: `omen`'s pin was two commits behind ED's
+  master on 2026-09-29. Dependabot's `gitsubmodule` updater proposes each new
+  ED commit as a pull request, and CI builds that ED and runs the contract
+  tests against it before it can merge. `elastio/ed` is private, so CI fetches
+  it with the `elastio-read-app` token `elastio/elastio` uses for the same
+  source, and a plain clone never needs it.
 - **No gRPC library.** Quell carries one dependency deliberately. Three small
   messages are encoded by hand over the standard library's unencrypted HTTP/2.
-  What that costs is that a change to ED's proto is not a compile error — so
-  `internal/ed`'s contract test runs against the real image on every pull
-  request, and nightly against `:latest`, and a contract change fails there.
+  What that costs is that a change to ED's proto is not a compile error -- so
+  `internal/ed`'s contract test runs against the pinned ED on every pull
+  request and nightly, and a contract change fails there.
 - **Shared paths.** ED reads a file by its path on *its own* filesystem, so the
-  directory `quell-classify` wrote is mounted into the container at the same
-  path. A file ED cannot see comes back `FILE_NOT_FOUND`; `quell-ask-ed` treats
-  that as a deployment fault and writes no verdict file, rather than one with a
-  hole in it.
+  directory holding the values is mounted into ED at the same path. A file ED
+  cannot see comes back `FILE_NOT_FOUND`; `quell-ask-ed` treats that as a
+  deployment fault and writes no verdict file, rather than one with a hole in
+  it, and the agent judges that window without a verdict.
 
 The size floor is sent as ED's `cs_threshold` (2 KB; ED's own default is 8 KB).
 Measured against the image: 3,000 random bytes are `NOT_TESTABLE` without it and

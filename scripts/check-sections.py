@@ -36,7 +36,7 @@ HEADING = re.compile(r"^#{2,6}\s+(\d+(?:\.\d+)*)\s+\S")
 # A reference of the form section 6.4 or 6.4.1, written with the section sign.
 REFERENCE = re.compile(r"§\s?(\d+(?:\.\d+)*)")
 
-SKIP_DIRS = {".git", "node_modules", "vendor", ".venv"}
+SKIP_DIRS = {".git", "node_modules", "vendor", ".venv", "third_party"}
 
 
 def headings_in(text):

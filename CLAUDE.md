@@ -111,6 +111,14 @@ Each one is either unrecoverable if retrofitted, or was a defect in the prototyp
    deep and is legitimate; the reseed between the cycles is what makes it so. The
    generator draws against the same predicate the check enforces, so the two
    cannot disagree.
+11. **The agent never stores a row's contents.** Its ledger holds keys and
+   counts (`internal/minimize`). Content analysis is the one exception, and it
+   is bounded on every side: opted into, sampled in memory before minimising,
+   written only to task-local scratch for the encryption detector, removed once
+   it answers, and the command refuses a scratch directory inside the ledger's.
+   Only the verdict leaves the agent. A change that puts a value in the ledger,
+   on EFS, in a log line or on the wire is a customer-data defect, not a
+   refactor (`docs/design/agent.md`, "Content analysis").
 
 ## Design principle: simplest thing that can evolve
 

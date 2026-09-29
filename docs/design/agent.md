@@ -201,6 +201,47 @@ unknown: `memory_limit_bytes` (the limit found above), `memory_peak_bytes`
 (the process's peak resident set, `VmHWM`: resident memory, which is what the
 limit is enforced against, not Go heap) and `task_cpu_millis`.
 
+## Content analysis: the one place row contents are held
+
+Everything above keeps row contents out of the agent: changes are minimised as
+they are decoded (`internal/minimize`), and the ledger holds keys and counts.
+The overwrite detector cannot separate a migration from an attacker encrypting
+rows in place without looking at the new values
+([`integration.md`](integration.md) 12.8), so content analysis has to break
+that rule somewhere. It breaks it in memory, briefly, and only when turned on.
+
+- **Off unless ED is named.** `ELASTIO_DBMON_ED_ADDR` turns it on;
+  unset, the agent is exactly what it was.
+- **Sampled before minimising, never stored.** The live source hands each
+  change to `content.Collector` and then to the minimiser, so the ledger still
+  never sees a value. The collector keeps a bounded sample per column: 128 KiB
+  per column and 4 MiB altogether by default, deterministically thinned so it
+  still spans the whole window. It files values under the commit that follows
+  them, and a redelivered transaction is kept once.
+- **Written out only for ED to read.** When a window closes, its sample is
+  written to `ELASTIO_DBMON_ED_SCRATCH_DIR` (default
+  `/var/lib/elastio-dbmon-ed`), a task-local volume ED mounts at the same path.
+  ED is asked, and the file is removed whether or not it answered. The command
+  refuses a scratch directory inside the ledger's, because that is durable
+  storage.
+- **Only the verdict leaves.** It goes into the rule stage as
+  `rules.Config.Encrypted` and reaches the server inside the overwrite finding:
+  `encrypted_columns`, a `content-analysis` check, and the explanation. The log
+  names columns and verdicts, never values.
+- **It raises and never silences.** If ED cannot be reached or cannot see the
+  directory, the agent says so and judges the window without a verdict: the
+  finding it would have produced anyway. A verdict is cached for the window it
+  was asked about, so a window the server refused is judged the same way when
+  retried; its sample was spent the first time. Measured: without that cache,
+  a refused window lost its verdict on retry.
+- **What a restart loses.** The sample is in memory, so a window open across a
+  restart is judged on the values seen after it. It is not raised by what was
+  lost, and nothing is withheld because of it.
+
+ED runs beside the agent. In the Fargate module that is a second container in
+the task, built for arm64 and amd64 from the commit this repository pins
+([`integration.md`](integration.md) 12.8), reached at `127.0.0.1:50051`.
+
 ## What is interpreted, not specified
 
 Three things the contract leaves to the agent, and what this one does:

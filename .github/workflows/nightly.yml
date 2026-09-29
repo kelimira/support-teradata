@@ -131,11 +131,27 @@ jobs:
           done
           echo "::error::Redis did not become ready"; exit 1
 
-      # ED's published server, pulled fresh: :latest is what the data plane
-      # builds from, so a contract change in ED reds this within a night rather
-      # than whenever somebody next runs the demo.
-      - name: Elastio encryption detector (:latest)
+      # The ED this repository pins, as CI runs it. Moving the pin is a
+      # Dependabot pull request, tested before it merges.
+      # The ED this repository pins (third_party/ed). ed-server.sh pulls it
+      # from ECR Public when release-agent.yml has published that commit, and
+      # otherwise builds it from the submodule -- which is private, so the
+      # source is fetched with the elastio-read-app token.
+      - name: Mint a token that can read elastio/ed
+        id: ed-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.ELASTIO_READ_APP_ID }}
+          private-key: ${{ secrets.ELASTIO_READ_PRIVATE_KEY }}
+          owner: elastio
+          repositories: ed
+
+      - name: Elastio encryption detector
+        env:
+          TOKEN: ${{ steps.ed-token.outputs.token }}
         run: |
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            submodule update --init third_party/ed
           mkdir -p "$RUNNER_TEMP/ed"
           bash scripts/ed-server.sh start "$RUNNER_TEMP/ed"
 
@@ -201,6 +217,25 @@ jobs:
             sleep 1
           done
           echo "::error::Redis did not become ready"; exit 1
+
+      # Beat 6 needs the encryption detector, and demo-validate requires it.
+      # ed-server.sh uses the published image for the pinned ED commit, or
+      # builds it from the submodule -- private, hence the token.
+      - name: Mint a token that can read elastio/ed
+        id: ed-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.ELASTIO_READ_APP_ID }}
+          private-key: ${{ secrets.ELASTIO_READ_PRIVATE_KEY }}
+          owner: elastio
+          repositories: ed
+
+      - name: The pinned ED source
+        env:
+          TOKEN: ${{ steps.ed-token.outputs.token }}
+        run: |
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            submodule update --init third_party/ed
 
       - name: The demo runs, both paths, and refuses when it should
         env:
