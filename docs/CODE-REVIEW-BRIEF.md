@@ -83,7 +83,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/ed` | 339 | 456 | Elastio's encryption detector, called over its published gRPC contract the way the data plane calls it; the protobuf is hand-encoded, so the contract test runs against the real image |
 | `internal/content` | 623 | 526 | The values a window rewrote, gathered for the encryption detector: two gates, decoding, and in the agent a bounded in-memory sample taken before minimising. Nothing here reaches the ledger; only the verdict leaves |
 
-192 Go files, 715 test functions, 27 corpus scenarios, 10 commands. Every figure in this section is recomputed by
+194 Go files, 724 test functions, 27 corpus scenarios, 11 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -311,8 +311,8 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 715 test functions,
-192 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
+people act on. The figures here: 20 captures, 27 scenarios, 724 test functions,
+194 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
 A mutation that fails to compile does not count.

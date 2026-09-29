@@ -326,6 +326,32 @@ That is the architecture working as drawn: `docs/design/integration.md` §12 put
 the ledger between the source and the features, and the verdict is judged on
 what the ledger holds.
 
+## Against a deployed agent: staging an attack
+
+The demo above runs Quell on one machine. To show the product itself, point
+`cmd/tools/quell-attack` at a database a deployed agent is watching, and watch
+the finding arrive in the Elastio UI:
+
+```bash
+go run ./cmd/tools/quell-attack -dsn "$DSN" -kind encrypt -rows 5000
+go run ./cmd/tools/quell-attack -dsn "$DSN" -kind delete  -rows 20000 -percent 90
+go run ./cmd/tools/quell-attack -dsn "$DSN" -cleanup     # drop what it created
+```
+
+| `-kind` | what it does | what should appear |
+|---|---|---|
+| `encrypt` | overwrites every data column in place with ciphertext-shaped values | HIGH **Bulk overwrite**, with a **Content analysis** check and the **Encrypted columns** listed (the agent needs `content_analysis` on) |
+| `overwrite` | the same rows rewritten with readable text | nothing in the default list: a readable rewrite with no declared limit is undecidable. The negative control for `encrypt` |
+| `delete` | deletes `-percent` of the rows in one transaction | HIGH **Bulk deletion** when that is at least 60% of the table |
+| `truncate` | truncates the table | **Bulk deletion**, from the table's size |
+
+It only touches tables it creates itself (`quell_attack_<kind>_<time>`), so it
+is safe on a shared test database, and it needs `CREATE` on `public` and a
+publication that includes new tables. It seeds the table, then waits `-settle`
+(75 s) so the agent samples the table's size before the attack; the finding is
+judged after a minute of quiet and reaches the UI a minute or two after the
+attack commits.
+
 ## If something goes wrong
 
 | symptom | cause | do this |
