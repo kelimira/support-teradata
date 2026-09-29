@@ -307,6 +307,37 @@ holds no network connection, so the same evidence still produces the same
 finding, and a finding stays defensible months later. Table sizes are handled
 exactly this way and for exactly this reason.
 
+**The analyser is ED, called the way the data plane calls it.** `omen-stack`
+takes ED's gRPC server from `public.ecr.aws/elastio-development/elastio-ed-server`
+and `omen` calls it through `ed-client`; `cmd/quell-ask-ed` makes the same
+`EncryptionDetector.AnalyzeFile` call (`internal/ed`) against the same image,
+which `scripts/ed-server.sh` runs. The contract is ED's proto
+(`elastio/ed`, `protos/encryption_detector.proto`) and nothing else — the
+earlier stand-in imported ED's Python modules from a local checkout, an internal
+layout ED has since replaced with a native engine, and it ran on one machine.
+
+Three choices follow, each for a reason:
+
+- **The image, not a submodule.** `elastio/ed` is private, so a submodule would
+  make every clone and CI run need access to it; a pinned submodule goes stale
+  (`omen` pins `624e66b`; ED's master was `1ebb3be` on 2026-09-29); and the image is what
+  production runs. `ed-server.sh` pulls `:latest` on every start, and
+  `QUELL_ED_IMAGE` pins a version when a run must not move.
+- **No gRPC library.** Quell carries one dependency deliberately. Three small
+  messages are encoded by hand over the standard library's unencrypted HTTP/2.
+  What that costs is that a change to ED's proto is not a compile error — so
+  `internal/ed`'s contract test runs against the real image on every pull
+  request, and nightly against `:latest`, and a contract change fails there.
+- **Shared paths.** ED reads a file by its path on *its own* filesystem, so the
+  directory `quell-classify` wrote is mounted into the container at the same
+  path. A file ED cannot see comes back `FILE_NOT_FOUND`; `quell-ask-ed` treats
+  that as a deployment fault and writes no verdict file, rather than one with a
+  hole in it.
+
+The size floor is sent as ED's `cs_threshold` (2 KB; ED's own default is 8 KB).
+Measured against the image: 3,000 random bytes are `NOT_TESTABLE` without it and
+`ENCRYPTED` with it.
+
 **Two gates, cheapest first.** The relation was rewritten in place, and one
 column accumulated at least 2 KB. The second is not a policy number: below
 roughly 2 KB an analyser answers "not enough data" whatever it is given, so a

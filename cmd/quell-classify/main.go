@@ -9,9 +9,9 @@
 // recorded as evidence, exactly like a table size, rather than re-derived at
 // verdict time from a service that may answer differently or not be running.
 //
-// ED's own interface is a FILE PATH, so files are what this writes. That also
-// keeps Quell a two-dependency binary: nothing here speaks gRPC, and whoever
-// runs ED uses their own client against the manifest.
+// ED's own interface is a FILE PATH, so files are what this writes, and
+// nothing here speaks to ED. cmd/quell-ask-ed asks it about the manifest, over
+// ED's gRPC contract, and writes the verdicts quell reads.
 //
 // Two gates decide what is worth asking about, cheapest first:
 //

@@ -137,12 +137,26 @@ jobs:
           done
           echo "::error::Redis did not become ready"; exit 1
 
+      # Elastio's encryption detector, from the image the data plane runs.
+      # internal/ed encodes ED's protobuf by hand, so its contract test against
+      # the real server is the only thing that notices ED changing -- and it is
+      # a TestLive, so the guard below fails if it skips. The image is public:
+      # no credentials. ED reads files from its own filesystem, so the test's
+      # directory is mounted at the same path.
+      - name: Elastio encryption detector
+        if: steps.detect.outputs.module == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ed"
+          bash scripts/ed-server.sh start "$RUNNER_TEMP/ed"
+
       - name: Every live test ran rather than skipped
         if: steps.detect.outputs.module == 'true'
         env:
           QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
           QUELL_PG_DISPOSABLE: "1"
           QUELL_REDIS_URL: redis://127.0.0.1:6379/0
+          QUELL_ED_ADDR: 127.0.0.1:50051
+          QUELL_ED_DIR: ${{ runner.temp }}/ed
         run: |
           # The denominator comes from the source, not from a list maintained
           # here. A guard that names the tests it expects silently stops covering
@@ -171,7 +185,7 @@ jobs:
       - name: Report what was verified
         run: |
           if [ "${{ steps.detect.outputs.module }}" = "true" ]; then
-            echo "::notice::Verified: go vet, go test, go test -race, a live replication round-trip against PostgreSQL 15 at wal_level=logical, that an acknowledged slot resumes PAST the transaction rather than redelivering it, and the event-bus transport against Redis 7."
+            echo "::notice::Verified: go vet, go test, go test -race, a live replication round-trip against PostgreSQL 15 at wal_level=logical, that an acknowledged slot resumes PAST the transaction rather than redelivering it, the event-bus transport against Redis 7, and the encryption detector's gRPC contract against its published image (elastio-ed-server:latest)."
           else
             echo "::notice::No Go module yet. This job verified only that no Go sources exist outside a module. It is not yet a test gate."
           fi

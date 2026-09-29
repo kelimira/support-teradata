@@ -223,6 +223,17 @@ narration, because the point of that film is the mechanism rather than the
 board. It builds its own table, so it does not need the full demo to have run;
 it needs a PostgreSQL and the detector. Output: `recordings/ed-in-action.mp4`.
 
+**The detector is ED's published image**, the one the data plane runs:
+`public.ecr.aws/elastio-development/elastio-ed-server`. Both demo scripts start
+it through `scripts/ed-server.sh`, which pulls `:latest` each time — so the demo
+shows the detector Elastio ships today, not a copy from whenever someone last
+updated one — and stops it on exit. It is public, so it needs Docker and nothing
+else; on Apple silicon it runs emulated, which costs about a second on the first
+file. For a recording that must not change under you, pin it:
+`QUELL_ED_IMAGE=public.ecr.aws/elastio-development/elastio-ed-server:0.12`. To
+use a detector already running, set `QUELL_ED_ADDR=host:port`; it must be able to
+read the demo's scratch directory at the same path.
+
 **Beat 6** is the only beat that needs something outside Quell, and it is the one
 to slow down for. The table has no declared ceiling — the ordinary state of a
 database nobody has finished configuring — so the first verdict is *"I cannot

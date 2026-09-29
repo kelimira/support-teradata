@@ -80,8 +80,9 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/agent` | 1538 | 1370 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
 | `internal/sizing` | 86 | 52 | The arithmetic between a task's memory and the largest transaction held whole; one place, so the budget and the recommendation cannot disagree |
 | `internal/limits` | 262 | 198 | The memory and CPU the agent was given: its cgroup, the cgroups above it, or the ECS task metadata, because a Fargate task's limit is not in the container's own cgroup |
+| `internal/ed` | 339 | 453 | Elastio's encryption detector, called over its published gRPC contract the way the data plane calls it; the protobuf is hand-encoded, so the contract test runs against the real image |
 
-179 Go files, 673 test functions, 27 corpus scenarios, 9 commands. Every figure in this section is recomputed by
+184 Go files, 696 test functions, 27 corpus scenarios, 10 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -309,8 +310,8 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 673 test functions,
-179 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
+people act on. The figures here: 20 captures, 27 scenarios, 696 test functions,
+184 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
 A mutation that fails to compile does not count.

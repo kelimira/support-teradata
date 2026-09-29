@@ -151,25 +151,26 @@ read -r board_n board_sev < "$WORK/board.txt"
 # The mix is asserted rather than the count alone -- seven incidents of the
 # wrong severities is not the board this demo is supposed to produce.
 #
-# WITHOUT THE DETECTOR INSTALLED there are six, and that is a legitimate run
-# rather than a failure: scripts/ask-ed.py exits non-zero and the beat stops at
-# the honest answer. Both boards are accepted, and which one this was is said
-# out loud, because a silently-degraded demo is how the missing half goes
-# unnoticed.
+# WITHOUT THE DETECTOR there are six: quell-ask-ed exits non-zero and the beat
+# stops at the honest answer. That used to be accepted, because the detector
+# was a checkout on one machine. It is now ED's published image, which runs
+# wherever this demo's own PostgreSQL does -- so six is a FAILURE unless
+# QUELL_ED_REQUIRED=0 says the detector was left out on purpose. Accepting it
+# by default is how the nightly would go on passing with the seam broken.
 if [ "${board_n:-0}" = "7" ]; then
   ok "the dashboard holds every beat, content analysis included ($board_sev)"
   [ "${board_sev:-}" = "HIGH,HIGH,HIGH,HIGH,INFO,INFO,INFO" ] \
     && ok "four HIGH findings -- three detectors plus the encrypted rewrite -- and three quiet beats" \
     || bad "the severity mix is ${board_sev:-none}, want HIGH,HIGH,HIGH,HIGH,INFO,INFO,INFO" \
            "$(cat "$WORK/board.txt")"
-elif [ "${board_n:-0}" = "6" ]; then
+elif [ "${board_n:-0}" = "6" ] && [ "${QUELL_ED_REQUIRED:-1}" = "0" ]; then
   ok "the dashboard holds every beat ($board_sev) -- WITHOUT the encryption detector, so beat 6 stopped at its first verdict"
   [ "${board_sev:-}" = "HIGH,HIGH,HIGH,INFO,INFO,INFO" ] \
     && ok "three HIGH findings, one per detector, and three quiet beats" \
     || bad "the severity mix is ${board_sev:-none}, want HIGH,HIGH,HIGH,INFO,INFO,INFO" \
            "$(cat "$WORK/board.txt")"
 else
-  bad "the dashboard holds ${board_n:-0} incidents, want 7 (or 6 without the encryption detector)" "$(cat "$WORK/board.txt")"
+  bad "the dashboard holds ${board_n:-0} incidents, want 7 (6 only with QUELL_ED_REQUIRED=0: was the encryption detector reachable?)" "$(cat "$WORK/board.txt")"
 fi
 
 # BEAT 6, the one that needs something outside Quell. Checked for the sentence

@@ -18,7 +18,11 @@ cd "$HERE/.."
 
 C="${1:-postgres-source}"; DB="${2:-testdb}"; U="${3:-replicator}"
 PACE="${PACE:-1}"
-ED_REPO="${QUELL_ED_REPO:-$HOME/personal/greg/ed}"
+# The detector is ED's published server (scripts/ed-server.sh), unless
+# QUELL_ED_ADDR points at one already running -- which must then be able to
+# read this script's scratch directory at the same path.
+ED_ADDR="${QUELL_ED_ADDR:-}"
+ED_STARTED=""
 SLOT="ed_demo_$$"; PUB="ed_demo_pub_$$"
 WORK="$(mktemp -d)"
 
@@ -34,6 +38,7 @@ cleanup() {
   psqlt -c "SELECT pg_drop_replication_slot('$SLOT') FROM pg_replication_slots WHERE slot_name='$SLOT'" >/dev/null 2>&1
   psql -c "DROP PUBLICATION IF EXISTS $PUB" >/dev/null 2>&1
   psql -c "DROP SCHEMA IF EXISTS ed CASCADE" >/dev/null 2>&1
+  [ -n "$ED_STARTED" ] && bash "$HERE/ed-server.sh" stop
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -42,13 +47,16 @@ trap cleanup EXIT
 command -v docker >/dev/null || { echo "docker not found"; exit 1; }
 docker inspect "$C" >/dev/null 2>&1 || { echo "container '$C' is not running"; exit 1; }
 [ "$(psqlt -c 'SHOW wal_level' 2>/dev/null)" = "logical" ] || { echo "wal_level must be 'logical'"; exit 1; }
-if [ ! -d "$ED_REPO" ]; then
-  echo "no encryption detector at $ED_REPO — set QUELL_ED_REPO"; exit 1
+if [ -z "$ED_ADDR" ]; then
+  bash "$HERE/ed-server.sh" start "$WORK" 2>"$WORK/ed-server.log" ||
+    { echo "the encryption detector could not be started:"; sed 's/^/    /' "$WORK/ed-server.log"; exit 1; }
+  ED_STARTED=1; ED_ADDR="127.0.0.1:${QUELL_ED_PORT:-50051}"
 fi
 
 go build -o "$WORK/quell" ./cmd/quell || exit 1
 go build -o "$WORK/quell-stream" ./cmd/quell-stream || exit 1
 go build -o "$WORK/quell-classify" ./cmd/quell-classify || exit 1
+go build -o "$WORK/quell-ask-ed" ./cmd/quell-ask-ed || exit 1
 
 port=$(docker port "$C" 5432/tcp 2>/dev/null | head -1 | sed 's/.*://')
 pw=$(docker inspect "$C" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
@@ -122,8 +130,8 @@ for b in json.load(open('$WORK/blobs/manifest.json')):
 hold 4
 dim "
   Quell does not answer this question. It asks."
-(cd "$ED_REPO" && uv run python "$HERE/ask-ed.py" "$WORK/blobs/manifest.json" \
-   > "$WORK/verdicts.json" 2>"$WORK/ask-ed.log") || {
+"$WORK/quell-ask-ed" -ed "$ED_ADDR" "$WORK/blobs/manifest.json" \
+   > "$WORK/verdicts.json" 2>"$WORK/ask-ed.log" || {
   printf '\033[1;31m  the detector could not be reached:\033[0m\n'; sed 's/^/    /' "$WORK/ask-ed.log"; exit 1; }
 python3 -c "
 import json

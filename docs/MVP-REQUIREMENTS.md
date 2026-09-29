@@ -275,7 +275,9 @@ Two different things, and they must not be merged:
 The only thing that stays ours is the **wording**: "we can call ED" is not
 "encryption detection works", and we should not write the second.
 
-**We build**: nothing.
+**We build**: nothing on the detection side. The call is ED's own gRPC contract
+against ED's published server image, as the data plane makes it
+(`cmd/quell-ask-ed`, [`design/integration.md`](design/integration.md) 12.8).
 
 ## FR-11 — Response actions behind dry-run and guardrails
 

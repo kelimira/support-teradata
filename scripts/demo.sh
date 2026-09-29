@@ -44,7 +44,11 @@ WORK="$(mktemp -d)"
 # keeps beats 1-3 free of a configuration the story has not introduced yet.
 LIMITS="$WORK/limits.json"
 ENCRYPTION=""
-ED_REPO="${QUELL_ED_REPO:-$HOME/personal/greg/ed}"
+# Beat 6's detector: ED's published server (scripts/ed-server.sh), unless
+# QUELL_ED_ADDR points at one already running that can read $WORK at the same
+# path. Started with the build, so a pull happens before the room is watching.
+ED_ADDR="${QUELL_ED_ADDR:-}"
+ED_STARTED=""
 
 # The durable evidence record, and it is a beat of the demo rather than
 # plumbing. docs/design/integration.md puts the ledger between the source and
@@ -87,6 +91,7 @@ psqlt() { psql -t -A "$@"; }
 cleanup() {
   psqlt -c "SELECT pg_drop_replication_slot('$SLOT') FROM pg_replication_slots WHERE slot_name='$SLOT'" >/dev/null 2>&1
   psql -c "DROP PUBLICATION IF EXISTS $PUB" >/dev/null 2>&1
+  [ -n "$ED_STARTED" ] && bash "$HERE/ed-server.sh" stop
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -329,6 +334,11 @@ fi
 go build -o "$WORK/quell" ./cmd/quell || exit 1
 go build -o "$WORK/quell-stream" ./cmd/quell-stream || exit 1
 go build -o "$WORK/quell-classify" ./cmd/quell-classify || exit 1
+go build -o "$WORK/quell-ask-ed" ./cmd/quell-ask-ed || exit 1
+# Not fatal: without a detector, beat 6 stops at the honest answer and says why.
+if [ -z "$ED_ADDR" ] && bash "$HERE/ed-server.sh" start "$WORK" 2>"$WORK/ed-server.log"; then
+  ED_STARTED=1; ED_ADDR="127.0.0.1:${QUELL_ED_PORT:-50051}"
+fi
 if [ -n "$VIA" ]; then
   go build -o "$WORK/quell-publish" ./cmd/quell-publish || exit 1
 fi
@@ -701,8 +711,8 @@ echo
 # place, and one column accumulated enough for an analyser to judge -- and
 # writes them where the analyser reads. Quell itself never calls out.
 "$WORK/quell-classify" -out "$WORK/blobs" < "$WORK/encrypted.ndjson" 2>/dev/null
-if [ -d "$ED_REPO" ] && (cd "$ED_REPO" && uv run python "$HERE/ask-ed.py" \
-      "$WORK/blobs/manifest.json" > "$WORK/verdicts.json" 2>"$WORK/ask-ed.log"); then
+if [ -n "$ED_ADDR" ] && "$WORK/quell-ask-ed" -ed "$ED_ADDR" \
+      "$WORK/blobs/manifest.json" > "$WORK/verdicts.json" 2>"$WORK/ask-ed.log"; then
   cols=$(python3 -c "
 import json;d=json.load(open('$WORK/verdicts.json'))
 enc=[x for x in d if x['classification']=='ENCRYPTED']
@@ -737,9 +747,12 @@ print(f\"{len(d)} column(s) examined, {len(enc)} encrypted: \" + ', '.join(x['re
     printf '\033[1;31m  Unexpected: with the verdict in hand this produced exit %s.\033[0m\n' "$enc_code"
   fi
 else
-  dim "  the encryption detector is not installed here, so this beat stops at
-  the honest answer above. Point QUELL_ED_REPO at a checkout to see the rest."
-  [ -s "$WORK/ask-ed.log" ] && sed 's/^/    /' "$WORK/ask-ed.log"
+  dim "  the encryption detector is not reachable here, so this beat stops at
+  the honest answer above. scripts/ed-server.sh runs it; QUELL_ED_ADDR points
+  at one already running."
+  for log in "$WORK/ed-server.log" "$WORK/ask-ed.log"; do
+    [ -s "$log" ] && sed 's/^/    /' "$log"
+  done
 fi
 
 pause
