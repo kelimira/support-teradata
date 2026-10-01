@@ -24,7 +24,7 @@ work rather than in whichever backup happened to run last.
 > softening or dropping the claim is a product decision, not an engineering one.
 
 
-> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 31 packages,
+> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 32 packages,
 > 27 corpus scenarios and 11 commands exist, and the connector streams from a live
 > PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,
 > and a slot-retention valve that fires: the first two hold — against a ledger
@@ -49,6 +49,12 @@ work rather than in whichever backup happened to run last.
 > false positive is NAMED in `internal/rules/corpus_test.go` rather than counted,
 > so a second one cannot hide behind it, and #131 carries the measure that would
 > take it back.
+
+## On-demand ED scans
+
+The agent can discover tables and read a selected scope through a separate read-only SQL connection, using the same Elastio ED sidecar as replicated content. Scan-only deployments require no replication role, slot, or publication. Jobs use a consistent snapshot, bounded batches, configurable pauses, and a 15-minute maximum deadline. Resource limits, oversized cells, or incomplete classification produce an inconclusive result rather than a clean certificate.
+
+See [deployment and scan limits](docs/ON-DEMAND-ED.md).
 
 ## The claim
 

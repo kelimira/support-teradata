@@ -44,13 +44,15 @@
 //	ELASTIO_DBMON_DATABASE_URL  postgres:// URL (required); replication=database
 //	                            is added for the stream, sslmode=verify-full
 //	                            when unset
-//	ELASTIO_DBMON_SLOT          an existing pgoutput slot (required)
-//	ELASTIO_DBMON_PUBLICATION   the publication whose tables are streamed (required)
+//	ELASTIO_DBMON_SLOT          an existing pgoutput slot (required unless SCAN_ONLY)
+//	ELASTIO_DBMON_PUBLICATION   publication (required unless SCAN_ONLY)
 //	ELASTIO_DBMON_AGENT_NAME    what the UI shows; default: the database host
 //	ELASTIO_DBMON_LEDGER_PATH   default /var/lib/elastio-dbmon/ledger
 //	ELASTIO_DBMON_HASH_SECRET   key for minimising evidence, at least 32 bytes;
 //	                            when unset one is generated and kept beside the
 //	                            ledger
+//	ELASTIO_DBMON_ON_DEMAND_ED  true enables separate paced SQL reads (requires ED_ADDR)
+//	ELASTIO_DBMON_SCAN_ONLY     true uses CONNECT/SELECT without replication or ledger
 //	ELASTIO_DBMON_LOG_FORMAT    json (default) or text
 //	ELASTIO_DBMON_ED_ADDR       Elastio's encryption detector, host:port; when
 //	                            set, content analysis is on (default: off)
@@ -219,6 +221,8 @@ func configFromEnv(env *environment, exists func(string) bool) (agent.Config, er
 		Slot:        env.lookup("SLOT"),
 		Publication: env.lookup("PUBLICATION"),
 		AgentName:   env.lookup("AGENT_NAME"),
+		OnDemandED:  env.lookup("ON_DEMAND_ED") == "true",
+		ScanOnly:    env.lookup("SCAN_ONLY") == "true",
 		LedgerPath:  env.lookup("LEDGER_PATH"),
 	}
 	if cfg.LedgerPath == "" {
@@ -251,6 +255,9 @@ func configFromEnv(env *environment, exists func(string) bool) (agent.Config, er
 		{"SLOT", cfg.Slot},
 		{"PUBLICATION", cfg.Publication},
 	} {
+		if cfg.ScanOnly && (v.name == "SLOT" || v.name == "PUBLICATION") {
+			continue
+		}
 		if v.value == "" {
 			missing = append(missing, prefix+v.name)
 		}

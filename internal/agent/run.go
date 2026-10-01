@@ -104,6 +104,10 @@ type Config struct {
 	// in memory and briefly, and so it is opted into.
 	ContentAnalysis *ContentAnalysis
 
+	// OnDemandED authorizes an independent, paced SQL reader in this deployment.
+	OnDemandED bool
+	ScanOnly   bool
+
 	// Seams for tests. Nil means the real thing.
 	Dialer Dialer
 	Client *Client
@@ -175,6 +179,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if cfg.Intervals == (Intervals{}) {
 		cfg.Intervals = DefaultIntervals()
+	}
+	if cfg.ScanOnly {
+		return runScanOnly(ctx, cfg)
 	}
 	if cfg.Slot == "" || cfg.Publication == "" {
 		return errors.New("a slot and a publication are both required; this agent never creates either")
@@ -336,6 +343,7 @@ func (r *runtime) run(parent context.Context, secret []byte) error {
 		func(c context.Context) { r.judge(c, w, fatal) },
 		func(c context.Context) { r.heartbeat(c, fatal) },
 		func(c context.Context) { r.observe(c, fatal) },
+		r.edScans,
 	} {
 		jobs.Add(1)
 		go func() {
@@ -668,7 +676,7 @@ func (r *runtime) heartbeatBody() protocol.Heartbeat {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	now := time.Now().UTC()
-	h := protocol.Heartbeat{At: now}
+	h := protocol.Heartbeat{At: now, EDScans: r.cfg.OnDemandED && r.cfg.ContentAnalysis != nil}
 	h.Status, h.Detail = r.status()
 
 	r.mu.Lock()

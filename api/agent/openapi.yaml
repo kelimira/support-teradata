@@ -30,6 +30,12 @@ info:
     keeps reading into its ledger, bounded by the window budget, and resumes
     reporting once the token works again.
 
+    Bluestack binds the token to the database it was issued for: every
+    database is issued its own key, and a request is refused with 403 unless
+    the token that made it is that database's key. Another database's key, or
+    a tenant's all-scopes key, is refused even though its grants would admit
+    it. A key the database's admin rotated replaces the old one at once.
+
 servers:
   - url: "{base}"
     variables:
@@ -63,6 +69,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Registered" }
         "401": { description: Token not accepted }
+        "403": { description: The token is not the key issued for the database this registration matches }
         "409": { description: Another server already registered under this database name }
 
   /agents/{agent_id}/heartbeat:
@@ -283,6 +290,69 @@ paths:
       responses:
         "204": { description: Recorded }
 
+  /agents/{agent_id}/ed/work:
+    parameters:
+      - name: agent_id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - Database Monitoring
+      summary: Atomically claim one outbound ED task; JSON null when idle
+      description: Requires the database-ed-scans feature flag. Credentials and row contents never reach this API.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EDWork'
+        '400':
+          description: Invalid scope, catalog, limits, lease or report
+        '403':
+          description: Role or database key refused
+        '404':
+          description: Tenant database missing or feature disabled
+        '409':
+          description: Another job is active
+  /agents/{agent_id}/ed/jobs/{job_id}:
+    parameters:
+      - name: agent_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - Database Monitoring
+      summary: Report metadata and ED verdicts using the active lease
+      description: Requires the database-ed-scans feature flag. Credentials and row contents never reach this API.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EDUpdate'
+      responses:
+        '200':
+          description: Whether cancellation was requested
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cancelled:
+                    type: boolean
+                required:
+                  - cancelled
+
 components:
   securitySchemes:
     bearer:
@@ -309,6 +379,7 @@ components:
       type: object
       required: [name, agent_version, host, port, database, slot, publication, server_version, system_identifier, lineage]
       properties:
+        scan_only: { type: boolean, default: false }
         name: { type: string, description: What the UI shows. Defaults to host on the agent side. }
         agent_version: { type: string }
         host: { type: string }
@@ -334,6 +405,7 @@ components:
       type: object
       required: [status, at]
       properties:
+        ed_scans: { type: boolean, default: false }
         at: { type: string, format: date-time }
         status:
           type: string
@@ -356,10 +428,12 @@ components:
             status: { type: string, description: wal_status as the server reports it }
             held_bytes: { type: integer, format: uint64 }
         last_accepted_at: { type: string, format: date-time, description: When a transaction last entered the agent's ledger }
-        memory_limit_bytes: { type: integer, format: int64, description: "The task's or container's memory limit, as the agent found it (cgroup, a cgroup above it, or the ECS task metadata). Absent when none was found. Optional; a server that does not know it ignores it." }
-        memory_peak_bytes: { type: integer, format: int64, description: "The agent process's peak resident set size since it started (VmHWM). Resident memory, which the limit is enforced against, not Go heap. Absent where it cannot be read. Optional." }
-        task_cpu_millis: { type: integer, format: int64, description: "The CPU limit in thousandths of a vCPU; 250 for Fargate's 256 CPU units. Absent when unknown. Optional." }
+        memory_limit_bytes: { type: integer, format: int64, description: "Optional. The memory limit the agent runs under (its container's), in bytes. Compared with the size the setup's Terraform renders, to tell whether it has been re-applied." }
+        memory_peak_bytes: { type: integer, format: int64, description: Optional. The most memory the agent has used since it started, in bytes }
         settings: { $ref: "#/components/schemas/AppliedSettings", description: "The settings in force and the revision they came from. Absent from an agent older than 0.1.9, which applies none." }
+      description: >
+        Fields this service does not know are ignored, never refused, so an
+        agent newer than the server keeps reporting.
 
     HeartbeatReply:
       type: object
@@ -466,7 +540,7 @@ components:
 
     Finding:
       type: object
-      description: "quell's rules.Finding, exactly as it serialises (finding_id, detector, verdict, severity, ruleset_version, feature_version, checks, explanation, observed, coverage, relations ...). The server stores it as it is and keys the detection on finding_id. Detectors: quell.bulk_deletion, quell.bulk_overwrite, quell.bulk_copy, quell.coverage_gap, and quell.oversized_transaction, an observation (verdict undecidable, severity none) that a window was judged from row counts because a transaction was too large to hold; its oversized object carries rows_by_relation (relation to rows changed), bytes_seen, memory_limit_bytes, budget_bytes, recommended_task_memory_mib (the smallest of the presets 512, 1024, 2048, 4096 that would have held it, or past xlarge the smallest multiple of 1024 that would), and transactions[] (commit_position, commit_time, changes, bytes_seen, held_bytes, relations[])."
+      description: quell's rules.Finding, exactly as it serialises (finding_id, detector, verdict, severity, ruleset_version, feature_version, checks, explanation, observed, coverage, relations ...). The server stores it as it is and keys the detection on finding_id.
       required: [finding_id, detector, verdict, severity]
       additionalProperties: true
       properties:
@@ -497,3 +571,352 @@ components:
         observation:
           type: object
           additionalProperties: true
+
+    EDTable:
+      type: object
+      properties:
+        id:
+          type: string
+        schema:
+          type: string
+        name:
+          type: string
+        rows:
+          type: integer
+          format: int64
+          nullable: true
+        bytes:
+          type: integer
+          format: int64
+        readable:
+          type: boolean
+      required:
+        - id
+        - schema
+        - name
+        - rows
+        - bytes
+        - readable
+    EDScope:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum:
+            - tables
+        table_ids:
+          type: array
+          items:
+            type: string
+      required:
+        - kind
+        - table_ids
+    EDTableResult:
+      type: object
+      properties:
+        schema:
+          type: string
+        name:
+          type: string
+        rows_scanned:
+          type: integer
+          format: int64
+        bytes_scanned:
+          type: integer
+          format: int64
+        outcome:
+          type: string
+          enum:
+            - clean
+            - detected
+            - inconclusive
+            - skipped
+        detail:
+          type: string
+      required:
+        - schema
+        - name
+        - rows_scanned
+        - bytes_scanned
+        - outcome
+        - detail
+    EDReport:
+      type: object
+      properties:
+        outcome:
+          type: string
+          enum:
+            - clean
+            - detected
+            - inconclusive
+        coverage:
+          type: string
+          enum:
+            - complete
+            - partial
+        consistency:
+          type: string
+          enum:
+            - snapshot
+            - per_table
+        snapshot_at:
+          type: string
+          format: date-time
+          nullable: true
+        started_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+        detector_version:
+          type: string
+        tables:
+          type: array
+          items:
+            $ref: '#/components/schemas/EDTableResult'
+      required:
+        - outcome
+        - coverage
+        - consistency
+        - snapshot_at
+        - started_at
+        - completed_at
+        - detector_version
+        - tables
+      nullable: true
+    EDCertificate:
+      type: object
+      properties:
+        id:
+          type: string
+        issuer:
+          type: string
+        issued_at:
+          type: string
+          format: date-time
+        observed_at:
+          type: string
+          format: date-time
+        report_sha256:
+          type: string
+        signature:
+          type: string
+        public_key:
+          type: string
+        payload:
+          type: string
+          format: byte
+          description: Base64 encoded exact signed JSON bytes; decode before Ed25519 verification.
+        statement:
+          type: string
+        canonical_report:
+          type: string
+          format: byte
+          description: Base64 encoded exact report bytes hashed by report_sha256 and bound inside the signed payload.
+      required:
+        - id
+        - issuer
+        - issued_at
+        - observed_at
+        - report_sha256
+        - signature
+        - public_key
+        - payload
+        - statement
+        - canonical_report
+      nullable: true
+    EDWork:
+      type: object
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum:
+            - discover
+            - scan
+        tables:
+          type: array
+          items:
+            $ref: '#/components/schemas/EDTable'
+        batch_rows:
+          type: integer
+          minimum: 16
+          maximum: 64
+        pause_ms:
+          type: integer
+          minimum: 100
+          maximum: 5000
+        max_seconds:
+          type: integer
+          minimum: 30
+          maximum: 900
+        lease:
+          type: string
+      required:
+        - id
+        - kind
+        - tables
+        - batch_rows
+        - pause_ms
+        - max_seconds
+        - lease
+      nullable: true
+    EDRequest:
+      type: object
+      properties:
+        catalog_id:
+          type: string
+          format: uuid
+        table_ids:
+          type: array
+          items:
+            type: string
+          maxItems: 5000
+        batch_rows:
+          type: integer
+          minimum: 16
+          maximum: 64
+          default: 64
+        pause_ms:
+          type: integer
+          minimum: 100
+          maximum: 5000
+          default: 500
+        max_seconds:
+          type: integer
+          minimum: 30
+          maximum: 900
+          default: 900
+      required: []
+    EDUpdate:
+      type: object
+      properties:
+        lease:
+          type: string
+        status:
+          type: string
+          enum:
+            - scanning
+            - completed
+            - failed
+        tables:
+          type: array
+          items:
+            $ref: '#/components/schemas/EDTable'
+        report:
+          $ref: '#/components/schemas/EDReport'
+        tables_completed:
+          type: integer
+          format: int64
+        rows_scanned:
+          type: integer
+          format: int64
+        bytes_scanned:
+          type: integer
+          format: int64
+        error:
+          type: string
+      required:
+        - lease
+        - status
+    EDJob:
+      type: object
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum:
+            - discover
+            - scan
+        database_id:
+          type: string
+        database_name:
+          type: string
+        scope:
+          $ref: '#/components/schemas/EDScope'
+        status:
+          type: string
+          enum:
+            - queued
+            - checking_access
+            - scanning
+            - reporting
+            - completed
+            - failed
+            - cancelled
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        tables:
+          type: array
+          items:
+            $ref: '#/components/schemas/EDTable'
+        tables_completed:
+          type: integer
+          format: int64
+        tables_total:
+          type: integer
+          format: int64
+        rows_scanned:
+          type: integer
+          format: int64
+        bytes_scanned:
+          type: integer
+          format: int64
+        progress_percent:
+          type: number
+          nullable: true
+        remaining_seconds:
+          type: integer
+          nullable: true
+        error:
+          type: string
+          nullable: true
+        report:
+          $ref: '#/components/schemas/EDReport'
+        certificate:
+          $ref: '#/components/schemas/EDCertificate'
+      required:
+        - id
+        - kind
+        - database_id
+        - database_name
+        - scope
+        - status
+        - created_at
+        - updated_at
+        - tables
+        - tables_completed
+        - tables_total
+        - rows_scanned
+        - bytes_scanned
+        - progress_percent
+        - remaining_seconds
+        - error
+        - report
+        - certificate
+      nullable: true
+    EDJobsResponse:
+      type: object
+      properties:
+        available:
+          type: boolean
+        certificates_available:
+          type: boolean
+        catalog:
+          $ref: '#/components/schemas/EDJob'
+        jobs:
+          type: array
+          items:
+            $ref: '#/components/schemas/EDJob'
+      required:
+        - available
+        - certificates_available
+        - catalog
+        - jobs
