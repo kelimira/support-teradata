@@ -319,7 +319,8 @@ Four choices follow, each for a reason:
 - **Built here, from a pinned commit, the way the data plane builds it.**
   `elastio/elastio` pins an ED commit (`docker/elastio-ed/ed.commit`) and builds
   `8ball` from it for amd64 and arm64 into `elastio-bg-job`. Quell pins ED as a
-  submodule, `third_party/ed`, at the same commit (`624e66b` on 2026-09-29), and
+  submodule, `third_party/ed`: first at the same commit (`624e66b`, 2026-09-29),
+  then at `ce003e0` (2026-10-01), which binds ED's metrics port to `--host`, and
   `release-agent.yml` builds ED's own Dockerfile from it for both platforms as
   `elastio-database-monitoring-ed:<commit>`. ED's team also publishes
   `elastio-ed-server`, but for amd64 only -- a gap in its publishing workflow,
