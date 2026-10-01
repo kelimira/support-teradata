@@ -27,7 +27,8 @@ type fakeServer struct {
 	refuse     int  // when non-zero, every request after registration gets this status
 	holdWindow bool // when set, POST /windows answers 503
 	disabled   bool
-	heartbeat  int // heartbeat_interval_seconds handed out
+	heartbeat  int                     // heartbeat_interval_seconds handed out
+	settings   *protocol.AgentSettings // handed out on register and every heartbeat
 
 	agents      map[string]protocol.Registration // by agent id
 	systemOf    map[string]string                // database name -> system identifier
@@ -111,7 +112,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		s.systemOf[reg.Database] = reg.SystemIdentifier
 		id := "agent-" + reg.SystemIdentifier
 		s.agents[id] = reg
-		reply(http.StatusOK, protocol.Registered{AgentID: id, HeartbeatIntervalSeconds: s.heartbeat, Disabled: s.disabled})
+		reply(http.StatusOK, protocol.Registered{AgentID: id, HeartbeatIntervalSeconds: s.heartbeat, Disabled: s.disabled, Settings: s.settings})
 		return
 	}
 
@@ -140,7 +141,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.heartbeats = append(s.heartbeats, h)
-		reply(http.StatusOK, protocol.HeartbeatReply{Disabled: s.disabled, HeartbeatIntervalSeconds: s.heartbeat})
+		reply(http.StatusOK, protocol.HeartbeatReply{Disabled: s.disabled, HeartbeatIntervalSeconds: s.heartbeat, Settings: s.settings})
 
 	case r.Method == http.MethodGet && rest == "/rules":
 		reply(http.StatusOK, s.rules)

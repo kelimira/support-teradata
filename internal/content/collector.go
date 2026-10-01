@@ -40,6 +40,7 @@ type Collector struct {
 	cols    map[Column]*column
 	seen    map[uint64]bool
 	held    int
+	paused  bool
 }
 
 type column struct {
@@ -85,6 +86,9 @@ func (c *Collector) Observe(values map[Column]string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.paused {
+		return
+	}
 	for col, v := range values {
 		p := c.pending[col]
 		if p == nil {
@@ -141,6 +145,31 @@ func (c *Collector) Commit(ordinal uint64) {
 			}
 		}
 	}
+}
+
+// Pause drops every value held, committed or not, and ignores what is
+// observed until Resume. It is how content analysis is turned off while the
+// stream runs: values sampled while it was on must not stay in memory while
+// it is off, nor be judged if it is turned back on before their window
+// closes. Under the collector's own lock, so a change being decoded as it is
+// paused cannot slip a value in after the clear.
+//
+// What was seen stays: a transaction redelivered after Resume is still kept
+// once, and only what arrives after Resume is sampled.
+func (c *Collector) Pause() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.paused = true
+	c.pending = map[Column]*pendingColumn{}
+	c.cols = map[Column]*column{}
+	c.held = 0
+}
+
+// Resume samples again from the next observed value.
+func (c *Collector) Resume() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.paused = false
 }
 
 // Discard drops what was observed for a transaction that will not commit

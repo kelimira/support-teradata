@@ -328,6 +328,7 @@ components:
         agent_id: { type: string }
         heartbeat_interval_seconds: { type: integer, default: 30 }
         disabled: { type: boolean, description: True when the customer has this database turned off; the agent then heartbeats without streaming }
+        settings: { $ref: "#/components/schemas/AgentSettings", description: "What an admin set for this agent. Absent means everything as deployed. Applied before the stream starts, so a restarted agent does not run on defaults until its first heartbeat." }
 
     Heartbeat:
       type: object
@@ -358,6 +359,7 @@ components:
         memory_limit_bytes: { type: integer, format: int64, description: "The task's or container's memory limit, as the agent found it (cgroup, a cgroup above it, or the ECS task metadata). Absent when none was found. Optional; a server that does not know it ignores it." }
         memory_peak_bytes: { type: integer, format: int64, description: "The agent process's peak resident set size since it started (VmHWM). Resident memory, which the limit is enforced against, not Go heap. Absent where it cannot be read. Optional." }
         task_cpu_millis: { type: integer, format: int64, description: "The CPU limit in thousandths of a vCPU; 250 for Fargate's 256 CPU units. Absent when unknown. Optional." }
+        settings: { $ref: "#/components/schemas/AppliedSettings", description: "The settings in force and the revision they came from. Absent from an agent older than 0.1.9, which applies none." }
 
     HeartbeatReply:
       type: object
@@ -365,6 +367,52 @@ components:
       properties:
         disabled: { type: boolean }
         heartbeat_interval_seconds: { type: integer }
+        settings: { $ref: "#/components/schemas/AgentSettings", description: "Absent means everything as deployed." }
+
+    AgentSettings:
+      type: object
+      description: |
+        What an admin set for this agent in Elastio, delivered on the agent's own
+        outbound calls so nothing connects into the customer's network. Each
+        setting is optional: absent means the value the agent was deployed
+        with. The agent is the authority: it checks every value against the
+        bounds below, applies what passes at its next tick without a restart,
+        and reports what it applied in the next heartbeat. A refused value is
+        reported with its reason and the deployed value stays in force.
+
+        The deployment is the ceiling. Nothing here can widen what the agent
+        reads or where it sends it: credentials, slot, publication, server URL
+        and task size are not settings, and content analysis can be turned off
+        but never on.
+      required: [revision]
+      properties:
+        revision: { type: integer, format: int64, minimum: 0, description: Increases with every change an admin saves. The agent reports the revision it applied. }
+        window_idle_seconds: { type: integer, minimum: 10, maximum: 3600, description: "A window closes once the database has committed nothing for this long. Deployed: 60." }
+        window_max_span_seconds: { type: integer, minimum: 60, maximum: 3600, description: "A window closes after this long even on a database that is never quiet. Not below the idle period in force. Deployed: 900." }
+        review_minutes: { type: integer, minimum: 30, maximum: 1440, description: "How long after a finding later activity may still explain it. Thirty minutes is the shortest that keeps the corpus baseline. Deployed: 60." }
+        size_sample_seconds: { type: integer, minimum: 30, maximum: 3600, description: "How often table sizes and the slot are sampled. Deployed: 60." }
+        content_analysis: { type: boolean, description: "false turns content analysis off. true leaves it as deployed: an agent deployed without the encryption detector refuses it." }
+
+    AppliedSettings:
+      type: object
+      required: [revision, window_idle_seconds, window_max_span_seconds, review_minutes, size_sample_seconds, content_analysis, content_analysis_available]
+      properties:
+        revision: { type: integer, format: int64, description: "The revision these came from. 0 before any was received." }
+        window_idle_seconds: { type: integer }
+        window_max_span_seconds: { type: integer }
+        review_minutes: { type: integer }
+        size_sample_seconds: { type: integer }
+        content_analysis: { type: boolean, description: Whether rewritten values are being sampled for the encryption detector now }
+        content_analysis_available: { type: boolean, description: Whether the agent was deployed with the encryption detector, which is the only way to have it }
+        refused:
+          type: array
+          description: Values the agent did not apply, each with why. The deployed value is in force for each.
+          items:
+            type: object
+            required: [setting, reason]
+            properties:
+              setting: { type: string, description: The setting's name as in AgentSettings }
+              reason: { type: string, description: One sentence for the UI }
 
     RulesConfig:
       type: object

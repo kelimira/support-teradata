@@ -316,7 +316,10 @@ acknowledged only up to positions the server has accepted a window for: the
 pipeline's acknowledgement is clamped to that floor, and the floor rises when
 `POST /windows` answers `accepted: true`. On a quiet database the slot still
 follows the server's keepalives, but only while nothing is in flight AND the
-ledger holds nothing past the floor. A token the server refuses stops
+ledger holds nothing past the floor. The connection tells the server it is
+alive every 10 s or less, whether or not anything is reading, so a backlog
+that takes longer than `wal_sender_timeout` to drain is not cut off
+(`docs/design/evidence.md`). A token the server refuses stops
 reporting and never the stream: the ledger keeps filling, bounded by the
 window budget, and the backlog is judged when the token works again.
 

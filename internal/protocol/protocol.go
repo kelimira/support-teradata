@@ -43,6 +43,9 @@ type Registered struct {
 	AgentID                  string `json:"agent_id"`
 	HeartbeatIntervalSeconds int    `json:"heartbeat_interval_seconds"`
 	Disabled                 bool   `json:"disabled"`
+	// Settings are applied before the stream starts, so a restarted agent
+	// does not run on its deployed values until its first heartbeat.
+	Settings *AgentSettings `json:"settings,omitempty"`
 }
 
 // Statuses an agent reports in a heartbeat.
@@ -75,6 +78,9 @@ type Heartbeat struct {
 	// TaskCPUMillis is the CPU limit in thousandths of a vCPU: 256 CPU units
 	// on Fargate is 250.
 	TaskCPUMillis *int64 `json:"task_cpu_millis,omitempty"`
+
+	// Settings are the settings in force and the revision they came from.
+	Settings *AppliedSettings `json:"settings,omitempty"`
 }
 
 // Stream is the replication connection as the agent sees it.
@@ -96,8 +102,41 @@ type Slot struct {
 
 // HeartbeatReply says whether the customer has turned the agent off.
 type HeartbeatReply struct {
-	Disabled                 bool `json:"disabled"`
-	HeartbeatIntervalSeconds int  `json:"heartbeat_interval_seconds,omitempty"`
+	Disabled                 bool           `json:"disabled"`
+	HeartbeatIntervalSeconds int            `json:"heartbeat_interval_seconds,omitempty"`
+	Settings                 *AgentSettings `json:"settings,omitempty"`
+}
+
+// AgentSettings is what an admin set for this agent in Elastio. A nil field
+// means the value the agent was deployed with. The agent checks each one
+// against its bounds (agent.ApplySettings) and refuses what does not pass.
+type AgentSettings struct {
+	Revision             int64 `json:"revision"`
+	WindowIdleSeconds    *int  `json:"window_idle_seconds,omitempty"`
+	WindowMaxSpanSeconds *int  `json:"window_max_span_seconds,omitempty"`
+	ReviewMinutes        *int  `json:"review_minutes,omitempty"`
+	SizeSampleSeconds    *int  `json:"size_sample_seconds,omitempty"`
+	// ContentAnalysis false turns content analysis off. True leaves it as
+	// deployed: it cannot be turned on from the server.
+	ContentAnalysis *bool `json:"content_analysis,omitempty"`
+}
+
+// AppliedSettings is what the agent runs with, reported in every heartbeat.
+type AppliedSettings struct {
+	Revision                 int64            `json:"revision"`
+	WindowIdleSeconds        int              `json:"window_idle_seconds"`
+	WindowMaxSpanSeconds     int              `json:"window_max_span_seconds"`
+	ReviewMinutes            int              `json:"review_minutes"`
+	SizeSampleSeconds        int              `json:"size_sample_seconds"`
+	ContentAnalysis          bool             `json:"content_analysis"`
+	ContentAnalysisAvailable bool             `json:"content_analysis_available"`
+	Refused                  []SettingRefusal `json:"refused,omitempty"`
+}
+
+// SettingRefusal is a setting the agent did not apply, and why.
+type SettingRefusal struct {
+	Setting string `json:"setting"`
+	Reason  string `json:"reason"`
 }
 
 // RulesConfig is what rules.Config and the per-relation limits become on the

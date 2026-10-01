@@ -132,3 +132,31 @@ func TestTheSampleIsDeterministic(t *testing.T) {
 		t.Error("the same stream left two different samples")
 	}
 }
+
+// Turned off, nothing is held and nothing is taken; turned back on, only what
+// arrives afterwards is sampled.
+func TestAPausedCollectorHoldsNothingAndResumesFresh(t *testing.T) {
+	c := NewCollector(1<<10, 1<<20)
+	col := Column{"public.accounts", "iban"}
+	c.Observe(map[Column]string{col: "before-committed"})
+	c.Commit(10)
+	c.Observe(map[Column]string{col: "before-pending"})
+
+	c.Pause()
+	if n := c.Held(); n != 0 {
+		t.Fatalf("%d bytes held after Pause", n)
+	}
+	c.Observe(map[Column]string{col: "while-paused"})
+	c.Commit(20)
+	if values, _ := c.Take(20); len(values) != 0 {
+		t.Fatalf("took %v from a paused collector", values)
+	}
+
+	c.Resume()
+	c.Observe(map[Column]string{col: "after"})
+	c.Commit(30)
+	values, _ := c.Take(30)
+	if got := values[col]; len(got) != 1 || got[0] != "after" {
+		t.Fatalf("took %v after Resume; want only the value observed after it", got)
+	}
+}

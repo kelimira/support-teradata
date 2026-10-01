@@ -181,6 +181,34 @@ A keepalive reply carries **the last position `Confirm` was given**, and zero
 before there is one. Zero is not a degenerate case: the server reads it as "this
 client has stored nothing", which is true, and holds the WAL.
 
+**Answering keepalives is not enough: a busy client has to speak first.** A
+reply-request keepalive travels in the same stream as the data, so the client
+reaches it only after decoding and storing everything ahead of it. While a
+backlog drains, nothing else is sent either. The position the agent may confirm
+does not move until the server accepts a window, so `Confirm` is never called.
+On blue-stack dev a 1.1 GB backlog was cut every two minutes with "terminating
+walsender process due to replication timeout", and almost none of it was read
+(#9).
+
+So the connection also sends a status update on its own timer, whether or not
+anything is reading. It carries the same position as a keepalive reply, the
+last one confirmed and never `walEnd`, so it releases nothing. The interval is
+10 s (`pg_recvlogical`'s default `--status-interval`), or a third of the
+server's `wal_sender_timeout` where that is shorter. The timeout is read with
+`SHOW` before `START_REPLICATION`. If a periodic update fails, `Next` returns
+the error. Every status write has a deadline of one interval. A write holds the
+lock `Close` needs, so a write stalled on a dead connection must not hold it
+for as long as the kernel keeps the socket.
+
+The reproduction runs against a real PostgreSQL. It sets `wal_sender_timeout`
+to 2 s on its own connection, stalls the consumer for 6 s, then requires a
+transaction written *after* the stall. A transaction written before it proves
+nothing, for two reasons. The server reports the termination only in its own
+log; it is never sent to the client. And the client's socket buffer still
+delivers what arrived before the server went away. The first version of the
+test read only that earlier transaction, and it passed against the broken code
+while the server log showed the walsender gone two seconds in.
+
 **Mutation testing, and what a second pass found.** The first ten mutations all
 died, and that was a misleading result: they were drawn from the half of the
 package the author had been thinking about. An adversarial review ran 55 and
@@ -201,8 +229,9 @@ The one that matters most — answering a keepalive with `walEnd` — died in bo
 passes, against twelve separate attempts to make it happen.
 
 **What is verified, and what is not.** Frame decoding, the keepalive rule, the
-no-backwards rule, the 2000-epoch timestamp, the handshake, `Close` ordering and
-concurrent `Next`/`Confirm` are all tested without a database.
+no-backwards rule, the 2000-epoch timestamp, the handshake, `Close` ordering,
+concurrent `Next`/`Confirm`, and periodic status updates sent while nothing
+reads are all tested without a database.
 
 Opening a real connection cannot be, so one live test drives a PostgreSQL at
 `wal_level=logical`, decodes the stream with the product's own decoder, and reads

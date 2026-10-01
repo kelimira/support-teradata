@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -133,6 +134,76 @@ type Conn struct {
 	// Guarded by mu with everything else. Reading a time.Time is not atomic.
 	lastHeard time.Time
 	lastData  time.Time
+
+	// lastSent is when a standby status update last went out, by any path.
+	// keepStatus reads it to decide whether the server has heard from us
+	// recently enough. It is the real clock, not c.now: c.now is replaced by a
+	// fixed instant in tests, and a fixed "now" would never look overdue.
+	//
+	// statusErr is the error a periodic update failed with. Next returns it,
+	// because Next is what the caller is waiting in, and a stream that can no
+	// longer tell the server it is alive is a stream about to be cut.
+	//
+	// Both guarded by mu.
+	lastSent  time.Time
+	statusErr error
+
+	// status is the keepStatus goroutine, which Close waits for.
+	status sync.WaitGroup
+
+	// writeDeadline bounds each standby status update on the socket. Every
+	// status write holds mu, and Close takes mu, so a write stalled on a
+	// half-open connection with its send buffer full would otherwise hold
+	// Close for as long as the kernel keeps the connection. Nil means no
+	// deadline, which is what a scripted test server needs.
+	writeDeadline func(time.Time) error
+}
+
+// statusWriteTimeout is how long one standby status update may take to reach
+// the socket. A healthy write is a copy into the send buffer and takes
+// microseconds; one that takes this long is a connection that is gone.
+const statusWriteTimeout = DefaultStatusInterval
+
+// DefaultStatusInterval is the longest this connection goes without telling the
+// server it is alive. It is pg_recvlogical's default --status-interval.
+const DefaultStatusInterval = 10 * time.Second
+
+// statusInterval is how often to send a standby status update against a
+// server whose wal_sender_timeout is timeout: the default, or a third of the
+// timeout where that is shorter, so two updates can be late and the third
+// still arrives in time. Zero disables the server's timeout, and the default
+// applies.
+func statusInterval(timeout time.Duration) time.Duration {
+	if timeout > 0 && timeout/3 < DefaultStatusInterval {
+		return timeout / 3
+	}
+	return DefaultStatusInterval
+}
+
+// parseGUCDuration reads a time setting as SHOW prints it: "60s", "1min",
+// "500ms", "0". A bare number is in milliseconds, wal_sender_timeout's unit.
+func parseGUCDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	i := strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' })
+	if i == 0 {
+		return 0, fmt.Errorf("%q is not a duration", s)
+	}
+	num, unit := s, "ms"
+	if i > 0 {
+		num, unit = s[:i], strings.TrimSpace(s[i:])
+	}
+	n, err := strconv.ParseInt(num, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%q is not a duration: %w", s, err)
+	}
+	scale := map[string]time.Duration{
+		"us": time.Microsecond, "ms": time.Millisecond, "s": time.Second,
+		"min": time.Minute, "h": time.Hour, "d": 24 * time.Hour,
+	}[unit]
+	if scale == 0 {
+		return 0, fmt.Errorf("%q has an unknown unit %q", s, unit)
+	}
+	return time.Duration(n) * scale, nil
 }
 
 // Connect opens a replication connection and starts the stream.
@@ -174,12 +245,78 @@ func Connect(ctx context.Context, opts Options) (*Conn, error) {
 		pg.Close,
 	)
 	c.pg = pg
+	c.writeDeadline = pg.Conn().SetWriteDeadline
+
+	// The server's timeout decides how often to say we are alive. It is read
+	// here, before the stream starts, because SHOW is an ordinary command on a
+	// replication connection only until START_REPLICATION. A server that will
+	// not say gets the default, which is well inside PostgreSQL's own (60 s).
+	interval := DefaultStatusInterval
+	if res, err := pg.Exec(ctx, "SHOW wal_sender_timeout").ReadAll(); err == nil &&
+		len(res) == 1 && len(res[0].Rows) == 1 && len(res[0].Rows[0]) == 1 {
+		if timeout, err := parseGUCDuration(string(res[0].Rows[0][0])); err == nil {
+			interval = statusInterval(timeout)
+		}
+	}
+
 	if err := c.start(ctx, opts); err != nil {
 		c.endLife()
 		pg.Close(ctx)
 		return nil, err
 	}
+	c.keepStatus(interval)
 	return c, nil
+}
+
+// keepStatus sends a standby status update whenever interval has passed
+// without one, for as long as the connection lives.
+//
+// Without it the connection speaks only when it confirms a position or answers
+// a keepalive, and neither happens while a consumer is busy. Draining a
+// backlog, the position the agent may confirm does not move, so nothing calls
+// Confirm; and the keepalive asking for a reply waits in the socket behind the
+// data until the consumer reaches it. On blue-stack dev a 1.1 GB backlog was
+// cut every two minutes with "terminating walsender process due to replication
+// timeout" and almost none of it was read (#9).
+//
+// It sends the last confirmed position, exactly what answerKeepalive sends,
+// and never the server's walEnd: saying we are alive releases nothing.
+func (c *Conn) keepStatus(interval time.Duration) {
+	c.mu.Lock()
+	c.lastSent = time.Now()
+	c.mu.Unlock()
+
+	c.status.Add(1)
+	go func() {
+		defer c.status.Done()
+		// Ticking at half the interval bounds the longest silence at one and
+		// a half intervals, however a Confirm in between moved lastSent.
+		tick := time.NewTicker(interval / 2)
+		defer tick.Stop()
+		for {
+			select {
+			case <-c.lifetime.Done():
+				return
+			case <-tick.C:
+			}
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				return
+			}
+			var err error
+			if time.Since(c.lastSent) >= interval {
+				err = c.sendStatusLocked(c.confirmed, false)
+				if err != nil {
+					c.statusErr = err
+				}
+			}
+			c.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
 }
 
 // newConn wires the parts every Conn needs regardless of where its bytes come
@@ -265,6 +402,11 @@ func (c *Conn) Next(ctx context.Context) ([]byte, error) {
 		c.mu.Unlock()
 		return nil, ErrClosed
 	}
+	if c.statusErr != nil {
+		err := c.statusErr
+		c.mu.Unlock()
+		return nil, fmt.Errorf("keeping the stream alive: %w", err)
+	}
 	c.receiving.Add(1)
 	c.mu.Unlock()
 	defer c.receiving.Done()
@@ -284,6 +426,12 @@ func (c *Conn) Next(ctx context.Context) ([]byte, error) {
 			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			c.mu.Lock()
+			statusErr := c.statusErr
+			c.mu.Unlock()
+			if statusErr != nil {
+				return nil, fmt.Errorf("receive: %w (after keeping the stream alive failed: %w)", err, statusErr)
 			}
 			return nil, fmt.Errorf("receive: %w", err)
 		}
@@ -463,9 +611,20 @@ func (c *Conn) sendStatusLocked(lsn uint64, replyRequested bool) error {
 		return fmt.Errorf("encoding a standby status update: %w", err)
 	}
 
+	if c.writeDeadline != nil {
+		if err := c.writeDeadline(time.Now().Add(statusWriteTimeout)); err != nil {
+			return fmt.Errorf("bounding a standby status update: %w", err)
+		}
+		// Only the write deadline, and cleared at once: pgconn sets the
+		// connection's deadlines itself to cancel a receive, and a write
+		// deadline left behind would fail the next write it never meant to.
+		// A failure to clear changes nothing: the next write sets it again.
+		defer func() { _ = c.writeDeadline(time.Time{}) }()
+	}
 	if err := c.send(buf); err != nil {
 		return fmt.Errorf("sending a standby status update: %w", err)
 	}
+	c.lastSent = time.Now()
 	return nil
 }
 
@@ -490,6 +649,7 @@ func (c *Conn) Close() error {
 	// never return and this would hang on shutdown.
 	c.endLife()
 	c.receiving.Wait()
+	c.status.Wait()
 
 	if c.shutdown == nil {
 		return nil

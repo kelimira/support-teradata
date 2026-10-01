@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/content"
@@ -207,7 +208,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 
-	r := &runtime{cfg: cfg, dialer: dialer, client: client, led: led, log: cfg.Log, toggle: make(chan struct{}, 1)}
+	r := &runtime{cfg: cfg, dialer: dialer, client: client, led: led, log: cfg.Log,
+		toggle: make(chan struct{}, 1), resample: make(chan struct{}, 1)}
 	r.budget = pgoutput.Budget{Bytes: cfg.Resources.Budget(), MemoryLimit: cfg.Resources.MemoryLimitBytes}
 	if cfg.TransactionBudget > 0 {
 		r.budget.Bytes = cfg.TransactionBudget
@@ -218,6 +220,9 @@ func Run(ctx context.Context, cfg Config) error {
 			return err
 		}
 	}
+	r.deployed = Deployed{Policy: cfg.Policy, Observe: cfg.Intervals.Observe, ContentAnalysis: r.collector != nil}
+	r.settings = ApplySettings(r.deployed, nil)
+	r.contentOn.Store(r.settings.ContentAnalysis)
 	return r.run(ctx, secret)
 }
 
@@ -254,6 +259,16 @@ type runtime struct {
 	// toggle says the disabled flag changed; the stream manager re-reads it.
 	toggle chan struct{}
 
+	// deployed is what the agent was started with; settings is what is in
+	// force once the server's settings are applied over it. Guarded by mu.
+	// contentOn mirrors settings.ContentAnalysis for the decoding goroutine,
+	// which checks it per change and should not take mu to do so. resample
+	// tells the observer its interval changed.
+	deployed  Deployed
+	settings  Effective
+	contentOn atomic.Bool
+	resample  chan struct{}
+
 	// collector and analyzer are content analysis; collector is nil when it
 	// is off. lastVerdict is the answer for the window last asked about, so a
 	// window the server did not accept is judged the same way when retried:
@@ -280,6 +295,7 @@ func (r *runtime) run(parent context.Context, secret []byte) error {
 		r.heartbeatEvery = 30 * time.Second
 	}
 	r.disabled = reg.Disabled
+	r.applySettings(reg.Settings)
 	if reg.Disabled {
 		r.log.Printf("registered as %s; the server has this database turned off, so heartbeating without a stream", reg.AgentID)
 	} else {
@@ -478,14 +494,16 @@ func (r *runtime) supervise(ctx context.Context, m *minimize.Minimizer) error {
 			transform := m.Change
 			if col := r.collector; col != nil {
 				transform = func(c evidence.Change) evidence.Change {
-					col.Observe(content.Rewrite(c))
+					if r.contentOn.Load() {
+						col.Observe(content.Rewrite(c))
+					}
 					return m.Change(c)
 				}
 			}
 			t.TransformChanges(transform)
-			return &minimizing{Replication: clamp, minimizer: m, atSource: true, collector: r.collector}, nil
+			return &minimizing{Replication: clamp, minimizer: m, atSource: true, collector: r.collector, on: &r.contentOn}, nil
 		}
-		return &minimizing{Replication: clamp, minimizer: m, collector: r.collector}, nil
+		return &minimizing{Replication: clamp, minimizer: m, collector: r.collector, on: &r.contentOn}, nil
 	}, noting{Ledger: r.led, rt: r}, supervisor.Options{
 		Observe: func(e supervisor.Event) {
 			r.setLive(nil)
@@ -515,6 +533,10 @@ func (r *runtime) judge(ctx context.Context, w *windower.Windower, fatal context
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			// The windower is this goroutine's alone, so the policy in
+			// force is handed to it here, between ticks, and never changes
+			// under a tick in progress.
+			w.Policy = r.policy()
 			err := w.Tick(ctx)
 			if err == nil || ctx.Err() != nil {
 				continue
@@ -576,7 +598,70 @@ func (r *runtime) heartbeat(ctx context.Context, fatal context.CancelCauseFunc) 
 			default:
 			}
 		}
+		r.applySettings(reply.Settings)
 	}
+}
+
+// applySettings puts the server's settings in force: the windower reads the
+// policy at its next tick, the observer its interval at its next sample, and
+// the decoder whether to sample values at its next change. Nothing restarts.
+// An absent s means everything as deployed, which is also what a server older
+// than this protocol sends.
+func (r *runtime) applySettings(s *protocol.AgentSettings) {
+	next := ApplySettings(r.deployed, s)
+	r.mu.Lock()
+	prev := r.settings
+	r.settings = next
+	r.mu.Unlock()
+	r.contentOn.Store(next.ContentAnalysis)
+	if r.collector != nil && prev.ContentAnalysis != next.ContentAnalysis {
+		// Off drops what is held at once: values sampled while it was on
+		// must not stay in memory while it is off, nor be judged if it is
+		// turned back on before their window closes.
+		if next.ContentAnalysis {
+			r.collector.Resume()
+		} else {
+			r.collector.Pause()
+		}
+	}
+
+	if prev.Observe != next.Observe {
+		select {
+		case r.resample <- struct{}{}:
+		default:
+		}
+	}
+	if !sameSettings(prev, next) {
+		r.log.Printf("settings %s", next.describe())
+	}
+}
+
+// sameSettings is whether two applications would read the same in the log.
+func sameSettings(a, b Effective) bool {
+	if a.Policy != b.Policy || a.Observe != b.Observe || a.ContentAnalysis != b.ContentAnalysis ||
+		a.Applied.Revision != b.Applied.Revision || len(a.Applied.Refused) != len(b.Applied.Refused) {
+		return false
+	}
+	for i := range a.Applied.Refused {
+		if a.Applied.Refused[i] != b.Applied.Refused[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// policy is the window policy in force.
+func (r *runtime) policy() window.Policy {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.settings.Policy
+}
+
+// observeEvery is the sampling interval in force.
+func (r *runtime) observeEvery() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.settings.Observe
 }
 
 func (r *runtime) heartbeatBody() protocol.Heartbeat {
@@ -587,6 +672,8 @@ func (r *runtime) heartbeatBody() protocol.Heartbeat {
 	h.Status, h.Detail = r.status()
 
 	r.mu.Lock()
+	applied := r.settings.Applied
+	h.Settings = &applied
 	live := r.live
 	h.Slot = r.slot
 	if !r.lastAcceptedAt.IsZero() {
@@ -663,7 +750,8 @@ func (r *runtime) observe(ctx context.Context, fatal context.CancelCauseFunc) {
 			closeQuietly(mon)
 		}
 	}()
-	t := time.NewTicker(r.cfg.Intervals.Observe)
+	every := r.observeEvery()
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		if mon == nil {
@@ -696,6 +784,11 @@ func (r *runtime) observe(ctx context.Context, fatal context.CancelCauseFunc) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-r.resample:
+		}
+		if next := r.observeEvery(); next != every {
+			every = next
+			t.Reset(every)
 		}
 	}
 }
@@ -929,6 +1022,9 @@ type minimizing struct {
 	minimizer *minimize.Minimizer
 	atSource  bool
 	collector *content.Collector
+	// on says whether content analysis is in force now; an admin can turn
+	// it off while the stream runs. Nil means on whenever collector is set.
+	on *atomic.Bool
 }
 
 // budgeted is a source that can bound how much of one open transaction it
@@ -958,7 +1054,7 @@ func (m *minimizing) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <
 		}
 		for e := range in {
 			if m.collector != nil {
-				if !m.atSource {
+				if !m.atSource && (m.on == nil || m.on.Load()) {
 					for _, c := range e.Changes {
 						m.collector.Observe(content.Rewrite(c))
 					}
@@ -1016,6 +1112,14 @@ func (r *runtime) contentAnalysis(ca *ContentAnalysis) error {
 // detector that cannot be reached costs the window its verdict and nothing
 // else -- and says so.
 func (r *runtime) analyse(ctx context.Context, closing []evidence.Envelope, through evidence.Position) []rules.EncryptedColumn {
+	if !r.contentOn.Load() {
+		// Turned off: the window is judged as an agent deployed without it
+		// would judge it, including a window retried after the server
+		// refused it while content analysis was still on. Its old verdict is
+		// not reused, and the collector, paused, holds nothing to ask about.
+		r.lastThrough, r.lastVerdict = 0, nil
+		return nil
+	}
 	if through.Ordinal == r.lastThrough && r.lastThrough != 0 {
 		return r.lastVerdict
 	}

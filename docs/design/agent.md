@@ -242,6 +242,59 @@ ED runs beside the agent. In the Fargate module that is a second container in
 the task, built for arm64 and amd64 from the commit this repository pins
 ([`integration.md`](integration.md) 12.8), reached at `127.0.0.1:50051`.
 
+## Settings from the server
+
+An admin can tune a running agent from the database's drawer in Elastio, and
+the agent takes the change at its next tick without a restart. The settings
+travel on calls the agent already makes: the register reply and every
+heartbeat reply carry `settings` (`AgentSettings` in the contract), and every
+heartbeat reports back what is in force (`AppliedSettings`). Nothing connects
+into the customer's network to deliver them.
+
+| setting | deployed | bounds |
+|---|---|---|
+| `window_idle_seconds` | 60 | 10 to 3600 |
+| `window_max_span_seconds` | 900 | 60 to 3600, never below the idle period |
+| `review_minutes` | 60 | 30 to 1440 |
+| `size_sample_seconds` | 60 | 30 to 3600 |
+| `content_analysis` | as deployed | off only |
+
+**The deployment is the ceiling.** A setting tunes how the agent judges what it
+already reads. None can widen what it reads or where it sends it:
+credentials, slot, publication, server URL and task size are not settings.
+Content analysis, the one place the agent holds row contents, can be turned
+off from Elastio but never on. Turning it on is the customer's decision, made
+in their deployment (invariant 11).
+
+**The agent is the authority.** `agent.ApplySettings` checks every value. A
+value outside its bounds is refused, the deployed value stays in force, and the
+refusal is reported with its reason. The server checks the same bounds so the
+UI can say no before saving, but the agent never trusts that it did. Of an idle
+period and a longest window that disagree, the one the server set is refused.
+The 30-minute floor on review is the shortest period that keeps the corpus
+baseline (`window.DefaultPolicy`).
+
+**Where it applies.** The windower gets the policy in force between ticks, from
+the one goroutine that owns it, so a window is never judged under a policy that
+changed mid-tick. The observer resets its ticker. The decoder checks a flag on
+each change before sampling a value. Turning content analysis off pauses the
+collector: everything it holds is dropped at once, so no row value stays in
+memory while it is off. That includes values sampled earlier in a window still
+open. Turning it back on mid-window judges that window only on what arrives
+afterwards, as a restart would. A window the server refused while it was on,
+and which is retried after it is off, is retried without its verdict.
+
+**What is not settable, and why.** The memory bounds on a window
+(`MaxTransactions`, `MaxBytes`) and the transaction budget follow from the
+task's memory, which only the deployment can change. The status interval on
+the replication connection follows the database's own `wal_sender_timeout`
+(#9), and a setting could only make it wrong.
+
+An absent `settings`, or an absent field, means as deployed. A server older
+than this protocol therefore leaves the agent exactly as it was deployed, and
+an agent older than 0.1.9 sends no `AppliedSettings`. The server reads that
+absence as an agent that cannot apply settings.
+
 ## What is interpreted, not specified
 
 Three things the contract leaves to the agent, and what this one does:
