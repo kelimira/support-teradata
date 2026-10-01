@@ -1,6 +1,6 @@
 {
-  "finding_id": "88264fc5110974f9",
-  "ruleset_version": "8",
+  "finding_id": "c5076ebd6858a281",
+  "ruleset_version": "9",
   "feature_version": "4",
   "detector": "quell.oversized_transaction",
   "source_id": "db-prod-01",

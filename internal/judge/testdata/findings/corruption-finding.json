@@ -1,0 +1,40 @@
+{
+  "finding_id": "0bc96eeefbf428c8",
+  "ruleset_version": "9",
+  "feature_version": "4",
+  "detector": "quell.corruption",
+  "source_id": "db-prod-01",
+  "verdict": "finding",
+  "severity": "high",
+  "tables": null,
+  "relations": [
+    "public.accounts"
+  ],
+  "relations_touched": [
+    "public.accounts"
+  ],
+  "rows_deleted": 0,
+  "relations_truncated": 0,
+  "proportion": 0,
+  "proportion_known": false,
+  "proportion_coverage": 0,
+  "window_closed_by": "idle 1m0s",
+  "corrupted_columns": [
+    {
+      "relation": "public.accounts",
+      "column": "document",
+      "values": 2,
+      "sampled": true
+    }
+  ],
+  "benign_patterns_checked": [
+    {
+      "name": "content-integrity",
+      "applied": true,
+      "suppresses": false,
+      "raises": true,
+      "detail": "ED confirmed corruption in complete stored values"
+    }
+  ],
+  "explanation": "Corruption confirmed in 2 sampled column value(s) from replicated inserts or updates. This does not establish that unscanned values are clean."
+}

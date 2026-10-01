@@ -84,7 +84,9 @@ func (r Result) NormalisedEntropy() float64 {
 // server's own default, which is what the proto specifies.
 type Parameters struct {
 	// CSThreshold is the smallest input, in bytes, ED will judge.
-	CSThreshold int32
+	CSThreshold               int32
+	EnableCorruptionDetection bool
+	MaxCorruptionRead         uint64
 }
 
 // StatusError is a gRPC call that the server answered with a non-OK status.
@@ -168,6 +170,12 @@ func (c *Client) AnalyzeFile(ctx context.Context, path string, p Parameters) (Re
 	req = appendBytesField(req, 1, []byte(path))
 	if params != nil {
 		req = appendBytesField(req, 2, params)
+	}
+	if p.EnableCorruptionDetection {
+		req = appendVarintField(req, 3, 1)
+		if p.MaxCorruptionRead > 0 {
+			req = appendVarintField(req, 4, p.MaxCorruptionRead)
+		}
 	}
 	resp, err := c.call(ctx, "AnalyzeFile", req)
 	if err != nil {

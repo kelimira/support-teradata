@@ -112,6 +112,9 @@ type Check struct {
 // verdict did I edit". Edit features, bump FeatureVersion; edit rules, bump
 // RulesetVersion; edit both, bump both.
 //
+// RulesetVersion 8 -> 9: confirmed integrity failures in sampled replicated
+// inserts and updates produce a distinct corruption finding.
+//
 // RulesetVersion 3 -> 4 on 2026-08-31: how a finding selects and publishes its
 // proportion changed, so the same evidence produces different output. Missed on
 // the change itself for the fourth time on this branch, which is the argument
@@ -162,7 +165,7 @@ type Check struct {
 // missed on #191 itself and found by an outside review -- exactly the case the
 // paragraph above now exists to prevent.
 const (
-	RulesetVersion = "8"
+	RulesetVersion = "9"
 	FeatureVersion = "4"
 )
 
@@ -311,6 +314,7 @@ type Finding struct {
 	// every row with one word destroys a database just as thoroughly and is
 	// correctly not encryption. Silence here must stay silence.
 	Encrypted []EncryptedColumn `json:"encrypted_columns,omitempty"`
+	Corrupted []CorruptedColumn `json:"corrupted_columns,omitempty"`
 
 	// Coverage is the record's own hole, on a coverage-gap finding: which
 	// slot, why, when it was observed, and the last position acknowledged --
@@ -421,6 +425,9 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 	}
 	for _, e := range f.Encrypted {
 		fmt.Fprintf(h, "\x01enc\x00%s\x00%s\x00%d\x00%t\x00", e.Relation, e.Column, e.Rows, e.Sampled)
+	}
+	for _, c := range f.Corrupted {
+		fmt.Fprintf(h, "\x01corrupt\x00%s\x00%s\x00%d\x00%t\x00", c.Relation, c.Column, c.Values, c.Sampled)
 	}
 	if c := f.Coverage; c != nil {
 		fmt.Fprintf(h, "\x01coverage\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
@@ -876,6 +883,7 @@ type Config struct {
 	// keyed by relation and column. Supplied by the caller from a recorded
 	// file, never fetched here: the decision path holds no network connection.
 	Encrypted []EncryptedColumn
+	Corrupted []CorruptedColumn
 
 	// RewriteLimits is the same idea for the overwrite detector, and a SEPARATE
 	// map on purpose.

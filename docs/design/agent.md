@@ -57,6 +57,23 @@ confirmed when the source holds nothing in flight AND the ledger holds nothing
 past the floor. The second half is the agent's; without it a keepalive would
 release log for evidence only this host holds.
 
+**A restart with a window open.** The second half has a trap. The ledger
+outlives the task (EFS), so a successor can open with evidence past the floor
+that no accepted window covers. The windower picks it up as the open window,
+which closes on quiet time, and quiet time came from the last transaction
+*on this connection*. On a quiet database there is none. So the window never
+closed and was never accepted, the floor never rose, `settled` never held, and
+the slot never advanced. On orders-uat on 2026-10-01 a task replacement at
+17:36 left a window open. The slot then held 128 MB more every ten minutes
+until RDS invalidated it at `max_slot_wal_keep_size` (2 GB), 2h41m later. The
+evidence before 31/401465A8 was kept; what committed between that and the
+recreated slot was not observed. Now, when nothing has arrived on the
+connection, quiet time counts from `CaughtUp`: the moment the stream is known
+to have read everything written before it opened (`docs/design/evidence.md`).
+That is less than the true quiet time, because the open window's last commit
+predates the connection. So a window can close late but never early, and
+never while a transaction that belongs in it may still be in the backlog.
+
 **A refused token.** 401 and 403 are terminal for reporting and never for the
 stream. The stream keeps reading into the ledger, the windower fails each tick
 and says so once a minute, nothing is acknowledged past the floor, and the
@@ -308,3 +325,27 @@ Three things the contract leaves to the agent, and what this one does:
 - A 404 from `.../explained` is treated as done: a detection the server no
   longer has cannot be left standing, and failing the tick for it would fail
   every tick after.
+
+### Corruption in replicated writes
+
+When content analysis is deployed and enabled, the agent also checks complete
+values from replicated inserts and updates using ED's `AnalyzeFile` API with corruption detection enabled.
+It keeps a separate sample, before minimisation: at most 16 values per column,
+256 values and 1 MiB overall, including the open transaction. Values larger
+than 64 KiB in transport form are skipped whole, never truncated. PostgreSQL's
+column type identifies bytea, so a text value resembling hex is not decoded.
+Checks run serially with a 10-second total window deadline; an ED failure cannot
+remove an already confirmed corruption verdict or suppress existing detectors.
+Scratch files are private and removed after analysis. Values never reach the
+ledger or server. Confirmed damage produces `quell.corruption` with
+`corrupted_columns` and counts of damaged column values. Those are not distinct
+row counts, table-wide coverage, or evidence of when corruption began.
+Unsupported formats and unsampled values do not establish a clean database.
+The positive verdict is cached for upload retries, separately from encryption,
+and never applied to another window during retrospective review.
+
+### Selected databases on one PostgreSQL server
+
+The parent deployment polls a server catalog using its existing connection settings. Discovery substitutes only advertised database names and checks CONNECT, schema USAGE, SELECT, logical WAL, replication privileges, database CREATE, and table ownership. Admin-selected children have their own agent identities, ledgers, publications and slots. Scan-only children need no replication resources. The deployment serializes on-demand SQL jobs before claiming their leases so queued jobs do not expire while waiting.
+
+Managed resource names must match the selected child UUID. Deselecting a child stops and awaits its runtime before dropping its inactive managed slot and publication. Customer-created resources are not touched. Superuser publications include future tables automatically; owned-table publications refresh once a minute. Setup or publication refresh failures are logged. The existing primary database's setup is unchanged.

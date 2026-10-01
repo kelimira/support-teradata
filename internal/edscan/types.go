@@ -16,6 +16,7 @@ type Scope struct {
 	TableIDs []string `json:"table_ids"`
 }
 type Work struct {
+	ScanType   string  `json:"scan_type"`
 	ID         string  `json:"id"`
 	Kind       string  `json:"kind"`
 	Tables     []Table `json:"tables"`
@@ -34,6 +35,7 @@ type TableResult struct {
 	Detail       string `json:"detail"`
 }
 type Report struct {
+	ScanType        string        `json:"scan_type"`
 	Outcome         string        `json:"outcome"`
 	Coverage        string        `json:"coverage"`
 	Consistency     string        `json:"consistency"`

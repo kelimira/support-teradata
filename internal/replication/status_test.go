@@ -19,6 +19,7 @@ import (
 type recorder struct {
 	mu      sync.Mutex
 	sent    []uint64
+	asked   []bool // whether each update requested a reply
 	fail    error
 	inbound chan pgproto3.BackendMessage
 	broken  chan error // a receive in progress fails with what arrives here
@@ -50,7 +51,14 @@ func (r *recorder) send(buf []byte) error {
 		return errors.New("not a standby status update")
 	}
 	r.sent = append(r.sent, binary.BigEndian.Uint64(body[1:9]))
+	r.asked = append(r.asked, body[len(body)-1] == 1)
 	return nil
+}
+
+func (r *recorder) replies() []bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]bool(nil), r.asked...)
 }
 
 func (r *recorder) updates() []uint64 {

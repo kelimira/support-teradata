@@ -12,3 +12,13 @@ These measure. They never ship, and nothing in the product imports them.
 The product is one directory up: `quell-stream` (owns the replication slot and
 the acknowledgement), `quell-publish` (the bus seam), `quell` (the detectors),
 and `quell-ui` (the demo's incident view, serving the platform's own page).
+
+
+### Stored-value corruption
+
+`quell-attack -kind corrupt` creates its own table, seeds intact gzip values, then damages the
+selected percentage by truncating the checksum trailer. `-negative` preserves the intact values.
+Discover that table in Database Scans and run **Corruption** against it: damaged values should read
+**Corrupted**, while the negative control is inconclusive for corruption. This requires a native ED sidecar using
+`AnalyzeFile` with corruption detection enabled; the legacy Python sidecar only supports encryption. The tool does not modify
+pre-existing customer tables.

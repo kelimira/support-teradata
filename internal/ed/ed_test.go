@@ -311,3 +311,26 @@ func TestNormalisedEntropyWithoutAReport(t *testing.T) {
 		}
 	}
 }
+
+func TestCorruptionUsesExistingAnalyzeFileFields(t *testing.T) {
+	f := &fake{reply: func(_ string, _ []byte, w http.ResponseWriter) { ok(w, analyzeReply(7, "", "")) }}
+	c := f.start(t)
+	r, err := c.AnalyzeFile(ctx(t), "/damaged.gz", Parameters{EnableCorruptionDetection: true, MaxCorruptionRead: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var enabled, limit uint64
+	if err := eachField(f.request, func(num, wire int, v uint64, _ []byte) {
+		if num == 3 && wire == wireVarint {
+			enabled = v
+		}
+		if num == 4 && wire == wireVarint {
+			limit = v
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if f.method != "AnalyzeFile" || enabled != 1 || limit != 1<<20 || r.Classification != Corrupt {
+		t.Fatalf("method=%s flag=%d limit=%d result=%s", f.method, enabled, limit, r.Classification)
+	}
+}

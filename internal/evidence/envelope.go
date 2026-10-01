@@ -102,12 +102,14 @@ const (
 // Conflating "not captured" with NULL is how a detector ends up reasoning about
 // data it never saw.
 type Change struct {
-	Seq         int                `json:"seq"`
-	Operation   Operation          `json:"operation"`
-	Schema      string             `json:"schema"`
-	Table       string             `json:"table"`
-	RelationOID uint32             `json:"relation_oid,omitempty"`
-	Key         map[string]*string `json:"key,omitempty"`
+	// BinaryColumns is transport metadata used before minimisation. Never stored.
+	BinaryColumns map[string]bool    `json:"-"`
+	Seq           int                `json:"seq"`
+	Operation     Operation          `json:"operation"`
+	Schema        string             `json:"schema"`
+	Table         string             `json:"table"`
+	RelationOID   uint32             `json:"relation_oid,omitempty"`
+	Key           map[string]*string `json:"key,omitempty"`
 
 	// KeyIsWholeRow says the "key" above is every column of the row, because
 	// the relation is set to REPLICA IDENTITY FULL.

@@ -45,6 +45,9 @@ type Replication interface {
 	// Liveness reports when anything last arrived (keepalives included) and
 	// when a transaction last did.
 	Liveness() (lastHeard, lastData time.Time)
+	// CaughtUp is when the stream was first known to have read everything
+	// written before it opened; zero until then. See replication.Conn.CaughtUp.
+	CaughtUp() time.Time
 	// Confirmed is the last commit position acknowledged to the server.
 	Confirmed() uint64
 	// Settled reports that nothing is in flight: no transaction partly
@@ -175,6 +178,7 @@ type liveSource struct {
 }
 
 func (s *liveSource) Liveness() (time.Time, time.Time) { return s.conn.Liveness() }
+func (s *liveSource) CaughtUp() time.Time                { return s.conn.CaughtUp() }
 
 func (d *pgDialer) Replicate(ctx context.Context, sourceID, lineage string, start uint64, settled func() bool) (Replication, error) {
 	conn, err := replication.Connect(ctx, replication.Options{

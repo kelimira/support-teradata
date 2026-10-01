@@ -379,6 +379,7 @@ components:
       type: object
       required: [name, agent_version, host, port, database, slot, publication, server_version, system_identifier, lineage]
       properties:
+        parent_agent_id: { type: string, description: Admin-selected database on the same configured server, using its deployment key }
         scan_only: { type: boolean, default: false }
         name: { type: string, description: What the UI shows. Defaults to host on the agent side. }
         agent_version: { type: string }
@@ -405,6 +406,7 @@ components:
       type: object
       required: [status, at]
       properties:
+        ed_scan_version: { type: integer, minimum: 0 }
         ed_scans: { type: boolean, default: false }
         at: { type: string, format: date-time }
         status:
@@ -643,6 +645,11 @@ components:
     EDReport:
       type: object
       properties:
+        scan_type:
+          type: string
+          enum: [encryption, corruption]
+          default: encryption
+          description: Each scan checks one condition. Legacy jobs default to encryption.
         outcome:
           type: string
           enum:
@@ -729,6 +736,11 @@ components:
     EDWork:
       type: object
       properties:
+        scan_type:
+          type: string
+          enum: [encryption, corruption]
+          default: encryption
+          description: Each scan checks one condition. Legacy jobs default to encryption.
         id:
           type: string
         kind:
@@ -743,15 +755,15 @@ components:
         batch_rows:
           type: integer
           minimum: 16
-          maximum: 64
+          maximum: 256
         pause_ms:
           type: integer
-          minimum: 100
+          minimum: 0
           maximum: 5000
         max_seconds:
           type: integer
           minimum: 30
-          maximum: 900
+          maximum: 3600
         lease:
           type: string
       required:
@@ -766,6 +778,11 @@ components:
     EDRequest:
       type: object
       properties:
+        scan_type:
+          type: string
+          enum: [encryption, corruption]
+          default: encryption
+          description: Each scan checks one condition. Legacy jobs default to encryption.
         catalog_id:
           type: string
           format: uuid
@@ -777,17 +794,17 @@ components:
         batch_rows:
           type: integer
           minimum: 16
-          maximum: 64
+          maximum: 256
           default: 64
         pause_ms:
           type: integer
-          minimum: 100
+          minimum: 0
           maximum: 5000
           default: 500
         max_seconds:
           type: integer
           minimum: 30
-          maximum: 900
+          maximum: 3600
           default: 900
       required: []
     EDUpdate:
@@ -824,6 +841,11 @@ components:
     EDJob:
       type: object
       properties:
+        scan_type:
+          type: string
+          enum: [encryption, corruption]
+          default: encryption
+          description: Each scan checks one condition. Legacy jobs default to encryption.
         id:
           type: string
         kind:
@@ -905,6 +927,9 @@ components:
     EDJobsResponse:
       type: object
       properties:
+        scan_version:
+          type: integer
+          description: Agent protocol version. Version 2 supports corruption and higher intensity.
         available:
           type: boolean
         certificates_available:

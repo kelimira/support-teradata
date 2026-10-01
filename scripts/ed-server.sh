@@ -19,7 +19,7 @@
 #   1. QUELL_ED_IMAGE, when set -- any image serving ED's gRPC contract.
 #   2. elastio-database-monitoring-ed:<pin>, as release-agent.yml publishes it
 #      for amd64 and arm64 on every push to master.
-#   3. Built here from third_party/ed with ED's own Dockerfile, when the
+#   3. Built here from third_party/ed with ED's native Rust Dockerfile, when the
 #      submodule is checked out (git submodule update --init third_party/ed;
 #      elastio/ed is private).
 #
@@ -59,12 +59,17 @@ resolve() {
   if docker image inspect "$local_tag" >/dev/null 2>&1; then
     echo "$local_tag"; return
   fi
-  [ -f "$ROOT/third_party/ed/Dockerfile" ] ||
+  [ -f "$ROOT/third_party/ed/rust/Dockerfile" ] ||
     die "ED $p is not published and third_party/ed is not checked out; run: git submodule update --init third_party/ed"
   local have; have="$(git -C "$ROOT/third_party/ed" rev-parse HEAD 2>/dev/null | cut -c1-12)"
   [ "$have" = "$p" ] || die "third_party/ed is at ${have:-nothing}, the pin is $p; run: git submodule update third_party/ed"
   echo "ed-server: building ED $p from third_party/ed (a few minutes, once)" >&2
-  docker build -q -t "$local_tag" "$ROOT/third_party/ed" >/dev/null || die "could not build ED from third_party/ed"
+  # ED's Dockerfile refuses to build without a version and a revision; its own
+  # CI passes the image version and the commit. A local build is the pin.
+  docker build -q -f "$ROOT/third_party/ed/rust/Dockerfile" \
+    --build-arg RUSTED_VERSION="local-$p" \
+    --build-arg RUSTED_REVISION="$(git -C "$ROOT/third_party/ed" rev-parse HEAD)" \
+    -t "$local_tag" "$ROOT/third_party/ed" >/dev/null || die "could not build ED from third_party/ed"
   echo "$local_tag"
 }
 
@@ -84,7 +89,7 @@ start)
   IMAGE="$(resolve)" || exit 1
 
   docker rm -f "$NAME" >/dev/null 2>&1
-  docker run -d --name "$NAME" \
+  docker run -d --name "$NAME" --user "$(id -u):$(id -g)" \
     -p "127.0.0.1:$PORT:80" "${mounts[@]}" \
     "$IMAGE" --host 0.0.0.0 --port 80 --metrics-port 8080 >/dev/null ||
     die "could not start $IMAGE"
@@ -92,7 +97,7 @@ start)
   # Ready is the server's own statement, not an open port: Docker accepts the
   # connection before anything behind it is listening.
   for _ in $(seq 1 60); do
-    if docker logs "$NAME" 2>&1 | grep -q 'Server started'; then
+    if (cd "$ROOT" && go run ./cmd/quell-ask-ed -health -ed "127.0.0.1:$PORT" -timeout 1s) >/dev/null 2>&1; then
       echo "ed-server: $NAME on 127.0.0.1:$PORT ($IMAGE, $(docker inspect -f '{{.Platform}}' "$NAME" 2>/dev/null) $(docker image inspect -f '{{.Architecture}}' "$IMAGE" 2>/dev/null))" >&2
       exit 0
     fi

@@ -25,6 +25,7 @@ const Version = "1"
 
 // Registration announces an agent. POST /register.
 type Registration struct {
+	ParentAgentID    string `json:"parent_agent_id,omitempty"`
 	ScanOnly         bool   `json:"scan_only,omitempty"`
 	Name             string `json:"name"`
 	AgentVersion     string `json:"agent_version"`
@@ -60,6 +61,7 @@ const (
 // Heartbeat is what the stream and the slot look like from the agent's side.
 // POST /agents/{id}/heartbeat.
 type Heartbeat struct {
+	EDScanVersion  int        `json:"ed_scan_version"`
 	EDScans        bool       `json:"ed_scans"`
 	At             time.Time  `json:"at"`
 	Status         string     `json:"status"`

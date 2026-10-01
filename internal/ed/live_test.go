@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/elastio/database-monitoring-agent/internal/scanfixture"
 )
 
 // The contract test: this client against ED's published server. The
@@ -35,6 +37,29 @@ func liveClient(t *testing.T) (*Client, string) {
 		t.Fatalf("the server at %s is not answering: %v", addr, err)
 	}
 	return c, dir
+}
+
+func TestLiveCorruptionChecksIntactAndDamagedContent(t *testing.T) {
+	c, dir := liveClient(t)
+	for _, tc := range []struct {
+		name    string
+		data    []byte
+		corrupt bool
+	}{
+		{"intact", scanfixture.Gzip(), false},
+		{"damaged", scanfixture.CorruptedGzip(), true},
+		{"unsupported", []byte{0, 1, 2, 3}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := analyze(t, c, writeFile(t, dir, tc.data), Parameters{EnableCorruptionDetection: true, MaxCorruptionRead: 1 << 20})
+			if (r.Classification == Corrupt) != tc.corrupt {
+				t.Fatalf("got %s, want corrupt=%v: %s", r.Classification, tc.corrupt, r.ReportJSON)
+			}
+			if r.Classification == Error || r.Classification == FileNotFound || r.Classification == Unspecified {
+				t.Fatalf("analysis did not complete: %+v", r)
+			}
+		})
+	}
 }
 
 func writeFile(t *testing.T, dir string, data []byte) string {

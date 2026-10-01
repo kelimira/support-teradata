@@ -23,9 +23,11 @@ type fakeED struct {
 	asked  int
 }
 
-func (f *fakeED) AnalyzeFile(_ context.Context, path string, _ ed.Parameters) (ed.Result, error) {
+func (f *fakeED) AnalyzeFile(_ context.Context, path string, p ed.Parameters) (ed.Result, error) {
 	f.mu.Lock()
-	f.asked++
+	if !p.EnableCorruptionDetection {
+		f.asked++
+	}
 	f.mu.Unlock()
 	data, err := os.ReadFile(path)
 	if err != nil {

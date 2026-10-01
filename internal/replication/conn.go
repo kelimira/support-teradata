@@ -135,6 +135,22 @@ type Conn struct {
 	lastHeard time.Time
 	lastData  time.Time
 
+	// target is where the server's log ended when the stream was opened, and
+	// caughtUp is when a keepalive first reported the stream past it. Zero
+	// target means the server would not say, and caughtUp then stays zero.
+	//
+	// It answers the one question lastData cannot after a restart: has this
+	// connection read everything that was written before it opened? Until it
+	// has, silence is a backlog still being decoded; after, it is a quiet
+	// database. An agent that restarted with a window open needs the second
+	// to close it, and without it a quiet database never closed the window,
+	// never accepted it, never advanced the slot, and lost the slot to
+	// max_slot_wal_keep_size 2h41m later (orders-uat, 2026-10-01).
+	//
+	// Both guarded by mu.
+	target   uint64
+	caughtUp time.Time
+
 	// lastSent is when a standby status update last went out, by any path.
 	// keepStatus reads it to decide whether the server has heard from us
 	// recently enough. It is the real clock, not c.now: c.now is replaced by a
@@ -259,6 +275,17 @@ func Connect(ctx context.Context, opts Options) (*Conn, error) {
 		}
 	}
 
+	// Where the server's log ends, read for the same reason and at the same
+	// point as the timeout: IDENTIFY_SYSTEM is a command only until the stream
+	// starts. A server that will not say leaves CaughtUp zero, which is the
+	// behaviour from before it existed.
+	if res, err := pg.Exec(ctx, "IDENTIFY_SYSTEM").ReadAll(); err == nil &&
+		len(res) == 1 && len(res[0].Rows) == 1 && len(res[0].Rows[0]) >= 3 {
+		if pos, err := parseLSN(string(res[0].Rows[0][2])); err == nil {
+			c.target = pos
+		}
+	}
+
 	if err := c.start(ctx, opts); err != nil {
 		c.endLife()
 		pg.Close(ctx)
@@ -281,6 +308,14 @@ func Connect(ctx context.Context, opts Options) (*Conn, error) {
 //
 // It sends the last confirmed position, exactly what answerKeepalive sends,
 // and never the server's walEnd: saying we are alive releases nothing.
+//
+// It ASKS FOR A REPLY. A walsender pings only a client that has gone quiet, and
+// this one never does, so without the request a caught-up stream on a quiet
+// database hears nothing from the server until its log next moves -- minutes,
+// on RDS -- and lastHeard, the only thing that tells a quiet database from a
+// dead stream, went stale on a healthy connection. orders-uat read "degraded:
+// nothing heard from the server" most of every idle stretch until this was set.
+// The reply is a keepalive without a request of its own, so nothing loops.
 func (c *Conn) keepStatus(interval time.Duration) {
 	c.mu.Lock()
 	c.lastSent = time.Now()
@@ -306,7 +341,7 @@ func (c *Conn) keepStatus(interval time.Duration) {
 			}
 			var err error
 			if time.Since(c.lastSent) >= interval {
-				err = c.sendStatusLocked(c.confirmed, false)
+				err = c.sendStatusLocked(c.confirmed, true)
 				if err != nil {
 					c.statusErr = err
 				}
@@ -448,6 +483,7 @@ func (c *Conn) Next(ctx context.Context) ([]byte, error) {
 			case kindXLogData:
 				return f.payload, nil
 			case kindKeepalive:
+				c.reached(f.walEnd)
 				advanced, err := c.advanceIfSettled(f.walEnd)
 				if err != nil {
 					return nil, fmt.Errorf("advancing an idle slot: %w", err)
@@ -503,6 +539,30 @@ func (c *Conn) Liveness() (lastHeard, lastData time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lastHeard, c.lastData
+}
+
+// CaughtUp is when this connection was first told the stream had passed the
+// end of the server's log as it stood when the stream opened: zero until
+// then, and for ever when the server would not say where that was.
+//
+// From that moment, no data means no transaction committed for this
+// publication, not one still waiting behind a backlog. A keepalive's walEnd is
+// a position the walsender has decoded through, and it sends every
+// transaction that commits below a position before it reports that position.
+func (c *Conn) CaughtUp() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.caughtUp
+}
+
+// reached records that the server has decoded through walEnd.
+func (c *Conn) reached(walEnd uint64) {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.target != 0 && c.caughtUp.IsZero() && walEnd >= c.target {
+		c.caughtUp = now
+	}
 }
 
 // answerKeepalive replies with the last position Confirm was given, and NOT with
@@ -663,6 +723,25 @@ func (c *Conn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.shutdown(ctx)
+}
+
+// parseLSN reads a position as PostgreSQL prints one: two 32-bit halves in
+// hex, separated by a slash.
+func parseLSN(s string) (uint64, error) {
+	s = strings.TrimSpace(s)
+	slash := strings.IndexByte(s, '/')
+	if slash < 0 {
+		return 0, fmt.Errorf("%q is not a position: expected two halves separated by /", s)
+	}
+	high, err := strconv.ParseUint(s[:slash], 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%q: high half: %w", s, err)
+	}
+	low, err := strconv.ParseUint(s[slash+1:], 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%q: low half: %w", s, err)
+	}
+	return high<<32 | low, nil
 }
 
 // formatLSN renders a position the way the replication protocol expects it,

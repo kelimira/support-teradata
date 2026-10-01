@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/content"
@@ -23,20 +24,29 @@ func (r *runtime) edScans(ctx context.Context) {
 			return
 		case <-time.After(5 * time.Second):
 		}
+		// Acquire before claiming: waiting must not consume a job's lease.
+		select {
+		case r.cfg.ScanGate <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 		var work *edscan.Work
 		err := r.client.call(ctx, http.MethodPost, r.client.agentPath("/ed/work"), struct{}{}, &work)
 		if err != nil {
+			<-r.cfg.ScanGate
 			r.log.Printf("ED work poll: %v", err)
 			continue
 		}
 		if work == nil {
+			<-r.cfg.ScanGate
 			continue
 		}
 		r.executeED(ctx, *work)
+		<-r.cfg.ScanGate
 	}
 }
 func (r *runtime) executeED(parent context.Context, work edscan.Work) {
-	ctx, cancel := context.WithTimeout(parent, 16*time.Minute)
+	ctx, cancel := context.WithTimeout(parent, 61*time.Minute)
 	defer cancel()
 	update := func(u edscan.Update) error {
 		u.Lease = work.Lease
@@ -96,14 +106,37 @@ func (r *runtime) executeED(parent context.Context, work edscan.Work) {
 	}
 	analyzer := r.analyzer
 	analyzer.MaxBytes = 2 * content.DefaultMaxBytes
-	last := time.Time{}
-	report, err := edscan.Scan(ctx, conn, work, analyzer, func(u edscan.Update) error {
-		if time.Since(last) < 5*time.Second {
-			return nil
+	var progressMu sync.Mutex
+	latest := edscan.Update{Status: "scanning"}
+	progressCtx, stopProgress := context.WithCancel(ctx)
+	var reporters sync.WaitGroup
+	reporters.Add(1)
+	go func() {
+		defer reporters.Done()
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-progressCtx.Done():
+				return
+			case <-ticker.C:
+				progressMu.Lock()
+				u := latest
+				progressMu.Unlock()
+				if e := update(u); e != nil {
+					r.log.Printf("Scan progress report: %v", e)
+				}
+			}
 		}
-		last = time.Now()
-		return update(u)
+	}()
+	report, err := edscan.Scan(ctx, conn, work, analyzer, func(u edscan.Update) error {
+		progressMu.Lock()
+		latest = u
+		progressMu.Unlock()
+		return ctx.Err()
 	})
+	stopProgress()
+	reporters.Wait()
 	if err != nil {
 		failed(err, &report)
 		return

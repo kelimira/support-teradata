@@ -6,9 +6,10 @@ It becomes available after the matching agent and shared-services changes deploy
 contract is reviewed. A disabled or missing API never supplies fixture jobs or clean results.
 
 The fresh UAT swagger capture at `https://uat.development.elastio.us/documentation/json`
-on 2026-10-01T16:58:17Z contained 392 paths, 1,603,231 bytes, SHA-256
-`2868a9aaf54fae788b4330c7e644e0c96705a389045534b5907132853ab6590c`.
-It serves the existing database-monitoring API, but does not yet serve the new ED routes.
+on 2026-10-01T20:14:53Z contained 396 paths, 1,611,724 bytes, SHA-256
+`16031f355ed6366eba014b13adc36729875a6a5759006dac302af321ef9a8047`.
+It serves discovery, scan creation, job listing and cancellation. The new scan type
+and protocol version fields remain pending deployment and are capability-gated.
 The schemas and routes are specified in shared-services `internal/dbmonitor/openapi.yaml`
 and `agent-openapi.yaml`, mirrored by the agent's `api/agent/openapi.yaml`.
 
@@ -26,14 +27,16 @@ and `agent-openapi.yaml`, mirrored by the agent's `api/agent/openapi.yaml`.
    cannot be selected. The request contains frozen OIDs and the discovery job ID, not a SQL predicate.
    A renamed/replaced table fails identity verification inside the scan snapshot.
 4. Review catalog estimates and a pacing estimate (estimated batches × pause). It excludes query
-   execution and ED processing and is explicitly not a measured runtime. Choose low impact
-   (500 ms), extra gentle (2 sec), or faster (100 ms) pacing. Unknown statistics stay unknown.
+   execution and ED processing and is explicitly not a measured runtime. Choose encryption
+   or corruption as separate scans. The styled intensity dropdown runs from Extra gentle
+   through Low impact, Balanced, Aggressive and Ultra-aggressive. Low impact is the default.
+   Unknown statistics stay unknown. Unsupported agents cannot select advanced profiles.
 5. Start one job per selected database. Each has its own progress, cancellation, result and
    certificate. Catalogs expire after 15 minutes and the server revalidates selection and access.
 6. Track scanned rows/bytes and finished tables. Percentage and remaining time are estimates from
    catalog rows and observed elapsed time; completion is only declared after successful commit and
    a complete report. The latest fifty jobs per selected database are shown.
-7. Review per-table outcomes and download the JSON report. Only a fully classified, complete, clean
+7. Review per-table outcomes and download the JSON report. Only a fully classified, complete, encryption-clean
    snapshot is eligible for an Elastio certificate. An eligible report without a configured signing
    key says that issuance has not happened; it never creates a browser-issued certificate.
 
@@ -53,12 +56,12 @@ Defaults and enforced bounds:
 | Control | Default | Bound |
 | --- | --- | --- |
 | Concurrent SQL scans | 1 per database | Database advisory lock and one worker |
-| Rows per FETCH | 64 | 16–64 |
-| Pacing pause | 500 ms | 100–5,000 ms; slow batches add a longer pause |
+| Rows per FETCH | 64 | 16–256 on protocol version 2 |
+| Pacing pause | 500 ms | 0–5,000 ms; slow batches add a longer pause except at zero |
 | Query timeout | 5 sec | Every scan statement |
 | Lock timeout | 250 ms | Every scan statement |
 | Parallel query workers | 0 | Disabled for scans |
-| Snapshot/job lifetime | 15 min | 30–900 sec configurable through API |
+| Snapshot/job lifetime | 15 min | 30–3,600 sec configurable through API on version 2 |
 | Column count | 64 | Wider tables fail with an explicit result |
 | Value text size | 8 KiB | Larger values excluded, report becomes inconclusive |
 | ED chunk size | ≤128 KiB | Bounded before calling the existing analyzer |
@@ -70,7 +73,7 @@ Scopes whose pacing estimate approaches the deadline should be narrowed or use f
 An interrupted, timed-out, row-security-protected or partially classifiable scope is not clean.
 Row-level security is refused rather than silently certifying only the rows visible to the login.
 
-A worker reports progress no more often than every five seconds. Lost running workers expire after
+A worker reports its latest progress every three seconds, including while ED is processing a batch. Lost running workers expire after
  two minutes without updates and become failed, never clean or automatically rescanned under a new
 snapshot. Cancellation is cooperative: the next progress acknowledgement cancels the SQL/ED context
 and rolls back. Query, ED and overall deadlines bound a blocked acknowledgement. Queued work is
@@ -106,8 +109,35 @@ The downloadable JSON contains a base64 `payload` holding the exact signed JSON 
 base64 `signature`. Decode both, verify Ed25519 against the issuer's independently trusted public
 key, and compare SHA-256 of the decoded `canonical_report` bytes to the report hash. The payload is encoded as a string so PostgreSQL JSONB cannot
 reorder the signed bytes. A public key carried in the file alone does not establish issuer trust.
-Database observation times and agent scan start/end times come from their respective clocks.
+Successful scan start, snapshot and completion times use the database clock so host clock skew does not invert the observation interval.
 
-The statement certifies that ED found no encryption in the analyzed data of that scope at the
-recorded snapshot. It does not certify malware, future database state, unselected tables, hidden
-rows, omitted values or data ED could not classify. Encryption can begin immediately afterwards.
+The statement records an agent-reported clean encryption scan of the chosen scope
+at the recorded snapshot. Elastio signs the report but does not independently verify the
+customer-side agent evidence. It does not certify malware, future database state, unselected
+tables, hidden rows, omitted values or data ED could not classify. Encryption can begin
+immediately afterwards.
+
+
+## Separate corruption scans
+
+Encryption continues to use the existing bounded content analyzer. Corruption uses the native
+ED sidecar's `AnalyzeFile` API with corruption detection enabled and preserves each value's format boundaries. Text values
+remain text; PostgreSQL bytea values are decoded from hex into their original bytes. Values are
+never concatenated or sampled for integrity checks. Confirmed damaged content is Corrupted. All other classifications are inconclusive for corruption;
+AnalyzeFile does not return an independent corruption all-clear verdict, so corruption scans never
+receive clean certificates. A damaged-gzip capability probe withholds corruption scans when a
+legacy Python sidecar ignores the corruption flag.
+
+Intensity profiles (least to most aggressive) are 16 rows/2,000 ms, 64/500, 128/200,
+256/50 and 256/0. Ultra-aggressive removes deliberate pacing but retains query, lock,
+connection and value-size bounds. It can substantially increase database load.
+
+The lab tool's `corrupt` case seeds an intact gzip bytea value and truncates its integrity trailer
+for the positive case. Its negative control retains the intact bytes. Native detector tests and
+real PostgreSQL/agent/service tests cover both results and refusal to certify unsupported data.
+
+Replication monitoring also detects corruption with the same native AnalyzeFile
+API, independently of encryption and bulk overwrite thresholds. On-demand scans
+check selected stored values; replicated monitoring checks a bounded sample of
+new inserts and updates. Both report confirmed corruption separately from
+ciphertext. A sampled replicated finding never earns a clean certificate.

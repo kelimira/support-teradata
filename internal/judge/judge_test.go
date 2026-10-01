@@ -56,6 +56,13 @@ var cases = []struct {
 		shape: func(sc corpus.Entry, w *judge.Window) { w.Config.RewriteLimits = ceilings(sc, 100) },
 	},
 	{
+		name: "corruption-finding", scenario: "mal-14-in-place-overwrite",
+		detector: rules.DetectorCorruption, verdict: rules.VerdictFinding,
+		shape: func(_ corpus.Entry, w *judge.Window) {
+			w.Config.Corrupted = []rules.CorruptedColumn{{Relation: "public.accounts", Column: "document", Values: 2, Sampled: true}}
+		},
+	},
+	{
 		name: "bulk-copy-finding", scenario: "mal-05-ransom-note",
 		detector: rules.DetectorBulkCopy, verdict: rules.VerdictFinding,
 		shape: func(sc corpus.Entry, w *judge.Window) { w.Config.CopyLimits = ceilingsForTouched(w, 0) },

@@ -18,6 +18,7 @@ package agent
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
 	"github.com/elastio/database-monitoring-agent/internal/retention"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/scanfixture"
 	"github.com/elastio/database-monitoring-agent/internal/sizes"
 	"github.com/elastio/database-monitoring-agent/internal/sizing"
 	"github.com/elastio/database-monitoring-agent/internal/source"
@@ -59,7 +61,10 @@ type Intervals struct {
 
 // DefaultIntervals: Keepalive is PostgreSQL's default wal_sender_timeout. A
 // server that has not dropped the connection has sent something within that
-// long, so silence past it means the stream is connected in name only.
+// long, so silence past it means the stream is connected in name only. That
+// holds because the connection asks for a reply on every periodic status
+// update: a walsender pings only a client that has gone quiet, and since #9
+// this one never does (replication.Conn.keepStatus).
 func DefaultIntervals() Intervals {
 	return Intervals{Tick: 5 * time.Second, Observe: time.Minute, Keepalive: time.Minute}
 }
@@ -105,8 +110,10 @@ type Config struct {
 	ContentAnalysis *ContentAnalysis
 
 	// OnDemandED authorizes an independent, paced SQL reader in this deployment.
-	OnDemandED bool
-	ScanOnly   bool
+	OnDemandED    bool
+	ScanOnly      bool
+	ParentAgentID string
+	ScanGate      chan struct{}
 
 	// Seams for tests. Nil means the real thing.
 	Dialer Dialer
@@ -171,6 +178,9 @@ func (r Resources) Budget() int64 {
 // does not speak, a database name another server already owns, a ledger that
 // cannot be opened.
 func Run(ctx context.Context, cfg Config) error {
+	if cfg.ScanGate == nil {
+		cfg.ScanGate = make(chan struct{}, 1)
+	}
 	if cfg.Log == nil {
 		cfg.Log = log.New(os.Stderr, "", log.LstdFlags)
 	}
@@ -280,10 +290,13 @@ type runtime struct {
 	// is off. lastVerdict is the answer for the window last asked about, so a
 	// window the server did not accept is judged the same way when retried:
 	// its sample was taken out of the collector the first time.
-	collector   *content.Collector
-	analyzer    content.Analyzer
-	lastThrough uint64
-	lastVerdict []rules.EncryptedColumn
+	collector     *content.Collector
+	integrity     *content.IntegrityCollector
+	lastCorrupted []rules.CorruptedColumn
+	edScanVersion int
+	analyzer      content.Analyzer
+	lastThrough   uint64
+	lastVerdict   []rules.EncryptedColumn
 }
 
 func (r *runtime) run(parent context.Context, secret []byte) error {
@@ -335,6 +348,7 @@ func (r *runtime) run(parent context.Context, secret []byte) error {
 	}
 	if r.collector != nil {
 		w.Content = r.analyse
+		w.Corruption = func() []rules.CorruptedColumn { return r.lastCorrupted }
 	}
 
 	var jobs sync.WaitGroup
@@ -344,6 +358,7 @@ func (r *runtime) run(parent context.Context, secret []byte) error {
 		func(c context.Context) { r.heartbeat(c, fatal) },
 		func(c context.Context) { r.observe(c, fatal) },
 		r.edScans,
+		r.serverDatabases,
 	} {
 		jobs.Add(1)
 		go func() {
@@ -405,7 +420,13 @@ func (r *runtime) registerOnce(ctx context.Context) (protocol.Registered, error)
 	// The lineage joins the timeline to it with a hyphen, not a colon:
 	// evidence identity joins its parts with colons and refuses one inside.
 	r.sourceID = id.SystemIdentifier
-	r.lineage = id.SystemIdentifier + "-" + id.Lineage
+	if r.cfg.ParentAgentID != "" {
+		// PostgreSQL's system identifier belongs to the whole cluster. Bind
+		// managed source identities to a database so findings cannot collide.
+		sum := sha256.Sum256([]byte(id.Database))
+		r.sourceID += "-" + hex.EncodeToString(sum[:16])
+	}
+	r.lineage = r.sourceID + "-" + id.Lineage
 	r.name = r.cfg.AgentName
 	if r.name == "" {
 		if id.Host != "" {
@@ -414,7 +435,7 @@ func (r *runtime) registerOnce(ctx context.Context) (protocol.Registered, error)
 			r.name = hostOf(r.cfg.DatabaseURL)
 		}
 	}
-	return r.client.Register(ctx, protocol.Registration{
+	return r.client.Register(ctx, protocol.Registration{ParentAgentID: r.cfg.ParentAgentID,
 		Name: r.name, AgentVersion: r.cfg.AgentVersion,
 		Host: id.Host, Port: id.Port, Database: id.Database, User: id.User,
 		Slot: r.cfg.Slot, Publication: r.cfg.Publication,
@@ -504,14 +525,15 @@ func (r *runtime) supervise(ctx context.Context, m *minimize.Minimizer) error {
 				transform = func(c evidence.Change) evidence.Change {
 					if r.contentOn.Load() {
 						col.Observe(content.Rewrite(c))
+						r.integrity.Observe(c)
 					}
 					return m.Change(c)
 				}
 			}
 			t.TransformChanges(transform)
-			return &minimizing{Replication: clamp, minimizer: m, atSource: true, collector: r.collector, on: &r.contentOn}, nil
+			return &minimizing{Replication: clamp, minimizer: m, atSource: true, collector: r.collector, integrity: r.integrity, on: &r.contentOn}, nil
 		}
-		return &minimizing{Replication: clamp, minimizer: m, collector: r.collector, on: &r.contentOn}, nil
+		return &minimizing{Replication: clamp, minimizer: m, collector: r.collector, integrity: r.integrity, on: &r.contentOn}, nil
 	}, noting{Ledger: r.led, rt: r}, supervisor.Options{
 		Observe: func(e supervisor.Event) {
 			r.setLive(nil)
@@ -628,8 +650,10 @@ func (r *runtime) applySettings(s *protocol.AgentSettings) {
 		// turned back on before their window closes.
 		if next.ContentAnalysis {
 			r.collector.Resume()
+			r.integrity.Resume()
 		} else {
 			r.collector.Pause()
+			r.integrity.Pause()
 		}
 	}
 
@@ -676,7 +700,7 @@ func (r *runtime) heartbeatBody() protocol.Heartbeat {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	now := time.Now().UTC()
-	h := protocol.Heartbeat{At: now, EDScans: r.cfg.OnDemandED && r.cfg.ContentAnalysis != nil}
+	h := protocol.Heartbeat{EDScanVersion: r.edScanVersion, At: now, EDScans: r.cfg.OnDemandED && r.cfg.ContentAnalysis != nil}
 	h.Status, h.Detail = r.status()
 
 	r.mu.Lock()
@@ -903,9 +927,22 @@ func (r *runtime) quiet() (time.Duration, bool) {
 		return 0, false // connected in name only
 	}
 	if lastData.IsZero() {
-		// Nothing has arrived on this connection: quiet since it was opened,
-		// which lastHeard bounds from below only loosely, so claim nothing yet.
-		return 0, true
+		// Nothing has arrived on this connection. Until the stream has read
+		// what was written before it opened, that is a backlog, not quiet,
+		// and claiming quiet would close a window a late transaction belongs
+		// in. From then on it is quiet, and counted from then: less than the
+		// truth, since the open window's last commit predates the connection,
+		// so a window closes late and never early.
+		//
+		// Claiming nothing for ever was the bug. An agent restarted with a
+		// window open on a quiet database never closed it, so the server
+		// never accepted it, settled never held, the slot never advanced,
+		// and the server invalidated it (orders-uat, 2026-10-01).
+		caught := live.CaughtUp()
+		if caught.IsZero() {
+			return 0, true
+		}
+		return now.Sub(caught), true
 	}
 	return now.Sub(lastData), true
 }
@@ -1030,6 +1067,7 @@ type minimizing struct {
 	minimizer *minimize.Minimizer
 	atSource  bool
 	collector *content.Collector
+	integrity *content.IntegrityCollector
 	// on says whether content analysis is in force now; an admin can turn
 	// it off while the stream runs. Nil means on whenever collector is set.
 	on *atomic.Bool
@@ -1059,15 +1097,24 @@ func (m *minimizing) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <
 			// A stream that ends mid-transaction leaves values no commit
 			// will claim; they must not be filed under the next one.
 			defer m.collector.Discard()
+			if m.integrity != nil {
+				defer m.integrity.Discard()
+			}
 		}
 		for e := range in {
 			if m.collector != nil {
 				if !m.atSource && (m.on == nil || m.on.Load()) {
 					for _, c := range e.Changes {
 						m.collector.Observe(content.Rewrite(c))
+						if m.integrity != nil {
+							m.integrity.Observe(c)
+						}
 					}
 				}
 				m.collector.Commit(e.Commit.Ordinal)
+				if m.integrity != nil {
+					m.integrity.Commit(e.Commit.Ordinal)
+				}
 			}
 			if !m.atSource {
 				e = m.minimizer.Envelope(e)
@@ -1106,10 +1153,22 @@ func (r *runtime) contentAnalysis(ca *ContentAnalysis) error {
 		total = content.DefaultTotalBytes
 	}
 	r.collector = content.NewCollector(perColumn, total)
+	r.integrity = &content.IntegrityCollector{}
 	r.analyzer = content.Analyzer{
 		Detector: det, Dir: ca.ScratchDir,
 		MinBytes: content.DefaultMinBytes, MaxBytes: content.DefaultMaxBytes,
 		Timeout: content.DefaultTimeout,
+	}
+	r.edScanVersion = 1
+	if ca.Detector == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		verdict, err := r.analyzer.AnalyzeCorruptionValue(ctx, `\x`+hex.EncodeToString(scanfixture.CorruptedGzip()), true)
+		cancel()
+		if err == nil && verdict == "detected" {
+			r.edScanVersion = 2
+		} else {
+			r.log.Printf("native corruption detection is unavailable; encryption scans remain available")
+		}
 	}
 	r.log.Printf("content analysis is on: rewritten values are sampled in memory (at most %d bytes) and the encryption detector at %s is asked about them when a window closes; they are never stored", total, ca.Addr)
 	return nil
@@ -1125,13 +1184,20 @@ func (r *runtime) analyse(ctx context.Context, closing []evidence.Envelope, thro
 		// would judge it, including a window retried after the server
 		// refused it while content analysis was still on. Its old verdict is
 		// not reused, and the collector, paused, holds nothing to ask about.
-		r.lastThrough, r.lastVerdict = 0, nil
+		r.lastThrough, r.lastVerdict, r.lastCorrupted = 0, nil, nil
 		return nil
 	}
 	if through.Ordinal == r.lastThrough && r.lastThrough != 0 {
 		return r.lastVerdict
 	}
 	values, thinned := r.collector.Take(through.Ordinal)
+	if r.integrity != nil {
+		var err error
+		r.lastCorrupted, err = r.analyzer.AnalyzeIntegrity(ctx, r.integrity.Take(through.Ordinal))
+		if err != nil {
+			r.log.Printf("replicated corruption analysis: %v", err)
+		}
+	}
 	var enc []rules.EncryptedColumn
 	if len(values) > 0 {
 		v, err := r.analyzer.Analyze(ctx, values, thinned, content.Rewritten(closing))

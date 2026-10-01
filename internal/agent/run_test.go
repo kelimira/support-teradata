@@ -44,6 +44,7 @@ type scriptedSource struct {
 	confirmed uint64
 	acked     []evidence.Position
 	lastData  time.Time
+	caughtUp  time.Time
 	closed    bool
 }
 
@@ -101,6 +102,12 @@ func (s *scriptedSource) Liveness() (time.Time, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return time.Now(), s.lastData
+}
+
+func (s *scriptedSource) CaughtUp() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.caughtUp
 }
 
 func (s *scriptedSource) Confirmed() uint64 {
@@ -164,6 +171,9 @@ type fakeDialer struct {
 	sizes map[string]int
 	// lost makes every monitor report the slot as lost.
 	lost atomic.Bool
+	// caughtUp makes every stream report, from the moment it opens, that it
+	// has read everything written before it did.
+	caughtUp bool
 
 	mu      sync.Mutex
 	sources []*scriptedSource
@@ -177,6 +187,9 @@ func (d *fakeDialer) Replicate(_ context.Context, sourceID, _ string, _ uint64, 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	s := newScripted(sourceID)
+	if d.caughtUp {
+		s.caughtUp = time.Now()
+	}
 	d.sources = append(d.sources, s)
 	return s, nil
 }
@@ -263,6 +276,23 @@ type rig struct {
 	dialer *fakeDialer
 	done   chan error
 	stop   context.CancelFunc
+	halted bool
+}
+
+// halt stops the agent and waits for it, so a second one can open the same
+// ledger: a task replaced, as Fargate replaces one.
+func (r *rig) halt(t *testing.T) {
+	t.Helper()
+	r.stop()
+	select {
+	case err := <-r.done:
+		if err != nil {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after cancellation")
+	}
+	r.halted = true
 }
 
 func start(t *testing.T, server *fakeServer, dialer *fakeDialer, adjust func(*agent.Config)) *rig {
@@ -288,6 +318,9 @@ func start(t *testing.T, server *fakeServer, dialer *fakeDialer, adjust func(*ag
 	go func() { r.done <- agent.Run(ctx, cfg) }()
 	t.Cleanup(func() {
 		cancel()
+		if r.halted {
+			return
+		}
 		select {
 		case err := <-r.done:
 			if err != nil {

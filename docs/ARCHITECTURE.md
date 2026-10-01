@@ -318,8 +318,12 @@ pipeline's acknowledgement is clamped to that floor, and the floor rises when
 follows the server's keepalives, but only while nothing is in flight AND the
 ledger holds nothing past the floor. The connection tells the server it is
 alive every 10 s or less, whether or not anything is reading, so a backlog
-that takes longer than `wal_sender_timeout` to drain is not cut off
-(`docs/design/evidence.md`). A token the server refuses stops
+that takes longer than `wal_sender_timeout` to drain is not cut off. Each of
+those updates asks for a reply, so a caught-up stream on a quiet database
+still hears the server (`docs/design/evidence.md`). After a restart, a window
+carried over in the ledger closes on quiet time counted from when the new
+stream caught up to the server's log (`Conn.CaughtUp`). It does not wait for
+a transaction a quiet database may never send (`docs/design/agent.md`). A token the server refuses stops
 reporting and never the stream: the ledger keeps filling, bounded by the
 window budget, and the backlog is judged when the token works again.
 

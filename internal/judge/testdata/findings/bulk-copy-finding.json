@@ -1,6 +1,6 @@
 {
-  "finding_id": "d71b173e28365302",
-  "ruleset_version": "8",
+  "finding_id": "0088f019656aa673",
+  "ruleset_version": "9",
   "feature_version": "4",
   "detector": "quell.bulk_copy",
   "source_id": "db-prod-01",

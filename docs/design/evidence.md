@@ -200,6 +200,21 @@ the error. Every status write has a deadline of one interval. A write holds the
 lock `Close` needs, so a write stalled on a dead connection must not hold it
 for as long as the kernel keeps the socket.
 
+**The periodic update asks for a reply.** A walsender pings only a client that
+has gone quiet, and with the timer this client never does. Once an idle slot
+has confirmed everything it was sent, the server then speaks only when its log
+moves: every few minutes on RDS. So a healthy stream went unheard for minutes,
+and "last heard" — the one mark that separates a quiet database from a dead
+stream, below — went stale. orders-uat read `degraded: nothing heard from the
+server` for most of every idle stretch on 2026-10-01. The periodic update now
+sets the reply-requested flag. The server answers with a keepalive that asks
+nothing back, so nothing loops. `Confirm` and keepalive replies still do not
+ask. The live test pins the case at the default 60 s `wal_sender_timeout`: the
+server must be heard twice while its log stands still. A short timeout cannot
+test it, because the interval is a third of the timeout, sent up to half again
+late, which lands on the server's own ping; at 3 s the test passed with the
+flag removed.
+
 The reproduction runs against a real PostgreSQL. It sets `wal_sender_timeout`
 to 2 s on its own connection, stalls the consumer for 6 s, then requires a
 transaction written *after* the stall. A transaction written before it proves
@@ -278,6 +293,16 @@ other stands still:
 
 `Conn.Liveness` reports both marks. The distinction is the whole feature; the
 rest is arithmetic a caller can do.
+
+**A third mark, for a connection that has carried no data yet.** "No data
+since the connection opened" means two different things. Before the stream has
+read what was written before it opened, it is a backlog. After, it is a quiet
+database. `Conn.CaughtUp` is when a keepalive first reported the stream past
+the end of the server's log as `IDENTIFY_SYSTEM` gave it, read before
+`START_REPLICATION`. A keepalive's position is one the walsender has decoded
+through, and it sends every transaction below a position before it reports
+it. A server that will not say where its log ended leaves `CaughtUp` zero, and
+the connection claims nothing — the behaviour from before it existed.
 
 **What is deliberately not decided here.** What counts as degraded is a policy
 question with a real cost in both directions — too tight and an idle overnight

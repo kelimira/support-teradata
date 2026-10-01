@@ -118,7 +118,8 @@ type Windower struct {
 	// because it failed, no finding is withheld. Through is the window's last
 	// commit, so the values it holds for later windows stay where they are.
 	// Nil means no content analysis, which is the default.
-	Content func(ctx context.Context, closing []evidence.Envelope, through evidence.Position) []rules.EncryptedColumn
+	Content    func(ctx context.Context, closing []evidence.Envelope, through evidence.Position) []rules.EncryptedColumn
+	Corruption func() []rules.CorruptedColumn
 
 	// HistoryPath, when set, is where the log of what judged windows removed
 	// is kept across restarts; see carriedBefore. Empty keeps it in memory,
@@ -281,6 +282,9 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 	for _, m := range w.open[:n] {
 		bytes += m.Size
 	}
+	if w.Corruption != nil {
+		cfg.Corrupted = w.Corruption()
+	}
 	judged := judge.Window{
 		SourceID: w.SourceID, Envelopes: closing,
 		SizesBefore: w.before.Rows, SizesAfter: after.Rows,
@@ -312,6 +316,8 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 		w.Accepted(to)
 	}
 
+	// Content verdicts belong to this window and must not contaminate review of older windows.
+	cfg.Encrypted, cfg.Corrupted = nil, nil
 	if err = w.review(ctx, cfg, to, lastAt); err != nil {
 		return err
 	}

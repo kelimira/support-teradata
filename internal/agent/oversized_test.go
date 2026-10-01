@@ -83,6 +83,8 @@ type pgSource struct {
 	w *wire
 }
 
+func (s *pgSource) CaughtUp() time.Time { return time.Time{} }
+
 func (s *pgSource) Liveness() (time.Time, time.Time) {
 	s.w.mu.Lock()
 	defer s.w.mu.Unlock()

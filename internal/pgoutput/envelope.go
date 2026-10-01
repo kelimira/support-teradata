@@ -280,6 +280,12 @@ func (s *Stream) describe(oid uint32, op evidence.Operation, old, new *Tuple, se
 		// different fact.
 		KeyIsWholeRow: rel.ReplicaIdentity == replicaIdentityFull,
 	}
+	c.BinaryColumns = map[string]bool{}
+	for _, col := range rel.Columns {
+		if col.TypeOID == 17 {
+			c.BinaryColumns[col.Name] = true
+		}
+	}
 
 	if old != nil {
 		values, warnings := columns(rel, *old)

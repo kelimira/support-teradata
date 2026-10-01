@@ -74,6 +74,9 @@ func Findings(w Window) []rules.Finding {
 			out = append(out, f)
 		}
 	}
+	if c, ok := rules.EvaluateCorruption(w.Config.Corrupted); ok {
+		out = append(out, c.WithIdentity(w.SourceID))
+	}
 	if o, ok := rules.EvaluateOversized(w.Envelopes); ok {
 		out = append(out, o.WithIdentity(w.SourceID))
 	}

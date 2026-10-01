@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
@@ -48,7 +49,7 @@ func runScanOnly(ctx context.Context, cfg Config) error {
 	if client == nil {
 		client = NewClient(cfg.ServerURL, cfg.APIKey, cfg.AgentVersion)
 	}
-	_, err = client.Register(ctx, protocol.Registration{Name: name, Host: dial.plain.Host, Port: int(dial.plain.Port), Database: database, User: dial.plain.User, ServerVersion: version, AgentVersion: cfg.AgentVersion, SystemIdentifier: "ed-only-" + hex.EncodeToString(hash[:]), Lineage: "ed-only", ScanOnly: true})
+	_, err = client.Register(ctx, protocol.Registration{ParentAgentID: cfg.ParentAgentID, Name: name, Host: dial.plain.Host, Port: int(dial.plain.Port), Database: database, User: dial.plain.User, ServerVersion: version, AgentVersion: cfg.AgentVersion, SystemIdentifier: "ed-only-" + hex.EncodeToString(hash[:]), Lineage: "ed-only", ScanOnly: true})
 	if err != nil {
 		return err
 	}
@@ -57,12 +58,19 @@ func runScanOnly(ctx context.Context, cfg Config) error {
 		return err
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); r.edScans(ctx) }()
+	go func() {
+		defer close(done)
+		var jobs sync.WaitGroup
+		jobs.Add(2)
+		go func() { defer jobs.Done(); r.edScans(ctx) }()
+		go func() { defer jobs.Done(); r.serverDatabases(ctx) }()
+		jobs.Wait()
+	}()
 	defer func() { <-done }()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
-		_, err = client.Heartbeat(ctx, protocol.Heartbeat{At: time.Now().UTC(), Status: protocol.StatusConnecting, Detail: "On-demand ED ready; replication monitoring is off", EDScans: true})
+		_, err = client.Heartbeat(ctx, protocol.Heartbeat{EDScanVersion: r.edScanVersion, At: time.Now().UTC(), Status: protocol.StatusConnecting, Detail: "On-demand ED ready; replication monitoring is off", EDScans: true})
 		if err != nil && ctx.Err() == nil {
 			cfg.Log.Printf("scan-only heartbeat: %v", err)
 		}

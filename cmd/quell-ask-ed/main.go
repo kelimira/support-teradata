@@ -69,12 +69,32 @@ func run(args []string, stdout, stderr io.Writer) int {
 	floor := fs.Int("min-bytes", 2048,
 		"the smallest file ED is asked to judge (its cs_threshold). ED's own default is 8 KB; 2 KB is the measured floor at which encrypted and ordinary content still separate, and quell-classify sends nothing smaller")
 	timeout := fs.Duration("timeout", 60*time.Second, "how long ED may take over one file")
+	health := fs.Bool("health", false, "check the detector's worker health without reading a manifest")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: quell-ask-ed [flags] manifest.json > verdicts.json")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *health {
+		if fs.NArg() != 0 {
+			fs.Usage()
+			return 2
+		}
+		client, err := ed.New(*addr)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		defer client.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+		defer cancel()
+		if err = client.HealthCheck(ctx); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
 	}
 	if fs.NArg() != 1 {
 		fs.Usage()

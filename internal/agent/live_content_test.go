@@ -2,6 +2,7 @@ package agent_test
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -17,6 +18,7 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/agent"
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"github.com/elastio/database-monitoring-agent/internal/scanfixture"
 	"github.com/elastio/database-monitoring-agent/internal/window"
 )
 
@@ -58,6 +60,7 @@ func TestLiveEncryptionInPlaceIsRaisedByTheDetector(t *testing.T) {
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	vault, notes := "quell_vault_"+suffix, "quell_notes_"+suffix
+	docs := "quell_docs_" + suffix
 	pub, slot := "quell_ca_pub_"+suffix, "quell_ca_slot_"+suffix
 	exec := func(sql string) {
 		t.Helper()
@@ -67,7 +70,9 @@ func TestLiveEncryptionInPlaceIsRaisedByTheDetector(t *testing.T) {
 	}
 	exec(fmt.Sprintf("CREATE TABLE %s (id int primary key, payload bytea)", vault))
 	exec(fmt.Sprintf("CREATE TABLE %s (id int primary key, body text)", notes))
-	exec(fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE %s, %s", pub, vault, notes))
+	exec(fmt.Sprintf("CREATE TABLE %s (id int primary key, payload bytea)", docs))
+	exec(fmt.Sprintf("INSERT INTO %s VALUES (1, decode('%s', 'hex')), (2, decode('%s', 'hex'))", docs, hex.EncodeToString(scanfixture.Gzip()), hex.EncodeToString(scanfixture.Gzip())))
+	exec(fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE %s, %s, %s", pub, vault, notes, docs))
 	exec(fmt.Sprintf("INSERT INTO %s SELECT g, convert_to('invoice ' || g || ' for Acme, net thirty', 'UTF8') FROM generate_series(1, 1000) g", vault))
 	exec(fmt.Sprintf("INSERT INTO %s SELECT g, 'note ' || g FROM generate_series(1, 1000) g", notes))
 	exec(fmt.Sprintf("ANALYZE %s", vault))
@@ -87,7 +92,7 @@ func TestLiveEncryptionInPlaceIsRaisedByTheDetector(t *testing.T) {
 			t.Errorf("could not drop replication slot %s, which now pins WAL indefinitely: %v", slot, err)
 		}
 		_ = admin.Exec(c, fmt.Sprintf("DROP PUBLICATION IF EXISTS %s", pub)).Close()
-		_ = admin.Exec(c, fmt.Sprintf("DROP TABLE IF EXISTS %s, %s", vault, notes)).Close()
+		_ = admin.Exec(c, fmt.Sprintf("DROP TABLE IF EXISTS %s, %s, %s", vault, notes, docs)).Close()
 	})
 
 	server := newFakeServer()
@@ -133,7 +138,10 @@ func TestLiveEncryptionInPlaceIsRaisedByTheDetector(t *testing.T) {
 	exec(fmt.Sprintf(`BEGIN;
 UPDATE %s SET payload = sha256(convert_to('k' || id, 'UTF8')) || sha256(convert_to('j' || id, 'UTF8'));
 UPDATE %s SET body = 'revised note ' || id || ' for the quarterly review, see attached';
-COMMIT`, vault, notes))
+UPDATE %s SET payload = decode('%s', 'hex') WHERE id = 1;
+INSERT INTO %s VALUES (3, decode('%s', 'hex'));
+INSERT INTO %s VALUES (4, decode('%s', 'hex'));
+COMMIT`, vault, notes, docs, hex.EncodeToString(scanfixture.CorruptedGzip()), docs, hex.EncodeToString(scanfixture.Gzip()), docs, hex.EncodeToString(scanfixture.CorruptedGzip())))
 
 	windows := waitFor(t, "a judged window", func() []protocol.JudgedWindow { return server.snapshot().windows }, func(w []protocol.JudgedWindow) bool { return len(w) >= 1 })
 	var f *rules.Finding
@@ -155,6 +163,15 @@ COMMIT`, vault, notes))
 	if !strings.HasPrefix(f.Explanation, "encrypted values were found among those now held by "+want+".payload") &&
 		!strings.HasPrefix(f.Explanation, "the values now held by "+want+".payload are encrypted") {
 		t.Errorf("explanation: %s", f.Explanation)
+	}
+	var corrupted *rules.Finding
+	for i := range windows[0].Findings {
+		if windows[0].Findings[i].Detector == rules.DetectorCorruption {
+			corrupted = &windows[0].Findings[i]
+		}
+	}
+	if corrupted == nil || len(corrupted.Corrupted) != 1 || corrupted.Corrupted[0].Relation != "public."+docs || corrupted.Corrupted[0].Values != 2 {
+		t.Fatalf("corruption must include damaged insert and update, excluding intact inserts: %+v", corrupted)
 	}
 	left, _ := os.ReadDir(scratch)
 	if len(left) != 0 {

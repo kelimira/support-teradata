@@ -39,6 +39,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -49,6 +50,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/elastio/database-monitoring-agent/internal/scanfixture"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -93,6 +95,7 @@ type Attack struct {
 }
 
 var kinds = map[string]string{
+	"corrupt":   "corrupted gzip values detected by an on-demand corruption scan; preserves the clean seeded values as a negative control",
 	"encrypt":   "a HIGH bulk_overwrite finding with a content-analysis check naming the encrypted columns (needs the agent's content analysis on; without it, undecidable and not listed by default)",
 	"overwrite": "no finding in the default list: a readable rewrite with no declared limit is undecidable -- the migration that looks like the attack",
 	"delete":    "a HIGH bulk_deletion finding when -percent is at least 60 (the share of the table destroyed)",
@@ -126,7 +129,7 @@ func run(args []string, stdout, stderr io.Writer, now func() time.Time, wait fun
 		fmt.Fprintln(stderr, "usage: quell-attack [flags]")
 		fs.PrintDefaults()
 		fmt.Fprintln(stderr, "\nkinds:")
-		for _, k := range []string{"encrypt", "overwrite", "delete", "truncate"} {
+		for _, k := range kindNames() {
 			fmt.Fprintf(stderr, "  %-10s %s\n", k, kinds[k])
 		}
 	}
@@ -204,6 +207,10 @@ func run(args []string, stdout, stderr io.Writer, now func() time.Time, wait fun
 		return fail("attack: %v", err)
 	}
 	say("committed. Expect %s", kinds[a.Kind])
+	if a.Kind == "corrupt" {
+		say("Select public.%s in Database Scans and run a corruption scan; expected result: Corrupted", a.Table)
+		return 0
+	}
 	say("it is judged once the database has been quiet for a minute, then posted: look for public.%s in a minute or two", a.Table)
 	return 0
 }
@@ -225,6 +232,13 @@ func validate(kind string, rows, percent int) error {
 // analyses it so PostgreSQL's size estimate -- what the agent samples -- is
 // the real one.
 func (a Attack) Seed() []string {
+	if a.Kind == "corrupt" {
+		return []string{
+			fmt.Sprintf("CREATE TABLE %s (id bigint PRIMARY KEY, payload bytea NOT NULL)", qualified(a.Table)),
+			fmt.Sprintf("INSERT INTO %s SELECT g,decode('%s','hex') FROM generate_series(1,%d) g", qualified(a.Table), hex.EncodeToString(scanfixture.Gzip()), a.Rows),
+			"ANALYZE " + qualified(a.Table),
+		}
+	}
 	return []string{
 		fmt.Sprintf("CREATE TABLE %s (id bigint PRIMARY KEY, name text NOT NULL, contract text NOT NULL)", qualified(a.Table)),
 		fmt.Sprintf(`INSERT INTO %s
@@ -248,6 +262,8 @@ func (a Attack) attacked() int {
 // SQL is the attack, one transaction.
 func (a Attack) SQL() string {
 	switch a.Kind {
+	case "corrupt":
+		return fmt.Sprintf("UPDATE %s SET payload=decode('%s','hex') WHERE id <= %d", qualified(a.Table), hex.EncodeToString(scanfixture.CorruptedGzip()), a.attacked())
 	case "encrypt":
 		// Ciphertext-shaped: SHA-256 output keyed by row and run, base64 the
 		// way a text column carries binary. No extension is needed, so it

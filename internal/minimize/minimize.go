@@ -79,6 +79,7 @@ func (m *Minimizer) Envelope(e evidence.Envelope) evidence.Envelope {
 // un-minimised: on a large INSERT that is every column of every row.
 func (m *Minimizer) Change(c evidence.Change) evidence.Change {
 	out := c
+	out.BinaryColumns = nil
 	out.Old = nil
 
 	// Under REPLICA IDENTITY FULL the "key" is the whole row, so every value in
