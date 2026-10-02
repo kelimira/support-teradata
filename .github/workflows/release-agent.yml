@@ -38,6 +38,27 @@ name: Release agent
 # Each account's Github-Actions-OIDC-Role must list this repository and ref in
 # its subjects, the ECR Public repository must exist in that account, and the
 # signing-key org variables must be visible to this repository.
+#
+# Every signed image, agent and detector, is then copied into Elastio's private
+# release ECR, which the appliance registry (registry.devops.elastio.us) serves
+# to updaters as a pull-through:
+#
+#   push to master    -> 648105227319.dkr.ecr.us-east-2.amazonaws.com/development/<image>
+#   tag agent-vX.Y.Z  -> 648105227319.dkr.ecr.us-east-2.amazonaws.com/production/<image>
+#
+# under the same tags as ECR Public. The copy is `docker buildx imagetools
+# create` from the signed public manifest list, so the digest is identical in
+# both registries (asserted, not assumed), and it is signed again with the same
+# KMS key, because a cosign signature lives beside the image in its own
+# repository and the registry path fetches the .sig tag from the private one.
+# Failing to publish the private copy fails the release: the registry is a
+# supported pull path, not best effort.
+#
+# Two AWS accounts are involved. The push goes to 648105227319 through
+# GitHub-OIDC-DbmonAgent-ECR-{Dev,Prod}-RW (by ref), and the signing key lives in the artifacts
+# account. Docker's login outlives the AWS session that produced it, so each
+# job logs in to the release ECR first, then mints the artifacts-account
+# credentials, so that cosign signs with credentials minted minutes earlier.
 
 on:
   push:
@@ -64,6 +85,18 @@ env:
     ${{ startsWith(github.ref, 'refs/tags/agent-v') &&
     vars.aws_elastio_prod_artifacts_signing_key_arn ||
     vars.aws_elastio_dev_artifacts_signing_key_arn }}
+  # The private release ECR behind the appliance registry. The channel prefix
+  # is the one the registry maps (production/, staging/, development/).
+  RELEASE_ECR_REGISTRY: 648105227319.dkr.ecr.us-east-2.amazonaws.com
+  RELEASE_ECR_REGION: us-east-2
+  # One role per channel, chosen by ref like AWS_ROLE_ARN: each can push only
+  # to its own prefix, so a master build cannot write production/.
+  RELEASE_ECR_ROLE_ARN: >-
+    ${{ startsWith(github.ref, 'refs/tags/agent-v') &&
+    'arn:aws:iam::648105227319:role/GitHub-OIDC-DbmonAgent-ECR-Prod-RW' ||
+    'arn:aws:iam::648105227319:role/GitHub-OIDC-DbmonAgent-ECR-Dev-RW' }}
+  RELEASE_ECR_CHANNEL: >-
+    ${{ startsWith(github.ref, 'refs/tags/agent-v') && 'production/' || 'development/' }}
 
 defaults:
   run:
@@ -98,11 +131,17 @@ jobs:
             version="${base_version}-dev.${GITHUB_RUN_NUMBER}"
             tags="${repo}:${version}"$'\n'"${repo}:master-${GITHUB_SHA::7}"$'\n'"${repo}:latest"
           fi
+          private_repo="${RELEASE_ECR_REGISTRY}/${RELEASE_ECR_CHANNEL}${IMAGE_NAME}"
+          private_tags="${tags//"${repo}:"/"${private_repo}:"}"
           {
             echo "repo=${repo}"
             echo "version=${version}"
             echo "tags<<EOF"
             echo "${tags}"
+            echo "EOF"
+            echo "private_repo=${private_repo}"
+            echo "private_tags<<EOF"
+            echo "${private_tags}"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -168,14 +207,60 @@ jobs:
             --annotations "original-image=${REPO}:${VERSION}" \
             "${REPO}@${DIGEST}"
 
+      # The private copy. Release-ECR credentials only log Docker in; the
+      # artifacts-account credentials are minted again after that, right
+      # before the copy is signed.
+      - name: Configure AWS credentials for the release ECR
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.RELEASE_ECR_ROLE_ARN }}
+          aws-region: ${{ env.RELEASE_ECR_REGION }}
+
+      - name: Log in to the release ECR
+        run: |
+          aws ecr get-login-password --region "$RELEASE_ECR_REGION" \
+            | docker login --username AWS --password-stdin "$RELEASE_ECR_REGISTRY"
+
+      - name: Configure AWS credentials for the artifacts account (private signature)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Copy to the release ECR and sign
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPO: ${{ steps.meta.outputs.repo }}
+          PRIVATE_REPO: ${{ steps.meta.outputs.private_repo }}
+          PRIVATE_TAGS: ${{ steps.meta.outputs.private_tags }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          tag_args=()
+          while read -r tag; do tag_args+=(-t "$tag"); done <<<"$PRIVATE_TAGS"
+          docker buildx imagetools create "${tag_args[@]}" "${REPO}@${DIGEST}"
+          copied=$(docker buildx imagetools inspect "${PRIVATE_REPO}:${VERSION}" --format '{{json .Manifest}}' | jq -er .digest)
+          if [[ "$copied" != "$DIGEST" ]]; then
+            echo "::error::release ECR copy has digest ${copied}, ECR Public has ${DIGEST}; the two must be identical"
+            exit 1
+          fi
+          cosign sign --yes --recursive \
+            --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" \
+            --annotations "git-hash=${GITHUB_SHA}" \
+            --annotations "git-date=$(git show -s --format=%cI HEAD)" \
+            --annotations "original-image=${REPO}:${VERSION}" \
+            "${PRIVATE_REPO}@${DIGEST}"
+          cosign verify --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" "${PRIVATE_REPO}@${DIGEST}" >/dev/null
+
       - name: Summary
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
+          PRIVATE_TAGS: ${{ steps.meta.outputs.private_tags }}
         run: |
           {
             echo "**${IMAGE_NAME}** (signed, \`${DIGEST}\`)"
             while read -r tag; do echo "- \`${tag}\`"; done <<<"$TAGS"
+            while read -r tag; do echo "- \`${tag}\`"; done <<<"$PRIVATE_TAGS"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish release notes and register the signed version
@@ -252,6 +337,8 @@ jobs:
       key: ${{ steps.pin.outputs.key }}
       repo: ${{ steps.pin.outputs.repo }}
       tags: ${{ steps.pin.outputs.tags }}
+      private_repo: ${{ steps.pin.outputs.private_repo }}
+      private_tags: ${{ steps.pin.outputs.private_tags }}
       state: ${{ steps.state.outputs.state }}
       digest: ${{ steps.state.outputs.digest }}
     steps:
@@ -271,12 +358,18 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/agent-v* ]]; then
             tags+=$'\n'"${repo}:${GITHUB_REF_NAME#agent-v}"
           fi
+          private_repo="${RELEASE_ECR_REGISTRY}/${RELEASE_ECR_CHANNEL}${ED_IMAGE_NAME}"
+          private_tags="${tags//"${repo}:"/"${private_repo}:"}"
           {
             echo "commit=${commit}"
             echo "key=${key}"
             echo "repo=${repo}"
             echo "tags<<EOF"
             echo "${tags}"
+            echo "EOF"
+            echo "private_repo=${private_repo}"
+            echo "private_tags<<EOF"
+            echo "${private_tags}"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -311,6 +404,10 @@ jobs:
       # redundant signature, never an unsigned release. A release tag always
       # builds, because it pushes to the production registry and adds the
       # agent's version tag.
+      #
+      # `skip` covers ECR Public only. ed-publish still runs on it and makes
+      # sure the release ECR holds the same digest, signed; otherwise a pin
+      # that never moves would never reach the private copy.
       - uses: sigstore/cosign-installer@v3
         with:
           cosign-release: v2.4.1
@@ -327,7 +424,7 @@ jobs:
             && digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest}}' 2>/dev/null | jq -er .digest); then
             if cosign verify --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" "${REPO}@${digest}" >/dev/null; then
               state=skip
-              echo "**${ED_IMAGE_NAME}** \`${IMAGE}\` already published and signed; nothing built" >> "$GITHUB_STEP_SUMMARY"
+              echo "**${ED_IMAGE_NAME}** \`${IMAGE}\` already published and signed on ECR Public; nothing built" >> "$GITHUB_STEP_SUMMARY"
             else
               state=sign
               echo "::warning::${IMAGE} (${digest}) is published but not signed by the current key; signing it without rebuilding"
@@ -436,11 +533,12 @@ jobs:
     name: Encryption detector / publish and sign
     needs: [ed-plan, ed-build]
     timeout-minutes: 15
-    # Runs after a build, and also when the plan found an unsigned image and
-    # ed-build was skipped for it.
+    # Runs after a build; when the plan found an unsigned image and ed-build
+    # was skipped for it; and when ECR Public needs nothing, because the
+    # release ECR copy may still be missing or unsigned.
     if: >-
       always() && needs.ed-plan.result == 'success' &&
-      (needs.ed-plan.outputs.state == 'sign' ||
+      (needs.ed-plan.outputs.state == 'sign' || needs.ed-plan.outputs.state == 'skip' ||
        (needs.ed-plan.outputs.state == 'build' && needs.ed-build.result == 'success'))
     runs-on: ubuntu-latest
     env:
@@ -450,11 +548,26 @@ jobs:
       KEY: ${{ needs.ed-plan.outputs.key }}
       COMMIT: ${{ needs.ed-plan.outputs.commit }}
       TAGS: ${{ needs.ed-plan.outputs.tags }}
+      PRIVATE_REPO: ${{ needs.ed-plan.outputs.private_repo }}
+      PRIVATE_TAGS: ${{ needs.ed-plan.outputs.private_tags }}
     steps:
       - uses: sigstore/cosign-installer@v3
         with:
           cosign-release: v2.4.1
       - uses: docker/setup-buildx-action@v3
+
+      # The release ECR login comes first, so that the artifacts-account
+      # credentials below are still the ones minted last, right before Sign.
+      - name: Configure AWS credentials for the release ECR
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.RELEASE_ECR_ROLE_ARN }}
+          aws-region: ${{ env.RELEASE_ECR_REGION }}
+
+      - name: Log in to the release ECR
+        run: |
+          aws ecr get-login-password --region "$RELEASE_ECR_REGION" \
+            | docker login --username AWS --password-stdin "$RELEASE_ECR_REGISTRY"
 
       # Minted here, minutes before Sign, whatever the builds took.
       - name: Configure AWS credentials for the artifacts account
@@ -482,7 +595,7 @@ jobs:
         env:
           PLANNED_DIGEST: ${{ needs.ed-plan.outputs.digest }}
         run: |
-          if [[ "$STATE" == sign ]]; then
+          if [[ "$STATE" == sign || "$STATE" == skip ]]; then
             digest="$PLANNED_DIGEST"
           else
             sources=()
@@ -500,6 +613,7 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Sign
+        if: env.STATE != 'skip'
         env:
           DIGEST: ${{ steps.manifest.outputs.digest }}
         run: |
@@ -512,4 +626,39 @@ jobs:
           {
             echo "**${ED_IMAGE_NAME}** (elastio/ed ${COMMIT::12}, signed, \`${DIGEST}\`)"
             while read -r tag; do echo "- \`${tag}\`"; done <<<"$TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Same rule as ECR Public: published means present at this digest AND
+      # verifying against the key in force. A copy already there is not
+      # copied again, and a copy that verifies is not signed again, so an
+      # unchanged pin costs two reads per master push.
+      - name: Copy to the release ECR and sign
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          present=$(docker buildx imagetools inspect "${PRIVATE_REPO}:${KEY}" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest // empty' || true)
+          if [[ "$present" != "$DIGEST" || "$GITHUB_REF" == refs/tags/agent-v* ]]; then
+            tag_args=()
+            while read -r tag; do tag_args+=(-t "$tag"); done <<<"$PRIVATE_TAGS"
+            docker buildx imagetools create "${tag_args[@]}" "${REPO}@${DIGEST}"
+            present=$(docker buildx imagetools inspect "${PRIVATE_REPO}:${KEY}" --format '{{json .Manifest}}' | jq -er .digest)
+          fi
+          if [[ "$present" != "$DIGEST" ]]; then
+            echo "::error::release ECR copy has digest ${present}, ECR Public has ${DIGEST}; the two must be identical"
+            exit 1
+          fi
+          if cosign verify --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" "${PRIVATE_REPO}@${DIGEST}" >/dev/null 2>&1; then
+            echo "release ECR copy already present and signed"
+          else
+            cosign sign --yes --recursive \
+              --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" \
+              --annotations "git-hash=${GITHUB_SHA}" \
+              --annotations "ed-commit=${COMMIT}" \
+              --annotations "original-image=${REPO}:${KEY}" \
+              "${PRIVATE_REPO}@${DIGEST}"
+            cosign verify --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" "${PRIVATE_REPO}@${DIGEST}" >/dev/null
+          fi
+          {
+            echo "**${ED_IMAGE_NAME}** release ECR copy (signed, \`${DIGEST}\`)"
+            while read -r tag; do echo "- \`${tag}\`"; done <<<"$PRIVATE_TAGS"
           } >> "$GITHUB_STEP_SUMMARY"

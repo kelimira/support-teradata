@@ -353,6 +353,55 @@ paths:
                 required:
                   - cancelled
 
+  /agents/{agent_id}/update/pull-credential:
+    parameters:
+      - name: agent_id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: updatePullCredential
+      summary: A short-lived, pull-only credential for the appliance registry
+      description: |
+        Called by the deployment updater (`deploy/updater/update-agent.py`),
+        not by the agent, after `update/work` hands it a request, and
+        authenticated the same way: the deployment's own scoped agent token.
+
+        Nothing on the customer's side talks to the registry's API. The server
+        obtains the credential (a SaaS cell mints one from the registry; an
+        appliance returns its own registry credential, without `expires_at`)
+        and the updater uses it only for the Docker Registry v2 image pull and
+        the signature fetch beside it. The password is never logged by either
+        side.
+
+        The updater never deploys an image named by this reply alone: it
+        requires `images.agent` to be `<registry>/<channel>/elastio-database-monitoring-agent`,
+        verifies the digest it resolves with its own configured signing key,
+        and derives the ECR Public fallback locally rather than from
+        `fallback`. When the server cannot provide a credential it answers 503
+        with the fallback block, never a bare 5xx; the updater treats that, and
+        any other failure, as a reason to pull from ECR Public instead.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PullCredentialRequest" }
+      responses:
+        "200":
+          description: A credential and the repositories it can pull
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PullCredential" }
+        "400": { description: Channel is not development or production }
+        "401": { description: Token not accepted }
+        "403": { description: The token is not this deployment's key }
+        "503":
+          description: No credential is available; pull from the fallback repositories
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PullCredentialUnavailable" }
+
 components:
   securitySchemes:
     bearer:
@@ -945,3 +994,51 @@ components:
         - certificates_available
         - catalog
         - jobs
+    PullCredentialRequest:
+      type: object
+      description: |
+        Without `channel`, the server uses the channel `update/work` last
+        recorded for the agent, else the one its version implies.
+      properties:
+        channel:
+          type: string
+          enum: [development, production]
+    AgentImages:
+      type: object
+      description: Repositories, without a tag or digest. The updater resolves `latest` itself.
+      required: [agent, ed]
+      properties:
+        agent:
+          type: string
+          example: registry.devops.elastio.us/development/elastio-database-monitoring-agent
+        ed:
+          type: string
+          example: registry.devops.elastio.us/development/elastio-database-monitoring-ed
+    PullCredential:
+      type: object
+      required: [registry, username, password, images, fallback]
+      properties:
+        registry:
+          type: string
+          description: Registry host the credential logs in to.
+          example: registry.devops.elastio.us
+        username:
+          type: string
+        password:
+          type: string
+          description: Pull-only, scoped to the two repositories and the channel. Secret; never logged.
+        expires_at:
+          type: string
+          format: date-time
+          description: One hour after minting on a SaaS cell. Omitted for an appliance's own credential.
+        images: { $ref: "#/components/schemas/AgentImages" }
+        fallback:
+          $ref: "#/components/schemas/AgentImages"
+          description: The same images on ECR Public (`public.ecr.aws/elastio/...` for production, `public.ecr.aws/elastio-development/...` for development).
+    PullCredentialUnavailable:
+      type: object
+      required: [error, fallback]
+      properties:
+        error:
+          type: string
+        fallback: { $ref: "#/components/schemas/AgentImages" }

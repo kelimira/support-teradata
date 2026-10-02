@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Deployment updater: polls Elastio for latest-only upgrades. Run outside the agent."""
+import contextlib
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import time
 import urllib.error
 import urllib.request
 
+AGENT_IMAGE = "elastio-database-monitoring-agent"
 
-def command(*args, env=None):
+
+def command(*args, env=None, stdin=None):
     # Deployment commands may contain credentials in their output: never echo it.
-    result = subprocess.run(args, capture_output=True, text=True, env=env, timeout=600)
+    # A secret goes in on stdin, never in args, which any local user can read in ps.
+    result = subprocess.run(args, capture_output=True, text=True, env=env, input=stdin, timeout=600)
     if result.returncode:
         raise RuntimeError(f"{args[0]} operation failed; inspect deployment logs")
     return result.stdout
@@ -31,27 +36,140 @@ def report(job, status, version="", detail=""):
     return api("/update/report", {"request_id": job["request_id"], "status": status, "target_version": version, "detail": detail})
 
 
-def latest_image():
-    channel = os.environ.get("ELASTIO_DBMON_UPDATE_CHANNEL", "production")
-    if channel not in ("production", "development"):
+def channel():
+    value = os.environ.get("ELASTIO_DBMON_UPDATE_CHANNEL", "production")
+    if value not in ("production", "development"):
         raise RuntimeError("update channel must be production or development")
-    registry = "elastio" if channel == "production" else "elastio-development"
-    return "public.ecr.aws/" + registry + "/elastio-database-monitoring-agent:latest"
+    return value
 
 
-def pull_latest():
-    image = latest_image()
-    command("docker", "pull", image)
-    data = json.loads(command("docker", "image", "inspect", image))[0]
-    version = data["Config"]["Labels"]["org.opencontainers.image.version"]
-    digest = next(d for d in data["RepoDigests"] if d.startswith(image.rsplit(":", 1)[0] + "@sha256:"))
-    if not version:
-        raise RuntimeError("published image has no version label")
+def public_repository():
+    # Derived locally, never taken from a reply: the fallback has to work when
+    # Elastio cannot be asked anything at all.
+    registry = "elastio" if channel() == "production" else "elastio-development"
+    return "public.ecr.aws/" + registry + "/" + AGENT_IMAGE
+
+
+def latest_image():
+    return public_repository() + ":latest"
+
+
+def signing_key():
     key = pathlib.Path(os.environ["ELASTIO_DBMON_UPDATE_PUBLIC_KEY"])
     if not key.is_file():
         raise RuntimeError("configure the trusted Elastio image signing public key")
-    command("cosign", "verify", "--key", str(key), digest)
+    return key
+
+
+def verify(reference, env=None):
+    command("cosign", "verify", "--key", str(signing_key()), reference, env=env)
+
+
+def resolve(repository, env=None):
+    """Pull repository:latest, return (version, repository@digest), verified."""
+    image = repository + ":latest"
+    command("docker", "pull", image, env=env)
+    data = json.loads(command("docker", "image", "inspect", image, env=env))[0]
+    version = (data["Config"].get("Labels") or {}).get("org.opencontainers.image.version")
+    digest = next(d for d in data["RepoDigests"] if d.startswith(repository + "@sha256:"))
+    if not version:
+        raise RuntimeError("published image has no version label")
+    verify(digest, env=env)
     return version, digest
+
+
+class PathFailed(Exception):
+    """The registry path failed at a named step; the updater falls back."""
+
+    def __init__(self, step):
+        super().__init__(step + " failed")
+        self.step = step
+
+
+def pull_credential():
+    try:
+        reply = api("/update/pull-credential", {"channel": channel()})
+    except urllib.error.HTTPError as error:
+        # 503 carries {"error", "fallback"}: Elastio has no credential to give.
+        raise PathFailed(f"pull-credential (HTTP {error.code})") from None
+    except Exception:
+        raise PathFailed("pull-credential (Elastio unreachable)") from None
+    try:
+        registry = reply["registry"]
+        username, password = reply["username"], reply["password"]
+        image = reply["images"]["agent"]
+    except (KeyError, TypeError):
+        raise PathFailed("pull-credential (malformed reply)") from None
+    # The reply names a registry, never an arbitrary image: a server that could
+    # point the updater anywhere could serve an older signed agent.
+    if not (registry and username and password) or image != f"{registry}/{channel()}/{AGENT_IMAGE}":
+        raise PathFailed("pull-credential (unexpected image)")
+    return registry, username, password, image
+
+
+@contextlib.contextmanager
+def registry_login(registry, username, password):
+    """Docker and cosign environment logged in to the registry, in a throwaway DOCKER_CONFIG."""
+    directory = tempfile.mkdtemp(prefix="elastio-dbmon-registry-")
+    try:
+        # A config that already holds an auth entry stops Docker detecting a
+        # host credential store (pass, secretservice, osxkeychain), which would
+        # keep the password after this directory is gone.
+        (pathlib.Path(directory) / "config.json").write_text(json.dumps({"auths": {registry: {}}}))
+        env = dict(os.environ, DOCKER_CONFIG=directory)
+        try:
+            command("docker", "login", "--username", username, "--password-stdin", registry, env=env, stdin=password)
+        except Exception:
+            raise PathFailed("registry login") from None
+        yield env
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def via_registry():
+    registry, username, password, image = pull_credential()
+    with registry_login(registry, username, password) as env:
+        try:
+            command("docker", "pull", image + ":latest", env=env)
+        except Exception:
+            raise PathFailed("registry pull") from None
+        data = json.loads(command("docker", "image", "inspect", image + ":latest", env=env))[0]
+        version = (data["Config"].get("Labels") or {}).get("org.opencontainers.image.version")
+        digest = next((d for d in data["RepoDigests"] if d.startswith(image + "@sha256:")), None)
+        if not version or not digest:
+            raise PathFailed("registry resolve")
+        try:
+            verify(digest, env=env)
+        except Exception:
+            raise PathFailed("signature verification through the registry") from None
+    return version, digest
+
+
+def resolve_latest(deployment):
+    """(version, image to deploy, path) -- registry first, ECR Public on any failure."""
+    public = public_repository()
+    try:
+        version, digest = via_registry()
+        path = "via registry"
+    except Exception as error:
+        step = error.step if isinstance(error, PathFailed) else "registry path"
+        print(f"Registry pull path unavailable ({step}); falling back to ECR Public", flush=True)
+        version, digest = resolve(public)
+        return version, digest, f"via ECR Public (registry unavailable: {step})"
+    if deployment != "ecs":
+        # Pulled into the local image cache, so a restart never needs the registry.
+        return version, digest, path
+    # Fargate keeps no image cache and re-pulls on every task restart, so the
+    # task definition must not depend on the registry being up, or holding a
+    # credential that expires in an hour. The registry decided and verified
+    # WHAT is deployed; ECS runs the same digest from ECR Public, which is
+    # confirmed to exist and verify there first.
+    reference = public + "@" + digest.split("@", 1)[1]
+    try:
+        verify(reference)
+    except Exception:
+        raise RuntimeError("the digest resolved through the registry is not published and signed on ECR Public") from None
+    return version, reference, path
 
 
 def restart_ecs(image):
@@ -122,15 +240,15 @@ def update(job, deployment):
         report(job, "checking")
         claimed = True
         report(job, "downloading")
-        version, image = pull_latest()
+        version, image, path = resolve_latest(deployment)
         # Even if the image was cached, inspect the freshly resolved latest digest.
         if version == job["current_version"]:
             # A check is not a rollout and must not show a replacement completed.
-            report(job, "idle", version, "Already running the latest published version")
+            report(job, "idle", version, f"Already running the latest published version ({path})")
             return
-        report(job, "restarting", version)
+        report(job, "restarting", version, path)
         {"ecs": restart_ecs, "docker": restart_docker, "vm": restart_vm}[deployment](image)
-        report(job, "verifying", version)
+        report(job, "verifying", version, path)
     except Exception as error:
         if claimed:
             try:

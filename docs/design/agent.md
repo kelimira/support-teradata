@@ -349,3 +349,25 @@ and never applied to another window during retrospective review.
 The parent deployment polls a server catalog using its existing connection settings. Discovery substitutes only advertised database names and checks CONNECT, schema USAGE, SELECT, logical WAL, replication privileges, database CREATE, and table ownership. Admin-selected children have their own agent identities, ledgers, publications and slots. Scan-only children need no replication resources. The deployment serializes on-demand SQL jobs before claiming their leases so queued jobs do not expire while waiting.
 
 Managed resource names must match the selected child UUID. Deselecting a child stops and awaits its runtime before dropping its inactive managed slot and publication. Customer-created resources are not touched. Superuser publications include future tables automatically; owned-table publications refresh once a minute. Setup or publication refresh failures are logged. The existing primary database's setup is unchanged.
+
+## Updates: where the replacement image comes from
+
+The agent never replaces itself. A separate updater (`deploy/updater/`) takes
+a request from `update/work`, resolves the channel's `latest` image to a
+digest, verifies it with a locally configured signing key, and reports
+`update/report` stages. The images are published twice by release CI with an
+identical digest: to ECR Public, and to Elastio's private release ECR, which the
+appliance registry serves.
+
+The updater pulls through the registry first, with a short-lived pull-only
+credential it asks the server for (`update/pull-credential`), and falls back to
+ECR Public on any failure, naming the failed step in the job detail. The
+boundary is the same as for the agent's reporting: **the customer side talks
+only to the server; the server talks to the registry.** The only customer-side
+contact with the registry is the image pull itself. Docker and VM deployments
+run the verified digest from whichever registry served it, since the local
+image cache keeps a restart independent of that registry. ECS task definitions
+always name ECR Public at the verified digest, because Fargate pulls again on
+every task start and a task definition must not depend on the registry, or on
+a credential that expires in an hour. The full behaviour is in
+[`deploy/updater/README.md`](../../deploy/updater/README.md).

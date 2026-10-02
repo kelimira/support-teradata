@@ -398,6 +398,12 @@ After signing, CI registers each build's exact version, digest and notes in Elas
 
 An image counts as published only when `cosign verify` passes against the signing key in force, so a signature left by a rotated key does not count. A pushed image that does not verify is signed in place rather than skipped or rebuilt. Every release job carries a `timeout-minutes`.
 
+### Release ECR copy, for pulls through the appliance registry
+
+After each image is signed on ECR Public, the release job copies it into Elastio's private release ECR (`648105227319.dkr.ecr.us-east-2.amazonaws.com`, through `GitHub-OIDC-DbmonAgent-ECR-Dev-RW` on master and `GitHub-OIDC-DbmonAgent-ECR-Prod-RW` on release tags, each able to push only to its own prefix): `development/<image>` from master, `production/<image>` from `agent-v*` tags, under the same tags as ECR Public. The copy is `docker buildx imagetools create` from the signed public manifest list and the job fails unless the private digest equals the public one; the copy is then signed with the same KMS key, because a signature is stored beside the image in its own repository. The appliance registry (`registry.devops.elastio.us`) serves these repositories to updaters as a pull-through, so the registry path and ECR Public serve byte-identical, independently verifiable images. A failure to publish the private copy fails the release. The detector's plan also covers the private copy: when ECR Public already holds the pinned detector, signed, nothing is built, but the publish job still checks that the release ECR holds the same digest and that it verifies, and copies or signs it if not, so an unchanged pin still reaches it.
+
+The job logs Docker in to the release ECR first and mints the artifacts-account credentials afterwards, so cosign signs with credentials minted minutes earlier: the KMS key lives in the artifacts account and the push goes to another. How updaters choose between the registry and ECR Public, and why ECS always runs the ECR Public reference, is in [`deploy/updater/README.md`](deploy/updater/README.md).
+
 ### Four-minute pull-request CI
 
 CI runs vet/corpus and four exhaustive Go package lanes in parallel. Every test
