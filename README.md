@@ -385,3 +385,24 @@ The design is settled; the claim is not validated. Nobody has yet shown that
 database change data can separate an attack from a database administrator doing
 their job at an acceptable false-positive rate. That is what M2 exists to find out,
 and a clear negative result reached in weeks is a good outcome.
+
+### Agent release versions and notes
+
+`VERSION` is the semantic release base. Master builds publish `X.Y.Z-dev.<workflow run number>`; reruns retain the same version. Stable tags remain `agent-vX.Y.Z`. The immutable `master-<sha>` alias remains available for support, while the binary reports its release version. Keep `RELEASE-NOTES.md` aligned with the release base before publication.
+
+After signing, CI registers each build's exact version, digest and notes in Elastio's existing version registry. Stable tags also create a GitHub release; development builds use only the registry. Configure the repository's `VERSIONS_API_URL` variable and `VERSIONS_API_TOKEN` secret for that endpoint, and deploy the service's additive release-notes contract first. Missing configuration fails metadata publication explicitly. Development publication intentionally repeats the idempotent `master-31c904c` notes backfill so newly configured registries can serve still-installed historical agents. Historical unnumbered builds are never relabelled as a semantic release.
+
+### Four-minute pull-request CI
+
+CI runs vet/corpus and four exhaustive Go package lanes in parallel. Every test
+runs once with race detection, with PostgreSQL, Redis and native ED available
+from the start. New packages default to the core lane. The source-derived live
+guard rejects omitted parents and skipped child cases, without counting child
+passes as additional top-level tests. All test lanes have a four-minute timeout;
+the existing required Build and test check aggregates every lane and gate.
+
+The published native ED 0.1.0 image is pinned by immutable digest in
+`third_party/ed.image`, with its actual source revision pinned by the gitlink.
+The launcher verifies those revisions match, so CI pulls the existing image
+instead of compiling Rust. ED source is unchanged. Commit-specific lane caches
+retain compiled race packages, and superseded CI runs are cancelled.

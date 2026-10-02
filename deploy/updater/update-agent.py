@@ -146,7 +146,7 @@ def main():
         raise RuntimeError("unsupported deployment")
     while True:
         try:
-            job = api("/update/work?deployment=" + deployment)
+            job = api("/update/work?deployment=" + deployment + "&channel=" + os.environ.get("ELASTIO_DBMON_UPDATE_CHANNEL", "production"))
             if job["status"] == "queued":
                 update(job, deployment)
         except Exception:

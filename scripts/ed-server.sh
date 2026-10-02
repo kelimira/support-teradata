@@ -49,9 +49,22 @@ resolve() {
       die "could not pull $QUELL_ED_IMAGE"
     echo "$QUELL_ED_IMAGE"; return
   fi
+  # Use the existing published native detector, pinned by digest. Its source
+  # revision must match the gitlink; a moved source pin needs a matching image.
+  if [ -f "$ROOT/third_party/ed.image" ]; then
+    local image revision expected
+    image="$(cat "$ROOT/third_party/ed.image")"
+    [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]] || die "ED image must be pinned by digest"
+    docker image inspect "$image" >/dev/null 2>&1 ||
+      docker pull -q "$image" >/dev/null || die "could not pull the published native ED"
+    revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
+    expected="$(git -C "$ROOT" ls-tree HEAD third_party/ed | awk '{print $3}')"
+    [ "$revision" = "$expected" ] || die "published ED revision $revision differs from source pin $expected"
+    echo "$image"; return
+  fi
   local p; p="$(pin)"
   [ -n "$p" ] || die "no ED commit is pinned at third_party/ed"
-  local published="$REPO:$p" local_tag="elastio-database-monitoring-ed:$p"
+  local published="$REPO:native-$p" local_tag="elastio-database-monitoring-ed:$p"
   if docker image inspect "$published" >/dev/null 2>&1 ||
      docker pull -q "$published" >/dev/null 2>&1; then
     echo "$published"; return
@@ -94,10 +107,13 @@ start)
     "$IMAGE" --host 0.0.0.0 --port 80 --metrics-port 8080 >/dev/null ||
     die "could not start $IMAGE"
 
+  health_flags=()
+  [ "${QUELL_ED_HEALTH_RACE:-0}" != 1 ] || health_flags=(-race)
+
   # Ready is the server's own statement, not an open port: Docker accepts the
   # connection before anything behind it is listening.
   for _ in $(seq 1 60); do
-    if (cd "$ROOT" && go run ./cmd/quell-ask-ed -health -ed "127.0.0.1:$PORT" -timeout 1s) >/dev/null 2>&1; then
+    if (cd "$ROOT" && go run ${health_flags[@]+"${health_flags[@]}"} ./cmd/quell-ask-ed -health -ed "127.0.0.1:$PORT" -timeout 1s) >/dev/null 2>&1; then
       echo "ed-server: $NAME on 127.0.0.1:$PORT ($IMAGE, $(docker inspect -f '{{.Platform}}' "$NAME" 2>/dev/null) $(docker image inspect -f '{{.Architecture}}' "$IMAGE" 2>/dev/null))" >&2
       exit 0
     fi

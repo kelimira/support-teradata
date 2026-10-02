@@ -8,202 +8,133 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   docs:
     name: Documentation
     runs-on: ubuntu-latest
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
-
-      # Run the checkers against known-bad input first. A checker that has never
-      # been shown to detect anything is an assumption, not a check.
-      - name: Self-test the checkers
+      - name: Documentation and checker negative controls
         run: |
-          python3 scripts/check-text.py --self-test
-          python3 scripts/check-links.py --self-test
-          python3 scripts/check-sections.py --self-test
+          make check-docs
+          python3 scripts/check-live-tests.py --self-test
+          python3 -m unittest discover -s deploy/updater -p 'test_*.py'
 
-      - name: Hidden and bidirectional characters
-        run: python3 scripts/check-text.py
-
-      - name: Relative links resolve
-        run: python3 scripts/check-links.py
-
-      - name: Section numbers are unique and references resolve
-        run: python3 scripts/check-sections.py
-
-  code:
-    name: Build and test
+  vet:
+    name: Vet and test coverage
     runs-on: ubuntu-latest
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
-
-      - name: Detect Go sources
-        id: detect
-        run: |
-          go_files=$(find . -name '*.go' -not -path './.git/*' | wc -l | tr -d ' ')
-          test_files=$(find . -name '*_test.go' -not -path './.git/*' | wc -l | tr -d ' ')
-          if [ -f go.mod ]; then module=true; else module=false; fi
-          {
-            echo "go_files=$go_files"
-            echo "test_files=$test_files"
-            echo "module=$module"
-          } >> "$GITHUB_OUTPUT"
-          echo "go_files=$go_files test_files=$test_files module=$module"
-
-      # A job that skips silently reports success for work it never inspected.
-      # These two conditions make a vacuous pass impossible once code exists.
-      - name: Guard against a vacuous pass
-        run: |
-          if [ "${{ steps.detect.outputs.go_files }}" -gt 0 ] && [ "${{ steps.detect.outputs.module }}" != "true" ]; then
-            echo "::error::Go sources are present with no go.mod. The test step would silently skip them."
-            exit 1
-          fi
-          if [ "${{ steps.detect.outputs.module }}" = "true" ] && [ "${{ steps.detect.outputs.test_files }}" -eq 0 ]; then
-            echo "::error::A Go module exists with no _test.go files. See CLAUDE.md, Definition of done."
-            exit 1
-          fi
-
       - uses: actions/setup-go@v5
-        if: steps.detect.outputs.module == 'true'
         with:
-          go-version: stable
-
-      # wal_level=logical is a command-line setting, which a `services:` block
-      # cannot supply -- hence docker run rather than a service container.
-      - name: PostgreSQL with logical replication
-        if: steps.detect.outputs.module == 'true'
+          go-version: '1.26.x'
+      - name: Reject a vacuous pass and validate the partition
         run: |
+          test -f go.mod
+          test -n "$(find . -name '*_test.go' -not -path './.git/*' -print -quit)"
+          python3 scripts/ci-packages.py --check
+          go vet ./...
+          make corpus
+
+  tests:
+    name: Race and live tests (${{ matrix.lane }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [core, bus, replication, runtime]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        id: go
+        with:
+          go-version: '1.26.x'
+          cache: false
+      # Unlike the immutable go.sum-only cache, each successful commit can save
+      # newly compiled race packages. Restore the latest cache for this lane.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: race-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            race-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-${{ hashFiles('go.sum') }}-
+      - name: Start PostgreSQL, Redis and the published native detector
+        env:
+          QUELL_ED_HEALTH_RACE: '1'
+        run: |
+          set -euo pipefail
           docker run -d --name quell-pg -p 5432:5432 \
             -e POSTGRES_USER=quell -e POSTGRES_PASSWORD=quell -e POSTGRES_DB=quell \
             postgres:15-alpine \
-            -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10
-          # Wait on the real condition, not on pg_isready. The entrypoint runs a
-          # temporary server during initdb, and pg_isready reports READY against
-          # it -- before the requested database exists. Waiting on that races,
-          # and lost: `database "quell" does not exist`.
-          #
-          # Asserting wal_level is the same statement, so this cannot pass early
-          # and cannot pass against a server started at wal_level=replica, which
-          # would accept the connection and then refuse every slot -- a failure
-          # that reads like a broken test rather than a broken server.
-          for _ in $(seq 1 60); do
-            if docker exec quell-pg psql -U quell -d quell -tAc 'SHOW wal_level' 2>/dev/null \
-                 | grep -qx logical; then
-              ready=1
-              break
-            fi
-            sleep 1
-          done
-          if [ "${ready:-0}" != 1 ]; then
-            echo "::error::PostgreSQL never became reachable at wal_level=logical."
-            docker logs quell-pg 2>&1 | tail -40
-            exit 1
-          fi
-
-      - name: Vet, test, race
-        if: steps.detect.outputs.module == 'true'
-        env:
-          QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
-          # This runner's PostgreSQL is a container built for this job and thrown
-          # away with it, so a test may change server-wide settings that would be
-          # destructive on a shared database -- capping max_slot_wal_keep_size
-          # invalidates every slot on the server, not only its own.
-          QUELL_PG_DISPOSABLE: "1"
-        run: |
-          go vet ./...
-          go test ./...
-          go test -race ./...
-
-      # Everything else in this repository is verified against recorded bytes,
-      # which cannot show that a replication connection still opens. One test
-      # can, and it SKIPS when no database is reachable -- so a green suite
-      # would otherwise report success for the one thing nobody ran.
-      #
-      # -count=1 because `go test` serves cached passes, which has already
-      # produced a green run of a suite that did not execute.
-      # A plain service container would do here -- unlike PostgreSQL, Redis needs
-      # no command-line setting -- but keeping both brokers started the same way
-      # means one place to look when either fails to come up.
-      - name: Redis for the event-bus transport
-        if: steps.detect.outputs.module == 'true'
-        run: |
-          docker run -d --name quell-redis -p 6379:6379 redis:7-alpine
-          for _ in $(seq 1 60); do
-            if docker exec quell-redis redis-cli PING 2>/dev/null | grep -q PONG; then
-              echo "redis is up"; exit 0
-            fi
-            sleep 1
-          done
-          echo "::error::Redis did not become ready"; exit 1
-
-      # Elastio's encryption detector, from the image the data plane runs.
-      # internal/ed encodes ED's protobuf by hand, so its contract test against
-      # the real server is the only thing that notices ED changing -- and it is
-      # a TestLive, so the guard below fails if it skips. The image is public:
-      # no credentials. ED reads files from its own filesystem, so the test's
-      # directory is mounted at the same path.
-      # The ED this repository pins (third_party/ed). ed-server.sh pulls it
-      # from ECR Public when release-agent.yml has published that commit, and
-      # otherwise builds it from the submodule -- which is private, so the
-      # source is fetched with the elastio-read-app token.
-      - name: Mint a token that can read elastio/ed
-        id: ed-token
-        if: steps.detect.outputs.module == 'true'
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.ELASTIO_READ_APP_ID }}
-          private-key: ${{ secrets.ELASTIO_READ_PRIVATE_KEY }}
-          owner: elastio
-          repositories: ed
-
-      - name: Elastio encryption detector
-        if: steps.detect.outputs.module == 'true'
-        env:
-          TOKEN: ${{ steps.ed-token.outputs.token }}
-        run: |
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
-            submodule update --init third_party/ed
+            -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10 &
+          pg=$!
+          docker run -d --name quell-redis -p 6379:6379 redis:7-alpine &
+          redis=$!
           mkdir -p "$RUNNER_TEMP/ed"
-          bash scripts/ed-server.sh start "$RUNNER_TEMP/ed"
-
-      - name: Every live test ran rather than skipped
-        if: steps.detect.outputs.module == 'true'
+          bash scripts/ed-server.sh start "$RUNNER_TEMP/ed" &
+          ed=$!
+          wait "$pg"
+          wait "$redis"
+          wait "$ed"
+          for _ in $(seq 1 30); do
+            if docker exec quell-pg psql -U quell -d quell -tAc 'SHOW wal_level' 2>/dev/null | grep -qx logical \
+              && docker exec quell-redis redis-cli PING 2>/dev/null | grep -qx PONG; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs quell-pg
+          echo '::error::PostgreSQL or Redis did not become ready'
+          exit 1
+      - name: Run every assigned test once with the race detector
         env:
+          LANE: ${{ matrix.lane }}
           QUELL_PG_DSN: postgres://quell:quell@127.0.0.1:5432/quell
-          QUELL_PG_DISPOSABLE: "1"
+          QUELL_PG_DISPOSABLE: '1'
           QUELL_REDIS_URL: redis://127.0.0.1:6379/0
           QUELL_ED_ADDR: 127.0.0.1:50051
           QUELL_ED_DIR: ${{ runner.temp }}/ed
         run: |
-          # The denominator comes from the source, not from a list maintained
-          # here. A guard that names the tests it expects silently stops covering
-          # the next one somebody adds -- and these are the only tests that can
-          # fail on a server rather than on a fixture.
-          expected=$(grep -rho '^func TestLive[A-Za-z0-9_]*' --include='*_test.go' . \
-                     | sort -u | wc -l | tr -d ' ')
-          if [ "$expected" -eq 0 ]; then
-            echo "::error::Found no TestLive* functions. This guard is checking nothing."
-            exit 1
-          fi
+          set -euo pipefail
+          mapfile -t packages < <(python3 scripts/ci-packages.py "$LANE")
+          test "${#packages[@]}" -gt 0
+          go list -f '{{.Dir}}' "${packages[@]}" > test-dirs.txt
+          go test -race -count=1 -v "${packages[@]}" | tee tests.log
+          python3 scripts/check-live-tests.py test-dirs.txt tests.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-${{ matrix.lane }}
+          path: |
+            tests.log
+            test-dirs.txt
+          if-no-files-found: ignore
 
-          go test ./... -run '^TestLive' -v -count=1 | tee live.log
-
-          passed=$(grep -c -- '--- PASS: TestLive' live.log || true)
-          skipped=$(grep -c -- '--- SKIP: TestLive' live.log || true)
-          echo "live tests: $passed passed, $skipped skipped, $expected defined"
-
-          if [ "$skipped" -ne 0 ] || [ "$passed" -ne "$expected" ]; then
-            echo "::error::$expected live tests are defined but $passed passed and $skipped skipped. A skipped test is not a pass."
-            exit 1
-          fi
-
-      # Say what was actually verified. A green check that does not state its
-      # scope invites the reader to assume the largest possible one.
-      - name: Report what was verified
+  # Keep the existing required check name. Matrix lanes must all pass; cancelled,
+  # skipped or timed-out jobs can never make this aggregate green.
+  code:
+    name: Build and test
+    if: always()
+    needs: [docs, vet, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Every gate succeeded
+        env:
+          DOCS: ${{ needs.docs.result }}
+          VET: ${{ needs.vet.result }}
+          TESTS: ${{ needs.tests.result }}
         run: |
-          if [ "${{ steps.detect.outputs.module }}" = "true" ]; then
-            echo "::notice::Verified: go vet, go test, go test -race, a live replication round-trip against PostgreSQL 15 at wal_level=logical, that an acknowledged slot resumes PAST the transaction rather than redelivering it, the event-bus transport against Redis 7, and the encryption detector's gRPC contract against its published image (elastio-ed-server:latest)."
-          else
-            echo "::notice::No Go module yet. This job verified only that no Go sources exist outside a module. It is not yet a test gate."
-          fi
+          test "$DOCS" = success
+          test "$VET" = success
+          test "$TESTS" = success
+          echo 'Verified all Go packages once with race detection, all live tests without skips, native ED corruption/encryption, PostgreSQL replication, Redis, vet, corpus and updater guards.'
