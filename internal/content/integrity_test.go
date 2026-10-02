@@ -44,7 +44,7 @@ func (d *integrityDetector) AnalyzeFile(_ context.Context, path string, p ed.Par
 func TestIntegrityKeepsWholeValuesAndPreservesPositiveOnFailure(t *testing.T) {
 	d := &integrityDetector{failAt: 3}
 	a, dir := analyzer(t, d)
-	values := map[Column][]IntegrityValue{memo: {{`\x` + hex.EncodeToString(scanfixture.Gzip()), true}, {`\x` + hex.EncodeToString(scanfixture.CorruptedGzip()), true}, {"unavailable", false}}}
+	values := map[Column][]IntegrityValue{memo: {{Value: `\x` + hex.EncodeToString(scanfixture.Gzip()), Binary: true}, {Value: `\x` + hex.EncodeToString(scanfixture.CorruptedGzip()), Binary: true}, {Value: "unavailable"}}}
 	got, err := a.AnalyzeIntegrity(context.Background(), values)
 	if err == nil || len(got) != 1 || got[0].Values != 1 || !got[0].Sampled {
 		t.Fatalf("got %+v/%v", got, err)

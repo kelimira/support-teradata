@@ -61,6 +61,8 @@ func (a Analyzer) AnalyzeCorruptionValue(ctx context.Context, value string, bina
 type IntegrityValue struct {
 	Value  string
 	Binary bool
+	RowID  string
+	Commit uint64
 }
 
 // AnalyzeIntegrity bounds total work per replication window independently of
@@ -77,20 +79,41 @@ func (a Analyzer) AnalyzeIntegrity(ctx context.Context, values map[Column][]Inte
 	var out []rules.CorruptedColumn
 	for _, col := range cols {
 		count := 0
+		rows := map[string]bool{}
+		commits := map[uint64]bool{}
+		known := true
+		result := func() rules.CorruptedColumn {
+			c := rules.CorruptedColumn{Relation: col.Relation, Column: col.Column, Values: count, Sampled: true, RowsKnown: known}
+			for row := range rows {
+				c.RowIDs = append(c.RowIDs, row)
+			}
+			for commit := range commits {
+				c.Commits = append(c.Commits, commit)
+			}
+			return c
+		}
 		for _, value := range values[col] {
 			verdict, err := a.AnalyzeCorruptionValue(ctx, value.Value, value.Binary)
 			if verdict == "detected" {
 				count++
+				if value.RowID == "" {
+					known = false
+				} else {
+					rows[value.RowID] = true
+				}
+				if value.Commit > 0 {
+					commits[value.Commit] = true
+				}
 			}
 			if err != nil {
 				if count > 0 {
-					out = append(out, rules.CorruptedColumn{Relation: col.Relation, Column: col.Column, Values: count, Sampled: true})
+					out = append(out, result())
 				}
 				return out, errors.New("replicated-value integrity analysis did not complete")
 			}
 		}
 		if count > 0 {
-			out = append(out, rules.CorruptedColumn{Relation: col.Relation, Column: col.Column, Values: count, Sampled: true})
+			out = append(out, result())
 		}
 	}
 	return out, nil

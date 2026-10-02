@@ -105,3 +105,27 @@ func (a Analyzer) ask(ctx context.Context, i int, b Blob) (ed.Result, error) {
 	defer cancel()
 	return a.Detector.AnalyzeFile(ctx, path, ed.Parameters{CSThreshold: int32(a.MinBytes)})
 }
+
+// AnalyzeCompleteColumn tests every supplied value without sampling. Callers
+// bound the chunk before passing it; decoding matches replication analysis.
+func (a Analyzer) AnalyzeCompleteColumn(ctx context.Context, col Column, values []string) (ed.Result, error) {
+	var data []byte
+	for _, value := range values {
+		raw, _ := decodeValue(value)
+		data = append(data, raw...)
+	}
+	if len(data) > a.MaxBytes {
+		return ed.Result{}, fmt.Errorf("complete column chunk exceeds detector limit")
+	}
+	result, err := a.ask(ctx, 0, Blob{Relation: col.Relation, Column: col.Column, Rows: len(values), data: data})
+	if err == nil && result.Classification == ed.FileNotFound {
+		return result, fmt.Errorf("the encryption detector cannot see the scan chunk; it must share %s at the same path", a.Dir)
+	}
+	return result, err
+}
+
+// ValueBytes is the size after undoing supported transport encodings.
+func ValueBytes(value string) int {
+	raw, _ := decodeValue(value)
+	return len(raw)
+}

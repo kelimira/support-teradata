@@ -95,3 +95,59 @@ func TestScanChunksDoNotSampleOrRetainScratch(t *testing.T) {
 		t.Fatal("RLS table was treated as fully visible")
 	}
 }
+
+func TestScanDifferentCursorShapesAndSmallFinalBatch(t *testing.T) {
+	dsn := os.Getenv("ED_SCAN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	ctx := t.Context()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	_, err = conn.Exec(ctx, `CREATE SCHEMA ed_cursor_test;
+ CREATE TABLE ed_cursor_test.four(a text,b text,c text,d text);
+ CREATE TABLE ed_cursor_test.five(a text,b text,c text,d text,e text);
+ INSERT INTO ed_cursor_test.four SELECT repeat('ordinary notes ',10),repeat('ordinary notes ',10),repeat('ordinary notes ',10),repeat('ordinary notes ',10) FROM generate_series(1,65);
+ INSERT INTO ed_cursor_test.five SELECT a,b,c,d,a FROM ed_cursor_test.four;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(context.Background(), "DROP SCHEMA ed_cursor_test CASCADE")
+	tables, err := Discover(ctx, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var selected []Table
+	for _, table := range tables {
+		if table.Schema == "ed_cursor_test" {
+			selected = append(selected, table)
+		}
+	}
+	d := &countingDetector{}
+	a := content.Analyzer{Detector: d, Dir: t.TempDir(), MinBytes: 2048, MaxBytes: content.DefaultMaxBytes, Timeout: time.Second}
+	report, err := Scan(ctx, conn, Work{Tables: selected, BatchRows: 64, PauseMS: 0, MaxSeconds: 30}, a, func(Update) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Outcome != "clean" || report.Coverage != "complete" || d.bytes != 65*150*9 {
+		t.Fatalf("report=%+v bytes=%d", report, d.bytes)
+	}
+	// Repeat on the same connection with a truly undersized column.
+	_, err = conn.Exec(ctx, "TRUNCATE ed_cursor_test.four; INSERT INTO ed_cursor_test.four VALUES('tiny','tiny','tiny','tiny')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range selected {
+		if table.Name == "four" {
+			selected = []Table{table}
+			break
+		}
+	}
+	report, err = Scan(ctx, conn, Work{Tables: selected, BatchRows: 64, PauseMS: 0, MaxSeconds: 30}, a, func(Update) error { return nil })
+	if err != nil || report.Outcome != "inconclusive" || report.Coverage != "partial" {
+		t.Fatalf("small column: %+v/%v", report, err)
+	}
+}

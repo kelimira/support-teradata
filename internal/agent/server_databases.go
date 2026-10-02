@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -57,22 +56,9 @@ func (r *runtime) serverDatabases(ctx context.Context) {
 		var work serverdb.Work
 		err = r.client.call(ctx, http.MethodGet, r.client.agentPath("/server/work"), nil, &work)
 		if err != nil {
-			var se *StatusError
-			var auth *AuthError
-			if errors.As(err, &auth) || (errors.As(err, &se) && se.Status == 404) {
-				for id, w := range workers {
-					w.stop()
-					<-w.done
-					if w.target.Monitor {
-						c := base.Copy()
-						c.Database = w.target.Database
-						if e := serverdb.Release(ctx, c, w.target); e != nil {
-							r.log.Printf("managed replication cleanup failed for %s; inspect its inactive slot", w.target.Database)
-						}
-					}
-					delete(workers, id)
-				}
-			}
+			// Auth rotation, feature flags and gateway restarts must preserve slots.
+			// Release only after an explicit successful selection removes a target.
+			r.log.Printf("server work unavailable; preserving managed replication state and retrying")
 			continue
 		}
 		if work.Discover && !work.Disabled {

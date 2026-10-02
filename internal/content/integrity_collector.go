@@ -1,6 +1,9 @@
 package content
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"sync"
 
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
@@ -22,6 +25,7 @@ type integrityItem struct {
 	value  string
 	binary bool
 	commit uint64
+	rowID  string
 }
 
 const (
@@ -39,6 +43,11 @@ func (c *IntegrityCollector) Observe(change evidence.Change) {
 	defer c.mu.Unlock()
 	if c.paused {
 		return
+	}
+	rowID := ""
+	if len(change.Key) > 0 && !change.KeyIsWholeRow {
+		raw, _ := json.Marshal(change.Key)
+		rowID = fmt.Sprintf("%x", sha256.Sum256(raw))
 	}
 	// Sorting makes the limited sample independent of Go map iteration.
 	cols := make([]Column, 0, len(change.New))
@@ -63,7 +72,7 @@ func (c *IntegrityCollector) Observe(change evidence.Change) {
 		if len(c.items) >= IntegrityMaxValues || c.bytes+len(*v) > IntegrityMaxHeldBytes {
 			continue
 		}
-		c.items = append(c.items, integrityItem{column: col, value: *v, binary: change.BinaryColumns[col.Column]})
+		c.items = append(c.items, integrityItem{column: col, value: *v, binary: change.BinaryColumns[col.Column], rowID: rowID})
 		c.bytes += len(*v)
 	}
 }
@@ -110,7 +119,7 @@ func (c *IntegrityCollector) Take(through uint64) map[Column][]IntegrityValue {
 		if i.commit == 0 || i.commit > through {
 			return false
 		}
-		out[i.column] = append(out[i.column], IntegrityValue{Value: i.value, Binary: i.binary})
+		out[i.column] = append(out[i.column], IntegrityValue{Value: i.value, Binary: i.binary, RowID: i.rowID, Commit: i.commit})
 		return true
 	})
 	return out

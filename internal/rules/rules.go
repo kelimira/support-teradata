@@ -313,8 +313,9 @@ type Finding struct {
 	// encrypted" is not evidence that a window is fine, because overwriting
 	// every row with one word destroys a database just as thoroughly and is
 	// correctly not encryption. Silence here must stay silence.
-	Encrypted []EncryptedColumn `json:"encrypted_columns,omitempty"`
-	Corrupted []CorruptedColumn `json:"corrupted_columns,omitempty"`
+	Encrypted     []EncryptedColumn `json:"encrypted_columns,omitempty"`
+	Corrupted     []CorruptedColumn `json:"corrupted_columns,omitempty"`
+	RowsCorrupted *int              `json:"rows_corrupted,omitempty"`
 
 	// Coverage is the record's own hole, on a coverage-gap finding: which
 	// slot, why, when it was observed, and the last position acknowledged --

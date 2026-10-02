@@ -87,7 +87,7 @@ jobs:
             tags="${repo}:${version}"$'\n'"${repo}:latest"
           else
             version="master-${GITHUB_SHA::7}"
-            tags="${repo}:${version}"
+            tags="${repo}:${version}"$'\n'"${repo}:latest"
           fi
           {
             echo "repo=${repo}"
@@ -178,7 +178,7 @@ jobs:
             exit 1
           fi
           repo="public.ecr.aws/${AWS_ECR_PUBLIC_REGISTRY}/${ED_IMAGE_NAME}"
-          key="${commit::12}"
+          key="native-${commit::12}"
           tags="${repo}:${key}"
           if [[ "$GITHUB_REF" == refs/tags/agent-v* ]]; then
             tags+=$'\n'"${repo}:${GITHUB_REF_NAME#agent-v}"

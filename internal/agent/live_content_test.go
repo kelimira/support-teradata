@@ -173,6 +173,9 @@ COMMIT`, vault, notes, docs, hex.EncodeToString(scanfixture.CorruptedGzip()), do
 	if corrupted == nil || len(corrupted.Corrupted) != 1 || corrupted.Corrupted[0].Relation != "public."+docs || corrupted.Corrupted[0].Values != 2 {
 		t.Fatalf("corruption must include damaged insert and update, excluding intact inserts: %+v", corrupted)
 	}
+	if corrupted.RowsCorrupted == nil || *corrupted.RowsCorrupted != 2 || corrupted.Observed == nil || corrupted.Observed.FirstDestructive == nil || corrupted.Observed.LastDestructive == nil {
+		t.Fatalf("corruption must retain distinct rows and confirmed commit times: %+v", corrupted)
+	}
 	left, _ := os.ReadDir(scratch)
 	if len(left) != 0 {
 		t.Errorf("%d sample file(s) left for the detector", len(left))

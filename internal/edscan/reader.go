@@ -2,7 +2,6 @@ package edscan
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -167,37 +166,53 @@ func scanTable(ctx context.Context, tx pgx.Tx, table Table, work Work, a content
 	}
 	buffers := map[content.Column][]string{}
 	sizes := map[content.Column]int{}
-	flush := func(col content.Column) error {
+	flush := func(col content.Column, final bool) error {
+		end, retained := len(buffers[col]), 0
+		if !final {
+			for end > 0 && retained < a.MinBytes {
+				end--
+				retained += content.ValueBytes(buffers[col][end])
+			}
+			if sizes[col]-retained < a.MinBytes {
+				return nil
+			}
+		}
 		if sizes[col] == 0 {
 			return nil
 		}
-		if sizes[col] < content.DefaultMinBytes {
+		if sizes[col] < a.MinBytes {
 			result.incomplete = true
 			result.Outcome = merge(result.Outcome, "inconclusive")
-			result.Detail = "Some column data was below the detector's minimum size."
+			if result.Outcome != "detected" {
+				result.Detail = fmt.Sprintf("Column %s contains %d bytes, below the detector minimum of %d bytes.", col.Column, sizes[col], a.MinBytes)
+			}
 			return nil
 		}
-		// No thinning: the chunk fits MaxBytes, so the stream's decoding and ED call are reused without sampling.
-		v, e := a.Analyze(ctx, map[content.Column][]string{col: buffers[col]}, nil, map[string]bool{col.Relation: true})
+		// Keep a testable tail across batches; never sample complete scan chunks.
+		chunkAnalyzer := a
+		chunkAnalyzer.MaxBytes = content.DefaultMaxBytes + maxCell
+		verdict, e := chunkAnalyzer.AnalyzeCompleteColumn(ctx, col, buffers[col][:end])
 		if e != nil {
 			return e
 		}
-		answer := v.Answers[col.Relation+"."+col.Column]
+		answer := string(verdict.Classification)
 		if answer == string(ed.Encrypted) {
 			result.Outcome = "detected"
 			result.Detail = "Encrypted values found in column " + col.Column
 		} else if answer != string(ed.NotEncrypted) {
 			result.incomplete = true
 			result.Outcome = merge(result.Outcome, "inconclusive")
-			result.Detail = "ED could not classify all column data."
+			if result.Outcome != "detected" {
+				result.Detail = "ED could not classify all column data."
+			}
 		}
-		buffers[col] = nil
-		sizes[col] = 0
+		buffers[col] = append([]string(nil), buffers[col][end:]...)
+		sizes[col] = retained
 		return nil
 	}
 	for {
 		batchStart := time.Now()
-		rows, e := tx.Query(ctx, fmt.Sprintf("FETCH FORWARD %d FROM ed_scan_cursor", work.BatchRows))
+		rows, e := tx.Query(ctx, fmt.Sprintf("FETCH FORWARD %d FROM ed_scan_cursor", work.BatchRows), pgx.QueryExecModeExec)
 		if e != nil {
 			return result, e
 		}
@@ -213,19 +228,16 @@ func scanTable(ctx context.Context, tx pgx.Tx, table Table, work Work, a content
 				if values[i*2+1] == true {
 					result.incomplete = true
 					result.Outcome = merge(result.Outcome, "inconclusive")
-					result.Detail = "Oversized values were excluded to bound resource use."
+					if result.Outcome != "detected" {
+						result.Detail = "Oversized values were excluded to bound resource use."
+					}
 				}
 				if values[i*2] == nil {
 					continue
 				}
 				v := values[i*2].(string)
-				// Hex decode only to size the same decoded content.Blobs bytes.
-				bytes := len(v)
-				if strings.HasPrefix(v, `\x`) {
-					if b, e := hex.DecodeString(v[2:]); e == nil {
-						bytes = len(b)
-					}
-				}
+				// Size the same decoded bytes the encryption analyzer will test.
+				bytes := content.ValueBytes(v)
 				if bytes == 0 {
 					continue
 				}
@@ -253,7 +265,7 @@ func scanTable(ctx context.Context, tx pgx.Tx, table Table, work Work, a content
 				sizes[col] += bytes
 				batchBytes += int64(bytes)
 				if sizes[col] >= content.DefaultMaxBytes {
-					if e = flush(col); e != nil {
+					if e = flush(col, false); e != nil {
 						rows.Close()
 						return result, e
 					}
@@ -270,7 +282,7 @@ func scanTable(ctx context.Context, tx pgx.Tx, table Table, work Work, a content
 		// FETCH results are closed before ED or HTTP work, keeping pgx's protocol usable.
 		for col := range buffers {
 			if sizes[col] >= maxCell {
-				if e = flush(col); e != nil {
+				if e = flush(col, false); e != nil {
 					return result, e
 				}
 			}
@@ -297,7 +309,7 @@ func scanTable(ctx context.Context, tx pgx.Tx, table Table, work Work, a content
 		}
 	}
 	for col := range buffers {
-		if err = flush(col); err != nil {
+		if err = flush(col, true); err != nil {
 			return result, err
 		}
 	}

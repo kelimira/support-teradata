@@ -11,6 +11,7 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
 	"github.com/elastio/database-monitoring-agent/internal/features"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
+	"sort"
 )
 
 // Window is everything a verdict depends on.
@@ -75,6 +76,28 @@ func Findings(w Window) []rules.Finding {
 		}
 	}
 	if c, ok := rules.EvaluateCorruption(w.Config.Corrupted); ok {
+		commits := map[uint64]bool{}
+		for _, col := range w.Config.Corrupted {
+			for _, commit := range col.Commits {
+				commits[commit] = true
+			}
+		}
+		observed := &rules.Observed{}
+		ordered := append([]evidence.Envelope(nil), w.Envelopes...)
+		sort.Slice(ordered, func(i, j int) bool { return ordered[i].Commit.Ordinal < ordered[j].Commit.Ordinal })
+		for _, envelope := range ordered {
+			if commits[envelope.Commit.Ordinal] {
+				point := &rules.Point{TransactionRef: envelope.TransactionRef, CommitPosition: envelope.Commit.Raw, CommitTime: envelope.CommitTime.String()}
+				if observed.FirstDestructive == nil {
+					observed.FirstDestructive = point
+				}
+				observed.LastDestructive = point
+				observed.Transactions++
+			}
+		}
+		if observed.Transactions > 0 {
+			c.Observed = observed
+		}
 		out = append(out, c.WithIdentity(w.SourceID))
 	}
 	if o, ok := rules.EvaluateOversized(w.Envelopes); ok {
