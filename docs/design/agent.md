@@ -74,6 +74,27 @@ That is less than the true quiet time, because the open window's last commit
 predates the connection. So a window can close late but never early, and
 never while a transaction that belongs in it may still be in the backlog.
 
+*Correction, 2026-10-02 (#21).* The account of orders-uat above is wrong in
+its cause. The server's records show no window was open at either replacement:
+the last heartbeat before each (0.1.8 at 17:35 on 10-01, 31c904c at 17:52 on
+10-02) reports the ledger's position equal to its acknowledged one, and the
+last accepted window ends exactly there (31/401465A8 on 10-01). The 64 MB seen
+after the 10-02 upgrade is the five-minute archive switch RDS makes on an idle
+instance, which a healthy slot shows all day; a transaction committed at
+17:56:23, two minutes after the start, and the slot was released a minute
+later as usual. What held the 10-01 slot is not established. Against a real
+walsender -- PostgreSQL 15, PostgreSQL 16, and the same RDS instance with the
+production intervals -- both 0.1.9 and the current agent release a restarted
+idle slot, with a window carried and without: a carried window's last
+transaction is redelivered, because the stream resumes at its commit position,
+so quiet time counts from that delivery and `CaughtUp` is not what closes it.
+`TestLiveARestartedAgentClosesTheWindowItCarriedWithoutAWrite` and
+`TestLiveARestartedAgentAdvancesAnIdleSlotWithoutAWrite`
+(`internal/agent/live_restart_test.go`) hold that, with nothing written after
+the restart: the slot's `restart_lsn`, the end of what the issue measured as
+held (`pg_current_wal_lsn() - restart_lsn`), must pass everything written
+before it. They run in CI.
+
 **A refused token.** 401 and 403 are terminal for reporting and never for the
 stream. The stream keeps reading into the ledger, the windower fails each tick
 and says so once a minute, nothing is acknowledged past the floor, and the
@@ -369,5 +390,16 @@ run the verified digest from whichever registry served it, since the local
 image cache keeps a restart independent of that registry. ECS task definitions
 always name ECR Public at the verified digest, because Fargate pulls again on
 every task start and a task definition must not depend on the registry, or on
-a credential that expires in an hour. The full behaviour is in
-[`deploy/updater/README.md`](../../deploy/updater/README.md).
+a credential that expires in an hour.
+
+On ECS the updater is its own image, `elastio-database-monitoring-updater`,
+which the Terraform module runs as a second service beside the agent and
+release CI publishes exactly like the agent (both ECR Public registries, the
+private release ECR at the same digest, signed). Fargate has no Docker daemon,
+so that mode is daemonless: `crane` resolves digests, `cosign` verifies them,
+both reading a throwaway `DOCKER_CONFIG` whose auth entry is written directly
+rather than by `docker login`, and boto3 registers the task definition. The
+updater needs the agent id in its configuration: the server has no route that
+returns it for a token alone, and the only one that returns it at all is the
+agent's own registration, which the updater must not imitate. The full
+behaviour is in [`deploy/updater/README.md`](../../deploy/updater/README.md).

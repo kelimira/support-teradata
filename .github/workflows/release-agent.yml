@@ -54,6 +54,21 @@ name: Release agent
 # Failing to publish the private copy fails the release: the registry is a
 # supported pull path, not best effort.
 #
+# The same job, as a second matrix entry, publishes the updater image,
+# elastio-database-monitoring-updater, built from deploy/updater: the
+# deployment updater as a container, which the Fargate module runs as a second
+# service beside the agent. Same tags, same registries, same signature, same
+# private copy:
+#
+#   tag agent-vX.Y.Z  -> public.ecr.aws/elastio/elastio-database-monitoring-updater:X.Y.Z, :latest
+#   push to master    -> public.ecr.aws/elastio-development/elastio-database-monitoring-updater:X.Y.Z-dev.<run>,
+#                        :master-<shortsha>, :latest
+#
+# Before it is built, the channel's signing PUBLIC key is read from the KMS key
+# that signs everything here (cosign public-key) into deploy/updater/keys, so
+# an updater built for a channel trusts that channel's signatures and nothing
+# else. Only the agent entry creates the GitHub release and registers a version.
+#
 # Two AWS accounts are involved. The push goes to 648105227319 through
 # GitHub-OIDC-DbmonAgent-ECR-{Dev,Prod}-RW (by ref), and the signing key lives in the artifacts
 # account. Docker's login outlives the AWS session that produced it, so each
@@ -104,12 +119,26 @@ defaults:
 
 jobs:
   publish:
-    name: Build, push and sign image
+    name: Build, push and sign ${{ matrix.image }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
       id-token: write
+    strategy:
+      # One failing image must not leave the other half-published: each
+      # entry is complete on its own, and a rerun repairs either.
+      fail-fast: false
+      matrix:
+        include:
+          - image: elastio-database-monitoring-agent
+            context: .
+            release: true
+          - image: elastio-database-monitoring-updater
+            context: deploy/updater
+            release: false
+    env:
+      IMAGE_NAME: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
 
@@ -146,6 +175,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Check release metadata configuration
+        if: matrix.release
         env:
           VERSIONS_API_URL: ${{ vars.VERSIONS_API_URL }}
           VERSIONS_API_TOKEN: ${{ secrets.VERSIONS_API_TOKEN }}
@@ -174,6 +204,16 @@ jobs:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: us-east-1
 
+      # The updater trusts the key that signs this channel's images, read from
+      # KMS by the same credentials that will sign them.
+      - name: Bake the channel's signing public key into the updater
+        if: matrix.image == 'elastio-database-monitoring-updater'
+        run: |
+          channel=development
+          [[ "$GITHUB_REF" == refs/tags/agent-v* ]] && channel=production
+          cosign public-key --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" > "deploy/updater/keys/cosign-${channel}.pub"
+          grep -q 'BEGIN PUBLIC KEY' "deploy/updater/keys/cosign-${channel}.pub" || { echo "::error::no public key read from the signing key"; exit 1; }
+
       # ECR Public is always us-east-1.
       - name: Log in to ECR Public
         run: |
@@ -184,7 +224,7 @@ jobs:
         id: build
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.context }}
           platforms: linux/amd64,linux/arm64
           push: true
           # A plain two-platform manifest list: no attestation entries, which
@@ -264,6 +304,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish release notes and register the signed version
+        if: matrix.release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.meta.outputs.version }}

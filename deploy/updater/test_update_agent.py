@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import importlib.util
 import io
@@ -59,9 +60,10 @@ CREDENTIAL = {
 class Fleet:
     """A fake Elastio, Docker and cosign that record everything the updater does."""
 
-    def __init__(self, credential=CREDENTIAL, login_fails=False, verify_fails=(), version="2.0.0"):
+    def __init__(self, credential=CREDENTIAL, login_fails=False, verify_fails=(), version="2.0.0", crane_fails=()):
         self.credential = credential
         self.login_fails = login_fails
+        self.crane_fails = crane_fails
         self.verify_fails = verify_fails
         self.version = version
         self.calls = []
@@ -96,11 +98,38 @@ class Fleet:
         if args[:3] == ("docker", "image", "inspect"):
             repository = args[3].rsplit(":", 1)[0]
             return json.dumps([{"Config": {"Labels": {"org.opencontainers.image.version": self.version}}, "RepoDigests": [repository + "@" + DIGEST]}])
+        if args[0] == "crane":
+            # No daemon: the registry's auth must already be in the throwaway
+            # config, written directly, because nothing logs in.
+            reference = args[2]
+            assert PASSWORD not in json.dumps(args), "the password never goes on a command line"
+            if reference.startswith(REGISTRY):
+                self.assert_written_auth(config)
+            if any(reference.startswith(prefix) for prefix in self.crane_fails):
+                raise RuntimeError("crane operation failed; inspect deployment logs")
+            if args[1] == "digest":
+                assert reference.endswith(":latest")
+                return DIGEST + "\n"
+            if args[1] == "config":
+                assert reference.endswith("@" + DIGEST), "the version is read at the digest that is verified"
+                return json.dumps({"architecture": "arm64", "config": {"Labels": {"org.opencontainers.image.version": self.version}}})
         if args[:2] == ("cosign", "verify"):
+            if args[-1].startswith(REGISTRY) and config not in self.configs:
+                self.assert_written_auth(config)
             if any(args[-1].startswith(prefix) for prefix in self.verify_fails):
                 raise RuntimeError("cosign operation failed; inspect deployment logs")
             return "[]"
         raise AssertionError(args)
+
+    def assert_written_auth(self, config):
+        assert config and os.path.isdir(config), "a registry read needs the throwaway DOCKER_CONFIG"
+        path = pathlib.Path(config) / "config.json"
+        assert oct(path.stat().st_mode & 0o777) == oct(0o600), "the config holding the password is private"
+        assert oct(pathlib.Path(config).stat().st_mode & 0o777) == oct(0o700)
+        auth = base64.b64encode(f"dbagent:{PASSWORD}".encode()).decode()
+        assert json.loads(path.read_text()) == {"auths": {REGISTRY: {"auth": auth}}}, "auth is written directly, nothing else"
+        if config not in self.configs:
+            self.configs.append(config)
 
     @contextlib.contextmanager
     def run(self):
@@ -161,15 +190,19 @@ class RegistryPath(unittest.TestCase):
     def test_each_failure_falls_back_to_ecr_public_and_names_the_step(self):
         unavailable = urllib.error.HTTPError("https://elastio/update/pull-credential", 503, "Service Unavailable", {},
                                              io.BytesIO(json.dumps({"error": "registry down", "fallback": CREDENTIAL["fallback"]}).encode()))
+        everywhere = ("docker", "vm", "ecs")
         cases = {
-            "pull-credential (HTTP 503)": dict(credential=unavailable),
-            "pull-credential (Elastio unreachable)": dict(credential=urllib.error.URLError("connection refused")),
-            "registry login": dict(login_fails=True),
-            "signature verification through the registry": dict(verify_fails=(REGISTRY,)),
-            "pull-credential (unexpected image)": dict(credential=dict(CREDENTIAL, images={"agent": REGISTRY + "/production/elastio-database-monitoring-agent"})),
+            "pull-credential (HTTP 503)": (dict(credential=unavailable), everywhere),
+            "pull-credential (Elastio unreachable)": (dict(credential=urllib.error.URLError("connection refused")), everywhere),
+            # Docker logs in; ECS has no daemon and nothing to log in to, so
+            # a refused credential shows when crane first reads the registry.
+            "registry login": (dict(login_fails=True), ("docker", "vm")),
+            "registry resolve": (dict(crane_fails=(REGISTRY,)), ("ecs",)),
+            "signature verification through the registry": (dict(verify_fails=(REGISTRY,)), everywhere),
+            "pull-credential (unexpected image)": (dict(credential=dict(CREDENTIAL, images={"agent": REGISTRY + "/production/elastio-database-monitoring-agent"})), everywhere),
         }
-        for step, fault in cases.items():
-            for deployment in ("docker", "vm", "ecs"):
+        for step, (fault, deployments) in cases.items():
+            for deployment in deployments:
                 with self.subTest(step=step, deployment=deployment):
                     fleet = Fleet(**fault)
                     self.assertEqual(fleet.deploy(deployment), PUBLIC + "@" + DIGEST)
@@ -214,6 +247,160 @@ class RegistryPath(unittest.TestCase):
             updater.command("python3", "-c", "import sys; print(sys.stdin.read()); sys.exit(1)", stdin=PASSWORD)
         self.assertNotIn(PASSWORD, str(raised.exception))
         self.assertEqual(updater.command("python3", "-c", "import sys; print(sys.stdin.read(), end='')", stdin="x"), "x")
+
+
+class Daemonless(unittest.TestCase):
+    """ECS: Fargate has no Docker daemon, so the updater must never need one."""
+
+    def test_ecs_never_calls_docker(self):
+        for fault in (dict(), dict(credential=urllib.error.URLError("down")), dict(crane_fails=(REGISTRY,)), dict(verify_fails=(REGISTRY,))):
+            with self.subTest(fault=fault):
+                fleet = Fleet(**fault)
+                self.assertEqual(fleet.deploy("ecs"), PUBLIC + "@" + DIGEST)
+                self.assertFalse([call for call in fleet.calls if call[0] == "docker"], "no daemon on Fargate")
+                fleet.assert_never_leaked(self)
+
+    def test_ecs_reads_through_the_registry_with_auth_written_directly(self):
+        fleet = Fleet()
+        self.assertEqual(fleet.deploy("ecs"), PUBLIC + "@" + DIGEST)
+        crane = [call[:3] for call in fleet.calls if call[0] == "crane"]
+        self.assertEqual(crane, [("crane", "digest", PRIVATE + ":latest"), ("crane", "config", PRIVATE + "@" + DIGEST)])
+        self.assertEqual(len(fleet.configs), 1, "one throwaway config per update")
+        fleet.assert_never_leaked(self)
+
+    def test_ecs_fallback_reads_ecr_public_anonymously(self):
+        fleet = Fleet(credential=urllib.error.URLError("down"))
+        fleet.deploy("ecs")
+        crane = [call[:3] for call in fleet.calls if call[0] == "crane"]
+        self.assertEqual(crane, [("crane", "digest", PUBLIC + ":latest"), ("crane", "config", PUBLIC + "@" + DIGEST)])
+        self.assertEqual(fleet.configs, [], "nothing to authenticate to ECR Public with")
+
+    def test_an_image_without_a_version_label_is_refused(self):
+        fleet = Fleet(version=None, credential=urllib.error.URLError("down"))
+        self.assertIsNone(fleet.deploy("ecs"))
+        self.assertEqual(fleet.reports[-1]["status"], "failed")
+
+    def test_registry_config_is_private_and_removed(self):
+        with updater.registry_config(REGISTRY, "dbagent", PASSWORD) as env:
+            directory = pathlib.Path(env["DOCKER_CONFIG"])
+            config = directory / "config.json"
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            auth = json.loads(config.read_text())["auths"][REGISTRY]["auth"]
+            self.assertEqual(base64.b64decode(auth).decode(), "dbagent:" + PASSWORD)
+        self.assertFalse(directory.exists())
+        with self.assertRaises(ValueError):
+            with updater.registry_config(REGISTRY, "dbagent", PASSWORD) as env:
+                directory = pathlib.Path(env["DOCKER_CONFIG"])
+                raise ValueError("update failed")
+        self.assertFalse(directory.exists(), "removed on failure too")
+
+
+class FakeECS:
+    def __init__(self, containers=("elastio-dbmon-agent", "elastio-dbmon-ed"), services=1):
+        self.calls = []
+        self.containers = containers
+        self.services = services
+
+    def describe_services(self, cluster, services):
+        self.calls.append(("describe_services", cluster, tuple(services)))
+        arn = "arn:aws:ecs:us-east-1:111122223333:task-definition/orders-uat:7"
+        return {"services": [{"serviceName": services[0], "taskDefinition": arn}] * self.services}
+
+    def describe_task_definition(self, taskDefinition):
+        self.calls.append(("describe_task_definition", taskDefinition))
+        return {"taskDefinition": {
+            "taskDefinitionArn": taskDefinition, "revision": 7, "status": "ACTIVE", "family": "orders-uat",
+            "requiresAttributes": [], "compatibilities": ["FARGATE"], "registeredAt": "then", "registeredBy": "someone",
+            "taskRoleArn": "arn:aws:iam::111122223333:role/agent-task", "executionRoleArn": "arn:aws:iam::111122223333:role/agent-exec",
+            "cpu": "512", "memory": "1024", "networkMode": "awsvpc",
+            "containerDefinitions": [
+                {"name": name, "image": "public.ecr.aws/elastio/" + name + ":old",
+                 "secrets": [{"name": "ELASTIO_DBMON_API_KEY", "valueFrom": "arn:aws:secretsmanager:us-east-1:111122223333:secret:key"}]}
+                for name in self.containers],
+        }}
+
+    def register_task_definition(self, **task):
+        self.calls.append(("register_task_definition", task))
+        return {"taskDefinition": {"taskDefinitionArn": "arn:aws:ecs:us-east-1:111122223333:task-definition/orders-uat:8"}}
+
+    def update_service(self, **kwargs):
+        self.calls.append(("update_service", kwargs))
+
+
+class ECSRestart(unittest.TestCase):
+    ENV = {"ELASTIO_DBMON_ECS_CLUSTER": "orders-uat", "ELASTIO_DBMON_ECS_SERVICE": "orders-uat-agent", "ELASTIO_DBMON_ECS_CONTAINER": ""}
+
+    def restart(self, ecs, image=PUBLIC + "@" + DIGEST):
+        with patch.dict(os.environ, self.ENV), patch.object(updater, "ecs_client", return_value=ecs), \
+                patch.object(updater, "command", side_effect=AssertionError("no CLI on the ECS path")):
+            updater.restart_ecs(image)
+
+    def test_only_the_agent_image_changes_and_the_full_arn_is_passed(self):
+        ecs = FakeECS()
+        self.restart(ecs)
+        registered = [c[1] for c in ecs.calls if c[0] == "register_task_definition"]
+        self.assertEqual(len(registered), 1)
+        task = registered[0]
+        for key in updater.TASK_DEFINITION_READ_ONLY:
+            self.assertNotIn(key, task)
+        images = {c["name"]: c["image"] for c in task["containerDefinitions"]}
+        self.assertEqual(images, {"elastio-dbmon-agent": PUBLIC + "@" + DIGEST, "elastio-dbmon-ed": "public.ecr.aws/elastio/elastio-dbmon-ed:old"})
+        self.assertEqual(task["taskRoleArn"], "arn:aws:iam::111122223333:role/agent-task")
+        self.assertEqual(task["containerDefinitions"][0]["secrets"][0]["name"], "ELASTIO_DBMON_API_KEY")
+        # The module's IAM condition matches family:revision, so the full ARN.
+        self.assertEqual(ecs.calls[-1], ("update_service", {"cluster": "orders-uat", "service": "orders-uat-agent",
+                                                             "taskDefinition": "arn:aws:ecs:us-east-1:111122223333:task-definition/orders-uat:8"}))
+
+    def test_a_missing_container_or_service_changes_nothing(self):
+        for ecs in (FakeECS(containers=("something-else",)), FakeECS(services=0)):
+            with self.subTest(calls=ecs.containers):
+                with self.assertRaises(RuntimeError):
+                    self.restart(ecs)
+                self.assertFalse([c for c in ecs.calls if c[0] in ("register_task_definition", "update_service")])
+
+
+class Configuration(unittest.TestCase):
+    def test_an_empty_agent_id_is_unset_and_nothing_is_asked(self):
+        for value in ("", "   "):
+            with self.subTest(value=repr(value)):
+                output = io.StringIO()
+                asked = []
+                with patch.dict(os.environ, {"ELASTIO_DBMON_DEPLOYMENT": "ecs", "ELASTIO_DBMON_AGENT_ID": value}), \
+                        patch.object(updater.urllib.request, "urlopen", side_effect=lambda *a, **k: asked.append(a)), \
+                        patch.object(updater.time, "sleep", side_effect=KeyboardInterrupt), contextlib.redirect_stdout(output):
+                    with self.assertRaises(KeyboardInterrupt):
+                        updater.main()
+                self.assertEqual(asked, [], "no request may name an empty agent")
+                self.assertIn("ELASTIO_DBMON_AGENT_ID is empty", output.getvalue())
+
+    def test_a_configured_agent_id_reaches_elastio(self):
+        with patch.dict(os.environ, {"ELASTIO_DBMON_AGENT_ID": " f47c5278 ", "ELASTIO_DBMON_SERVER_URL": "https://elastio/agent/", "ELASTIO_DBMON_API_KEY": "t"}):
+            seen = []
+            def urlopen(request, timeout):
+                seen.append(request.full_url)
+                raise urllib.error.URLError("stop")
+            with patch.object(updater.urllib.request, "urlopen", side_effect=urlopen):
+                with self.assertRaises(urllib.error.URLError):
+                    updater.api("/update/work")
+        self.assertEqual(seen, ["https://elastio/agent/agents/f47c5278/update/work"])
+
+    def test_the_signing_key_defaults_to_the_one_baked_for_the_channel(self):
+        with tempfile.TemporaryDirectory() as keys:
+            for name in ("cosign-production.pub", "cosign-development.pub"):
+                (pathlib.Path(keys) / name).write_text(name)
+            with patch.object(updater, "BAKED_KEYS", pathlib.Path(keys)):
+                for channel in ("production", "development"):
+                    with patch.dict(os.environ, {"ELASTIO_DBMON_UPDATE_CHANNEL": channel, "ELASTIO_DBMON_UPDATE_PUBLIC_KEY": ""}):
+                        self.assertEqual(updater.signing_key().name, f"cosign-{channel}.pub")
+                override = pathlib.Path(keys) / "mine.pub"
+                override.write_text("x")
+                with patch.dict(os.environ, {"ELASTIO_DBMON_UPDATE_PUBLIC_KEY": str(override)}):
+                    self.assertEqual(updater.signing_key(), override)
+            with patch.object(updater, "BAKED_KEYS", pathlib.Path(keys) / "absent"), \
+                    patch.dict(os.environ, {"ELASTIO_DBMON_UPDATE_CHANNEL": "production", "ELASTIO_DBMON_UPDATE_PUBLIC_KEY": ""}):
+                with self.assertRaises(RuntimeError):
+                    updater.signing_key()
 
 
 if __name__ == "__main__":

@@ -9,13 +9,20 @@ the resolved version. The UI never sends an executable, image URL or version.
 Required environment:
 
 - `ELASTIO_DBMON_SERVER_URL`: agent API base, ending in `/database-monitoring/agent`.
-- `ELASTIO_DBMON_AGENT_ID`: primary deployment identity shown in Elastio.
+- `ELASTIO_DBMON_AGENT_ID`: the agent's id in Elastio; the agent logs it on every
+  start as `registered as <id>`. Empty
+  is treated as unset: the updater asks Elastio nothing and says, every five
+  minutes, that the id is missing. It cannot be discovered: Elastio's only
+  route that returns an agent id is the agent's own `/register`, which takes
+  the agent's full registration, and an updater re-registering on the agent's
+  behalf would be rewriting the agent's identity. Copy the id from Elastio once
+  the agent has registered.
 - `ELASTIO_DBMON_API_KEY`: existing deployment token; store with your secret manager.
-- `ELASTIO_DBMON_UPDATE_PUBLIC_KEY`: local file containing the trusted Elastio artifact signing public key for this channel.
+- `ELASTIO_DBMON_UPDATE_PUBLIC_KEY`: local file containing the trusted Elastio artifact signing public key for this channel. The updater image carries its channel's key (`/etc/elastio-dbmon/keys/cosign-<channel>.pub`) and uses it when this is unset.
 - `ELASTIO_DBMON_DEPLOYMENT`: `ecs`, `docker` or `vm`.
 - `ELASTIO_DBMON_UPDATE_CHANNEL`: `production` (default) or `development` for UAT.
 
-The updater needs Python 3.10+, Docker, cosign, and network access to Elastio,
+On a host, the updater needs Python 3.10+, Docker, cosign, and network access to Elastio,
 to Elastio's image registry (`registry.devops.elastio.us`, or your appliance's
 own registry) and to public ECR. It resolves the selected channel's `latest`
 image to an immutable digest and verifies that digest with the configured
@@ -30,12 +37,16 @@ Each update tries the registry first and falls back to ECR Public:
 1. **Registry.** The updater asks Elastio for a pull credential
    (`POST …/agents/{agent_id}/update/pull-credential`, with the same agent
    token). Elastio returns a short-lived, pull-only credential scoped to the
-   agent and encryption-detector images of this channel. The updater logs
-   Docker in with it inside a throwaway `DOCKER_CONFIG` directory, which is
-   removed whether the update succeeds or fails, pulls `latest`, and runs
-   `cosign verify` on the resolved digest through the registry. The password
-   reaches Docker on standard input only; it never appears on a command line,
-   in a log line or in a job report.
+   agent and encryption-detector images of this channel. The updater puts it
+   in a throwaway `DOCKER_CONFIG` directory, which is removed whether the
+   update succeeds or fails, resolves `latest` to a digest, and runs
+   `cosign verify` on that digest through the registry. Docker and VM
+   deployments log Docker in there and pull; the password reaches Docker on
+   standard input only. ECS has no daemon (below): the auth entry is written
+   straight into the directory's `config.json` (mode 0600, directory 0700) for
+   `crane` and `cosign` to read, so no `docker login` runs and no credential
+   helper or store is ever involved. Either way it never appears on a command
+   line, in a log line or in a job report.
 2. **ECR Public.** If any of that fails -- Elastio answers 503 or cannot be
    reached, the login is refused, the pull or the signature check fails -- the
    updater logs a warning naming the step and resolves and verifies `latest`
@@ -71,20 +82,64 @@ What is deployed is the verified digest:
 
 ## ECS/Fargate
 
-Run the updater on your deployment controller or a separate VM with Docker and
-AWS CLI. Configure `ELASTIO_DBMON_ECS_CLUSTER`, `ELASTIO_DBMON_ECS_SERVICE`,
-`ELASTIO_DBMON_ECS_CONTAINER` (default `elastio-dbmon-agent`), and AWS credentials
-through its role or normal CLI configuration. Its role needs DescribeServices,
-DescribeTaskDefinition, RegisterTaskDefinition, UpdateService and PassRole for
-only the existing task/execution roles. It copies the current task definition,
-changes only the agent image, and updates the existing service. Database secrets,
-sidecars, volumes, sizing and networking are preserved.
+The Terraform module (`elastio/elastio-stack`, `database-monitoring/terraform`)
+runs the updater for you, as a second ECS service in the agent's cluster. Apply
+the module once without it, so the agent's service exists, then set **both**:
 
-After bootstrap, set `runtime_updates = true` in the Terraform module. The
-updated module reads the service's currently deployed images before applying a
-size change, so an older Terraform image pin cannot undo a UI upgrade. The ECS
-service must exist before enabling this setting. Upgrade the module before
-enabling automatic updates for a Terraform-managed deployment.
+```hcl
+runtime_updates = true
+updater         = true
+agent_id        = "<the id the agent logs as: registered as <id>>"
+```
+
+The module refuses `updater = true` without `runtime_updates = true` or without
+a UUID `agent_id` (elastio/elastio-stack#129), and `runtime_updates` needs the
+service to exist already, hence the two applies. Run outside the module with an
+empty id, the updater runs and does nothing but say so every five minutes.
+
+The service runs the updater image,
+`public.ecr.aws/elastio/elastio-database-monitoring-updater` (production,
+tagged with the release version) or
+`public.ecr.aws/elastio-development/elastio-database-monitoring-updater:latest`
+(development), published and signed by the same release job as the agent. ECS
+pulls it from ECR Public for the same reason it runs the agent from there: a
+task restart must not depend on the registry. Configuration is environment
+only, plus the agent's existing API-key secret: `ELASTIO_DBMON_SERVER_URL`,
+`ELASTIO_DBMON_AGENT_ID`, `ELASTIO_DBMON_API_KEY`,
+`ELASTIO_DBMON_DEPLOYMENT=ecs`, `ELASTIO_DBMON_UPDATE_CHANNEL`,
+`ELASTIO_DBMON_ECS_CLUSTER`, `ELASTIO_DBMON_ECS_SERVICE` and
+`ELASTIO_DBMON_ECS_CONTAINER` (empty or unset means `elastio-dbmon-agent`).
+
+**Daemonless.** Fargate has no Docker daemon, so the ECS mode uses none:
+`crane digest` resolves `latest`, `crane config` reads the version label at
+that digest, `cosign verify` checks it, and boto3 rewrites the task
+definition. It copies the current task definition, changes only the agent
+container's image, registers it, and updates the service with the new
+revision's full ARN (the module's policy allows `UpdateService` only with a
+task definition named that way). Database secrets, sidecars, volumes, sizing
+and networking are preserved. Its task role needs only DescribeServices,
+DescribeTaskDefinition, RegisterTaskDefinition, UpdateService and PassRole for
+the agent's own task and execution roles, which is what the module grants.
+
+**The image.** `python:3.12-slim`, with `cosign` 2.4.1 and `crane` 0.22.1 each
+pinned by version and SHA-256, and boto3 installed with `--require-hashes`
+from [`requirements.txt`](requirements.txt). It runs as uid:gid
+**65532:65532** and writes only under **`/tmp`**: `HOME` and `TMPDIR` point
+there, and it holds the throwaway registry config and cosign's `~/.sigstore`
+cache. A task definition can therefore set `readonlyRootFilesystem` with a
+writable `/tmp` mount. Built with `docker buildx build deploy/updater`; a local
+build carries no signing key and refuses every update until
+`ELASTIO_DBMON_UPDATE_PUBLIC_KEY` names one.
+
+To run the ECS mode from your own controller instead, run `update-agent.py`
+with Python 3.10+, `crane`, `cosign` and boto3 (`pip install --require-hashes
+-r requirements.txt`), AWS credentials through its role or the normal AWS
+configuration, and the same environment.
+
+The module's `runtime_updates` reads the service's currently deployed images
+before applying a size change, so an older Terraform image pin cannot undo a
+UI upgrade. Upgrade the module before enabling automatic updates for a
+Terraform-managed deployment.
 
 ## Docker or Compose on a VM
 

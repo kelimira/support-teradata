@@ -404,6 +404,8 @@ After each image is signed on ECR Public, the release job copies it into Elastio
 
 The job logs Docker in to the release ECR first and mints the artifacts-account credentials afterwards, so cosign signs with credentials minted minutes earlier: the KMS key lives in the artifacts account and the push goes to another. How updaters choose between the registry and ECR Public, and why ECS always runs the ECR Public reference, is in [`deploy/updater/README.md`](deploy/updater/README.md).
 
+The same job publishes the updater image, `elastio-database-monitoring-updater`, built from `deploy/updater`, as a second matrix entry with the same tags, registries, signature and private copy. Before it is built, the channel's signing public key is read from the KMS key that signs the release (`cosign public-key`) into `deploy/updater/keys/`, so an updater built for a channel trusts that channel's signatures and no other. Only the agent entry creates the GitHub release and registers a version.
+
 ### Four-minute pull-request CI
 
 CI runs vet/corpus and four exhaustive Go package lanes in parallel. Every test
