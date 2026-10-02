@@ -35,6 +35,24 @@ REPO="public.ecr.aws/elastio-development/elastio-database-monitoring-ed"
 
 die() { echo "ed-server: $*" >&2; exit 1; }
 
+# ECR Public throttles anonymous pulls ("toomanyrequests: Rate exceeded"), and
+# CI starts several lanes that pull the same image at the same moment. One
+# refusal is not an absent image: retry with backoff before concluding it.
+pull() {
+  local image=$1 attempt out
+  for attempt in 1 2 3 4 5; do
+    out="$(docker pull -q "$image" 2>&1 >/dev/null)" && return 0
+    case "$out" in
+      *toomanyrequests*|*"Rate exceeded"*|*"429"*|*timeout*|*"connection reset"*) ;;
+      *) echo "$out" >&2; return 1 ;;
+    esac
+    echo "ed-server: pull of $image throttled (attempt $attempt); retrying in $((attempt * 10))s" >&2
+    sleep $((attempt * 10))
+  done
+  echo "$out" >&2
+  return 1
+}
+
 # The pinned commit, from the index: known whether or not the submodule is
 # checked out.
 pin() {
@@ -56,7 +74,7 @@ resolve() {
     image="$(cat "$ROOT/third_party/ed.image")"
     [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]] || die "ED image must be pinned by digest"
     docker image inspect "$image" >/dev/null 2>&1 ||
-      docker pull -q "$image" >/dev/null || die "could not pull the published native ED"
+      pull "$image" || die "could not pull the published native ED"
     revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
     expected="$(git -C "$ROOT" ls-tree HEAD third_party/ed | awk '{print $3}')"
     [ "$revision" = "$expected" ] || die "published ED revision $revision differs from source pin $expected"
@@ -66,7 +84,7 @@ resolve() {
   [ -n "$p" ] || die "no ED commit is pinned at third_party/ed"
   local published="$REPO:native-$p" local_tag="elastio-database-monitoring-ed:$p"
   if docker image inspect "$published" >/dev/null 2>&1 ||
-     docker pull -q "$published" >/dev/null 2>&1; then
+     pull "$published" 2>/dev/null; then
     echo "$published"; return
   fi
   if docker image inspect "$local_tag" >/dev/null 2>&1; then

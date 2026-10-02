@@ -321,7 +321,8 @@ Four choices follow, each for a reason:
   `8ball` from it for amd64 and arm64 into `elastio-bg-job`. Quell pins ED as a
   submodule, `third_party/ed`: first at the same commit (`624e66b`, 2026-09-29),
   then at `ce003e0` (2026-10-01), which binds ED's metrics port to `--host`, and
-  `release-agent.yml` builds ED's own Dockerfile from it for both platforms as
+  `release-agent.yml` builds ED's own Dockerfile from it for both platforms,
+  each on a native runner rather than under emulation, as
   `elastio-database-monitoring-ed:<commit>`. ED's team also publishes
   `elastio-ed-server`, but for amd64 only -- a gap in its publishing workflow,
   not in ED, which builds and passes the contract tests natively on arm64 --

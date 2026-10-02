@@ -23,14 +23,15 @@ name: Release agent
 # The same run publishes Elastio's encryption detector, built here from the
 # elastio/ed commit pinned at third_party/ed, the way elastio/elastio builds
 # `8ball` for elastio-bg-job (docker/elastio-ed): ED's own Dockerfile, both
-# platforms, one manifest list, signed the same way.
+# platforms, one manifest list, signed the same way. Each platform is built on
+# a native runner (ubuntu-24.04-arm for arm64), never under QEMU; see ed-plan.
 #
 #   push to master    -> public.ecr.aws/elastio-development/elastio-database-monitoring-ed:<ed-commit-12>
 #   tag agent-vX.Y.Z  -> public.ecr.aws/elastio/elastio-database-monitoring-ed:<ed-commit-12>
 #                        public.ecr.aws/elastio/elastio-database-monitoring-ed:X.Y.Z
 #
 # Keyed by the ED commit, so a push that does not move the pin finds the image
-# already there and builds nothing. elastio/ed is private: the source is
+# already there, and signed, and builds nothing. elastio/ed is private: the source is
 # fetched with a token minted from the elastio-read-app GitHub App, the same
 # org secrets elastio/elastio uses for it.
 #
@@ -72,6 +73,7 @@ jobs:
   publish:
     name: Build, push and sign image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       id-token: write
@@ -198,22 +200,60 @@ jobs:
             echo "::error::Configure VERSIONS_API_URL and VERSIONS_API_TOKEN to publish release metadata to Elastio"
             exit 1
           fi
+          # By now the image is pushed and signed. A registry that is down
+          # (network error, 5xx) is a warning, never a failed release, and
+          # registration is idempotent, so rerunning this job repairs it. A 4xx
+          # is not an outage: an expired token, a wrong URL or a refused body
+          # would otherwise leave every release green and without its notes.
+          register() {
+            local code
+            code=$(curl --silent --show-error --max-time 20 \
+              --retry 2 --retry-delay 3 --retry-connrefused \
+              --output /tmp/register-response --write-out '%{http_code}' \
+              -H "Authorization: Bearer ${VERSIONS_API_TOKEN}" -H 'Content-Type: application/json' \
+              --data-binary @"$1" "${VERSIONS_API_URL%/}/shared-services/v1/versions/register") || code=000
+            case "$code" in
+              2??) cat /tmp/register-response; echo ;;
+              4??) echo "::error::version registry refused $(jq -r .tag "$1") with HTTP ${code}: $(cat /tmp/register-response 2>/dev/null)"; return 1 ;;
+              *)   echo "::warning::version registry unavailable (HTTP ${code}) for $(jq -r .tag "$1"); rerun this job once it is reachable" ;;
+            esac
+          }
           if [[ "$channel" == development ]]; then
             # Intentionally repeat this idempotent backfill so a newly
             # configured registry can show notes for still-installed historical
             # agents. The registry preserves existing entries on conflict.
             jq -n --rawfile notes release-notes/master-31c904c.md '{channel:"development",repository:"elastio-database-monitoring-agent",tag:"master-31c904c",release_notes:$notes}' > /tmp/legacy-agent-version.json
-            curl --fail-with-body --silent --show-error -H "Authorization: Bearer ${VERSIONS_API_TOKEN}" -H 'Content-Type: application/json' --data-binary @/tmp/legacy-agent-version.json "${VERSIONS_API_URL%/}/shared-services/v1/versions/register"
+            register /tmp/legacy-agent-version.json
           fi
           jq -n --arg channel "$channel" --arg version "$VERSION" --arg digest "$DIGEST" --rawfile notes RELEASE-NOTES.md '{channel:$channel,repository:"elastio-database-monitoring-agent",tag:$version,semver:$version,digest:$digest,release_notes:$notes}' > /tmp/agent-version.json
-          curl --fail-with-body --silent --show-error -H "Authorization: Bearer ${VERSIONS_API_TOKEN}" -H 'Content-Type: application/json' --data-binary @/tmp/agent-version.json "${VERSIONS_API_URL%/}/shared-services/v1/versions/register"
+          register /tmp/agent-version.json
 
 
-  ed:
-    name: Build, push and sign the encryption detector
+  # The encryption detector, in three jobs so that no step depends on how long
+  # another took:
+  #
+  #   ed-plan     decides: build, sign an image already pushed, or skip
+  #   ed-build    one job per architecture, each on a native runner
+  #   ed-publish  merges the two digests into one manifest list and signs it,
+  #               with AWS credentials minted for that job alone
+  #
+  # arm64 used to be built under QEMU on an x86 runner. Measured in run
+  # 37004854908: cargo chef cook took 6.3 min natively and 75 min emulated,
+  # and the hour-long OIDC session expired before Sign ran. elastio/ed's own
+  # pipeline builds the same image on ubuntu-24.04-arm in about two minutes.
+  ed-plan:
+    name: Encryption detector / plan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       ED_IMAGE_NAME: elastio-database-monitoring-ed
+    outputs:
+      commit: ${{ steps.pin.outputs.commit }}
+      key: ${{ steps.pin.outputs.key }}
+      repo: ${{ steps.pin.outputs.repo }}
+      tags: ${{ steps.pin.outputs.tags }}
+      state: ${{ steps.state.outputs.state }}
+      digest: ${{ steps.state.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -258,22 +298,68 @@ jobs:
           aws ecr-public get-login-password --region us-east-1 \
             | docker login --username AWS --password-stdin "public.ecr.aws/${AWS_ECR_PUBLIC_REGISTRY}"
 
-      # On master, an ED commit already published is not built again. A
-      # release tag always pushes, because it adds the agent's version tag.
-      - name: Already published?
-        id: cached
+      # "Published" means published AND signed by the key in force. An image
+      # that was pushed and never signed (run 37004854908: the build outlived
+      # its credentials) is signed in place, not skipped -- skipping it would
+      # publish an unsigned image under a green run -- and not rebuilt, because
+      # its bytes are fine.
+      #
+      # The test is `cosign verify` against IMAGE_SIGNING_KEY_ARN, not the
+      # existence of the <repo>:sha256-<hex>.sig tag: after a key rotation the
+      # old signature is still there and would still read as signed. Any
+      # verification failure means sign, so a check that is wrong costs one
+      # redundant signature, never an unsigned release. A release tag always
+      # builds, because it pushes to the production registry and adds the
+      # agent's version tag.
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.4.1
+
+      - name: Already published and signed?
+        id: state
         env:
           IMAGE: ${{ steps.pin.outputs.repo }}:${{ steps.pin.outputs.key }}
+          REPO: ${{ steps.pin.outputs.repo }}
         run: |
-          if [[ "$GITHUB_REF" != refs/tags/agent-v* ]] && docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
-            echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "**${ED_IMAGE_NAME}** \`${IMAGE}\` already published; nothing built" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "hit=false" >> "$GITHUB_OUTPUT"
+          state=build
+          digest=""
+          if [[ "$GITHUB_REF" != refs/tags/agent-v* ]] \
+            && digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest}}' 2>/dev/null | jq -er .digest); then
+            if cosign verify --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" "${REPO}@${digest}" >/dev/null; then
+              state=skip
+              echo "**${ED_IMAGE_NAME}** \`${IMAGE}\` already published and signed; nothing built" >> "$GITHUB_STEP_SUMMARY"
+            else
+              state=sign
+              echo "::warning::${IMAGE} (${digest}) is published but not signed by the current key; signing it without rebuilding"
+            fi
           fi
+          echo "ED image: ${state}"
+          {
+            echo "state=${state}"
+            echo "digest=${digest}"
+          } >> "$GITHUB_OUTPUT"
+
+  ed-build:
+    name: Encryption detector / build ${{ matrix.arch }}
+    needs: ed-plan
+    if: needs.ed-plan.outputs.state == 'build'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # A cold native build is ~8 minutes. This bounds a hung build or a runner
+    # that never picks the job up, which would otherwise hold the release for
+    # GitHub's six-hour default.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Mint a token that can read elastio/ed
-        if: steps.cached.outputs.hit != 'true'
         id: token
         uses: actions/create-github-app-token@v2
         with:
@@ -283,9 +369,9 @@ jobs:
           repositories: ed
 
       - name: Fetch the pinned ED source
-        if: steps.cached.outputs.hit != 'true'
         env:
           TOKEN: ${{ steps.token.outputs.token }}
+          COMMIT: ${{ needs.ed-plan.outputs.commit }}
         run: |
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
             submodule update --init --depth 1 third_party/ed || {
@@ -293,43 +379,129 @@ jobs:
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
               submodule update --init third_party/ed
           }
-          test "$(git -C third_party/ed rev-parse HEAD)" = "${{ steps.pin.outputs.commit }}"
+          test "$(git -C third_party/ed rev-parse HEAD)" = "$COMMIT"
 
-      - if: steps.cached.outputs.hit != 'true'
-        uses: sigstore/cosign-installer@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Configure AWS credentials for the artifacts account
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          cosign-release: v2.4.1
-      - if: steps.cached.outputs.hit != 'true'
-        uses: docker/setup-qemu-action@v3
-      - if: steps.cached.outputs.hit != 'true'
-        uses: docker/setup-buildx-action@v3
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: us-east-1
 
+      - name: Log in to ECR Public
+        run: |
+          aws ecr-public get-login-password --region us-east-1 \
+            | docker login --username AWS --password-stdin "public.ecr.aws/${AWS_ECR_PUBLIC_REGISTRY}"
+
+      # Pushed by digest only; ed-publish names it. The GitHub Actions cache,
+      # one scope per architecture, keeps the cargo-chef dependency layer, so a
+      # pin bump that leaves Cargo.lock alone compiles only ED itself. A cache
+      # that cannot be written is not a failed build.
       - name: Build and push
-        if: steps.cached.outputs.hit != 'true'
         id: build
         uses: docker/build-push-action@v6
         with:
           context: third_party/ed
           file: third_party/ed/rust/Dockerfile
           build-args: |
-            RUSTED_VERSION=${{ steps.pin.outputs.key }}
-            RUSTED_REVISION=${{ steps.pin.outputs.commit }}
-          platforms: linux/amd64,linux/arm64
-          push: true
+            RUSTED_VERSION=${{ needs.ed-plan.outputs.key }}
+            RUSTED_REVISION=${{ needs.ed-plan.outputs.commit }}
+          platforms: linux/${{ matrix.arch }}
           provenance: false
           sbom: false
           labels: |
             org.opencontainers.image.source=https://github.com/elastio/ed
-            org.opencontainers.image.revision=${{ steps.pin.outputs.commit }}
-          tags: ${{ steps.pin.outputs.tags }}
+            org.opencontainers.image.revision=${{ needs.ed-plan.outputs.commit }}
+          outputs: type=image,name=${{ needs.ed-plan.outputs.repo }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=ed-${{ matrix.arch }}
+          cache-to: type=gha,scope=ed-${{ matrix.arch }},mode=max,ignore-error=true
 
-      - name: Sign
-        if: steps.cached.outputs.hit != 'true'
+      - name: Record the digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          REPO: ${{ steps.pin.outputs.repo }}
-          KEY: ${{ steps.pin.outputs.key }}
-          COMMIT: ${{ steps.pin.outputs.commit }}
+        run: |
+          [[ "$DIGEST" == sha256:* ]] || { echo "::error::build produced no digest"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "$DIGEST" > "$RUNNER_TEMP/digests/${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ed-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+
+  ed-publish:
+    name: Encryption detector / publish and sign
+    needs: [ed-plan, ed-build]
+    timeout-minutes: 15
+    # Runs after a build, and also when the plan found an unsigned image and
+    # ed-build was skipped for it.
+    if: >-
+      always() && needs.ed-plan.result == 'success' &&
+      (needs.ed-plan.outputs.state == 'sign' ||
+       (needs.ed-plan.outputs.state == 'build' && needs.ed-build.result == 'success'))
+    runs-on: ubuntu-latest
+    env:
+      ED_IMAGE_NAME: elastio-database-monitoring-ed
+      STATE: ${{ needs.ed-plan.outputs.state }}
+      REPO: ${{ needs.ed-plan.outputs.repo }}
+      KEY: ${{ needs.ed-plan.outputs.key }}
+      COMMIT: ${{ needs.ed-plan.outputs.commit }}
+      TAGS: ${{ needs.ed-plan.outputs.tags }}
+    steps:
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.4.1
+      - uses: docker/setup-buildx-action@v3
+
+      # Minted here, minutes before Sign, whatever the builds took.
+      - name: Configure AWS credentials for the artifacts account
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Log in to ECR Public
+        run: |
+          aws ecr-public get-login-password --region us-east-1 \
+            | docker login --username AWS --password-stdin "public.ecr.aws/${AWS_ECR_PUBLIC_REGISTRY}"
+
+      - if: env.STATE == 'build'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ed-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      # One manifest list over the two per-architecture images, under every
+      # tag. No attestation entries, which ECR Public shows as unknown/unknown.
+      - name: Manifest list
+        id: manifest
+        env:
+          PLANNED_DIGEST: ${{ needs.ed-plan.outputs.digest }}
+        run: |
+          if [[ "$STATE" == sign ]]; then
+            digest="$PLANNED_DIGEST"
+          else
+            sources=()
+            for arch in amd64 arm64; do
+              d=$(cat "$RUNNER_TEMP/digests/$arch")
+              [[ "$d" == sha256:* ]] || { echo "::error::no $arch digest"; exit 1; }
+              sources+=("${REPO}@${d}")
+            done
+            tag_args=()
+            while read -r tag; do tag_args+=(-t "$tag"); done <<<"$TAGS"
+            docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+            digest=$(docker buildx imagetools inspect "${REPO}:${KEY}" --format '{{json .Manifest}}' | jq -er .digest)
+          fi
+          [[ "$digest" == sha256:* ]] || { echo "::error::no manifest digest to sign"; exit 1; }
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
         run: |
           cosign sign --yes --recursive \
             --key "awskms:///${IMAGE_SIGNING_KEY_ARN}" \
@@ -339,5 +511,5 @@ jobs:
             "${REPO}@${DIGEST}"
           {
             echo "**${ED_IMAGE_NAME}** (elastio/ed ${COMMIT::12}, signed, \`${DIGEST}\`)"
-            while read -r tag; do echo "- \`${tag}\`"; done <<<"${{ steps.pin.outputs.tags }}"
+            while read -r tag; do echo "- \`${tag}\`"; done <<<"$TAGS"
           } >> "$GITHUB_STEP_SUMMARY"
