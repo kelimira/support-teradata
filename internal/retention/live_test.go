@@ -149,6 +149,43 @@ func TestLiveRetentionObservation(t *testing.T) {
 			t.Errorf("could not drop table %s: %v", table, err)
 		}
 	})
+
+	// HOLD restart_lsn BEHIND THE LOAD, deliberately, before writing it (#17).
+	//
+	// Step 5 needs restart_lsn to stay where it is while confirmed_flush_lsn
+	// moves, and nothing about an idle slot guarantees that. Advancing a LOGICAL
+	// slot decodes the log up to the target, and every xl_running_xacts record
+	// it passes is a point the slot may move restart_lsn to: if no transaction
+	// is in progress there, nothing before it is needed again. The server writes
+	// one at every checkpoint and from the background writer every 15 s whenever
+	// the log has moved. Land one between the load and the advance and
+	// restart_lsn follows confirmed_flush_lsn to within a record of the end --
+	// CI read 56 bytes held, and a CHECKPOINT placed there reproduces it on
+	// every run. The server genuinely released the log; the old assertion was
+	// asking it to hold something it no longer had to.
+	//
+	// An open transaction that has written is the thing the server cannot
+	// release past: decoding must restart before its first record to see it
+	// commit. So this connection writes one row and stays open across the load
+	// and the advance, which pins restart_lsn before holdFrom for as long as it
+	// is open -- whatever the checkpointer and background writer do meanwhile.
+	holder, err := pgconn.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect the transaction that holds restart_lsn: %v", err)
+	}
+	// Registered after the table's drop so it runs BEFORE it: the open
+	// transaction holds a lock the drop would otherwise wait on forever.
+	t.Cleanup(func() {
+		c, stop := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stop()
+		holder.Close(c)
+	})
+	if err := holder.Exec(ctx, fmt.Sprintf(
+		"BEGIN; INSERT INTO %s(pad) VALUES ('holds restart_lsn')", table)).Close(); err != nil {
+		t.Fatalf("open the transaction that holds restart_lsn: %v", err)
+	}
+	holdFrom := scalar("SELECT pg_current_wal_lsn()::text")
+
 	exec(fmt.Sprintf(
 		"INSERT INTO %s(pad) SELECT repeat('x', 2000) FROM generate_series(1, 20000)", table))
 
@@ -188,7 +225,26 @@ func TestLiveRetentionObservation(t *testing.T) {
 	//    relieves retention by discarding evidence. Setting up a state in a test
 	//    is not the same as reaching for it under pressure, but the distinction
 	//    is worth writing down next to the call.
+	//
+	//    On a disposable server, force the ordering that broke #17 on every run
+	//    rather than one run in a few hundred: a CHECKPOINT writes the
+	//    running_xacts record that, without the open transaction above, lets
+	//    restart_lsn catch up. Gated like the invalidation test below, because
+	//    CHECKPOINT needs privilege a shared development server may not grant.
+	if os.Getenv("QUELL_PG_DISPOSABLE") == "1" {
+		exec("CHECKPOINT")
+	}
 	exec(fmt.Sprintf("SELECT pg_replication_slot_advance('%s', pg_current_wal_lsn())", slot))
+
+	// The precondition, read from the server rather than from Observe: the log
+	// from before the load is still held. If this fails, the hold above did not
+	// hold and the assertion below would be testing the server, not this code.
+	if held := scalar(fmt.Sprintf(
+		"SELECT (restart_lsn <= '%s'::pg_lsn)::text FROM pg_replication_slots WHERE slot_name = '%s'",
+		holdFrom, slot)); held != "true" {
+		t.Fatalf("restart_lsn moved past %s, where an open transaction should have pinned it "+
+			"(server says %q); the precondition for step 5 does not hold", holdFrom, held)
+	}
 
 	advanced, err := mon.Observe(ctx, slot)
 	if err != nil {
@@ -204,6 +260,11 @@ func TestLiveRetentionObservation(t *testing.T) {
 			"want at least %d. Retention is being measured from confirmed_flush_lsn, which "+
 			"reads as zero while the server still holds everything from restart_lsn",
 			advanced.HeldBytes, wantAtLeast)
+	}
+	// Released here rather than left to cleanup, so nothing below runs with a
+	// transaction open on the server.
+	if err := holder.Exec(ctx, "ROLLBACK").Close(); err != nil {
+		t.Fatalf("ending the transaction that held restart_lsn: %v", err)
 	}
 
 	// 6. Cross-check what Observe RETURNED against an independent read of the

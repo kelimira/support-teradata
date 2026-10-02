@@ -63,7 +63,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/enrich` | 229 | 291 | Table sizes, so a row count has a denominator |
 | `internal/rules` | 2155 | 3110 | Features to a finding, or to a recorded reason for not producing one |
 | `internal/signal` | 214 | 190 | The seam to Elastio's platform |
-| `internal/retention` | 511 | 1250 | What a replication slot is costing the database |
+| `internal/retention` | 511 | 1311 | What a replication slot is costing the database |
 | `internal/supervisor` | 280 | 711 | Keeps a source running across ordinary database failures |
 | `internal/corpus` | 2804 | 1902 | 27 labelled scenarios, benign and malicious together |
 | `internal/replay` | 192 | 328 | Deterministic replay; a `Result` contains no wall-clock value |

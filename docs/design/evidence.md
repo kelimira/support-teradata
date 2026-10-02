@@ -373,6 +373,19 @@ cannot reclaim. This survived the first round of mutation testing, in code whose
 own comment named the hazard; the live test now manufactures the divergence and
 kills it.
 
+**Manufacturing it needs `restart_lsn` held, and an idle slot does not hold it.**
+Advancing a logical slot decodes up to the target, and at any `running_xacts`
+record with no transaction in progress the slot may move `restart_lsn` up to it.
+The server writes one at every checkpoint and every 15 s from the background
+writer, so one landing between the load and the advance released the log for
+real: the test read 56 bytes held and failed about one run in 125 (4 of 500
+locally; #17), and a `CHECKPOINT` placed there fails it every run. The test now
+keeps a transaction that has written open across the load and the advance —
+decoding must restart before its first record, so the server cannot release past
+it — checks that precondition against the server before asserting, and forces
+the checkpoint on a disposable server so the adversarial ordering is exercised
+every run (0 of 500 failed).
+
 **Absence is not health.** A slot that has vanished reads as zero bytes retained,
 which is exactly what a healthy idle slot reads. It gets its own level, because
 otherwise the safest-looking number in the system is also the most dangerous one:
