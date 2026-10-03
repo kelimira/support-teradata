@@ -288,7 +288,7 @@ that let this row sit at *not started* while four of its packages were on `main`
 | Enrichment | built — `internal/enrich` |
 | Live transport | built — `internal/replication`, `pgconn` only |
 | Slot-retention observation | built — `internal/retention`; what the valve *does* is an open decision |
-| Health | **partly** — `Conn.Liveness` separates a quiet database from a dead stream, which is the ambiguity health rests on. What counts as degraded is an open decision |
+| Health | **partly** — `Conn.Liveness` separates a quiet database from a dead stream, which is the ambiguity health rests on. The agent reports `degraded` after a minute in which nothing was heard, including a stream that never heard anything, and reconnects after two (#21). Those are engineering defaults, not a reviewed product policy |
 | Fault matrix | **passes** — `internal/pipeline`, seven placements across three points in the accept/acknowledge cycle; exactly-once after replaying, and no loss after resuming from the checkpoint |
 
 The **gate** is a different question and is not met. The fault matrix now passes,

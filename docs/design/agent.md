@@ -95,6 +95,50 @@ the restart: the slot's `restart_lsn`, the end of what the issue measured as
 held (`pg_current_wal_lsn() - restart_lsn`), must pass everything written
 before it. They run in CI.
 
+*Follow-up, 2026-10-03 (#21).* The server's records narrow 10-01 to a stream
+that was silent from its first second: one walsender lived from 17:38:04 to
+the invalidation at 20:19:08, kept receiving the agent's status updates, and
+never had a keepalive confirmed, while every heartbeat said `streaming`
+because nothing had ever been heard. Why the walsender sent nothing is still
+not established. What is fixed is that the agent could not notice; see the
+next paragraph.
+
+**A stream the server falls silent on.** Since every status update asks for a
+reply (31c904c), a healthy walsender answers at least every fifteen seconds
+(one and a half status intervals; `replication.Conn.keepStatus`), data or no
+data. So silence on a connected stream is never a quiet database, and the
+agent acts on it, measured from the last thing heard or, when nothing has been,
+from when the stream opened:
+
+| Silence | Heartbeat | Stream |
+|---|---|---|
+| up to `Intervals.Keepalive` (1 min) | `streaming` | kept |
+| past `Keepalive` | `degraded`: "nothing heard from the server since the stream opened 1m5s ago; reconnecting after 2m0s" (or "for 1m5s" once something was heard) | kept |
+| past `2 × Keepalive` | `unreachable` with the reason, for the backoff | closed; the supervisor reconnects with its usual backoff |
+
+A minute is four of those fifteen-second reply intervals, and PostgreSQL's own
+default `wal_sender_timeout`. The reconnect waits a second minute so that the
+server's heartbeats (every 30 s) carry the degraded state before the agent acts
+on it: a reconnect that works at once would otherwise leave no trace outside
+the agent's log. Both derive from `Keepalive`, the measure `quiet()` already
+uses for "connected in name only", so there is one number to change. The
+decision reads the wall clock, which is right: it is liveness of a connection,
+not membership of a window, so invariant 1 does not apply.
+
+The reconnect changes nothing about acknowledgement (`agent.silenceWatch`). It
+ends the stream the way any failed stream ends: what the ledger accepted stays
+accepted, nothing is confirmed that was not, and the new connection resumes
+from the ledger's position, so what the server sends again is a duplicate
+delivery the ledger already deduplicates by logical id. On 10-01 this would
+have shown `degraded` within a minute and started a new walsender within two.
+`TestLiveASilentStreamIsDegradedAndReconnected`
+(`internal/agent/live_silent_test.go`) holds it against a real walsender: a
+proxy forwards the stream's start and then drops everything the server sends,
+while the agent's status updates still reach it; the heartbeat must say
+degraded, the slot must hold while silent, and after the reconnect the idle
+slot must confirm past log written during the silence. On the previous code the
+heartbeat says `streaming` for as long as the test waits.
+
 **A refused token.** 401 and 403 are terminal for reporting and never for the
 stream. The stream keeps reading into the ledger, the windower fails each tick
 and says so once a minute, nothing is acknowledged past the floor, and the

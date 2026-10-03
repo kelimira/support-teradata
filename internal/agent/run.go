@@ -51,9 +51,13 @@ import (
 
 // Intervals are how often the agent does each of its periodic jobs.
 type Intervals struct {
-	Tick      time.Duration // read the ledger and close due windows
-	Observe   time.Duration // look at the slot, sample sizes
-	Keepalive time.Duration // how stale "last heard" may be and still mean connected
+	Tick    time.Duration // read the ledger and close due windows
+	Observe time.Duration // look at the slot, sample sizes
+	// Keepalive is how stale "last heard" may be and still mean connected.
+	// Past it the heartbeat says degraded; past twice it the agent closes
+	// the stream and reconnects (silenceWatch). A stream that has heard
+	// nothing at all is measured from when it opened.
+	Keepalive time.Duration
 	// Heartbeat overrides the interval the server hands out. Zero means the
 	// server's, which is what a deployment wants; a test wants a short one.
 	Heartbeat time.Duration
@@ -65,9 +69,22 @@ type Intervals struct {
 // holds because the connection asks for a reply on every periodic status
 // update: a walsender pings only a client that has gone quiet, and since #9
 // this one never does (replication.Conn.keepStatus).
+//
+// A minute is also four times the longest a healthy stream goes without
+// hearing a reply: the status update asks for one at least every ten
+// seconds, and is sent within half that again (replication.Conn.keepStatus).
+// So a minute of silence is never a quiet database, and the reconnect at two
+// minutes is never a healthy stream being cut.
 func DefaultIntervals() Intervals {
 	return Intervals{Tick: 5 * time.Second, Observe: time.Minute, Keepalive: time.Minute}
 }
+
+// reconnectAfter is how long a live stream may hear nothing before the agent
+// closes it and opens another: twice Keepalive. The first Keepalive of
+// silence is reported as degraded; the second is so the server's heartbeats
+// carry that degraded state before the agent acts on it. A reconnect that
+// works at once would otherwise leave no trace outside the agent's own log.
+func (iv Intervals) reconnectAfter() time.Duration { return 2 * iv.Keepalive }
 
 // retainedBudget is the slot size past which retention is reported as over
 // budget. A reporting threshold only: nothing here ever acts on a slot.
@@ -514,8 +531,11 @@ func (r *runtime) supervise(ctx context.Context, m *minimize.Minimizer) error {
 			// memory and into a restart that decodes it again.
 			b.SetBudget(r.budget)
 		}
-		clamp := &ackClamp{Replication: conn, rt: r}
+		clamp := &ackClamp{Replication: conn, rt: r, opened: time.Now()}
 		r.setLive(clamp)
+		// Closed and reconnected when the server falls silent on it; see
+		// silenceWatch.
+		watched := &silenceWatch{Replication: clamp, opened: clamp.opened, limit: r.cfg.Intervals.reconnectAfter()}
 		if t, ok := conn.(changeTransformer); ok {
 			// Minimised as each change is decoded, so an open transaction
 			// is never held with its row contents. Content analysis, when
@@ -531,9 +551,9 @@ func (r *runtime) supervise(ctx context.Context, m *minimize.Minimizer) error {
 				}
 			}
 			t.TransformChanges(transform)
-			return &minimizing{Replication: clamp, minimizer: m, atSource: true, collector: r.collector, integrity: r.integrity, on: &r.contentOn}, nil
+			return &minimizing{Replication: watched, minimizer: m, atSource: true, collector: r.collector, integrity: r.integrity, on: &r.contentOn}, nil
 		}
-		return &minimizing{Replication: clamp, minimizer: m, collector: r.collector, integrity: r.integrity, on: &r.contentOn}, nil
+		return &minimizing{Replication: watched, minimizer: m, collector: r.collector, integrity: r.integrity, on: &r.contentOn}, nil
 	}, noting{Ledger: r.led, rt: r}, supervisor.Options{
 		Observe: func(e supervisor.Event) {
 			r.setLive(nil)
@@ -761,14 +781,120 @@ func (r *runtime) status() (string, string) {
 		return protocol.StatusDegraded, r.gapDetail
 	case r.live != nil:
 		heard, _ := r.live.Liveness()
-		if !heard.IsZero() && time.Since(heard) > r.cfg.Intervals.Keepalive {
-			return protocol.StatusDegraded, fmt.Sprintf("nothing heard from the server for %s", time.Since(heard).Round(time.Second))
-		}
-		return protocol.StatusStreaming, ""
+		return streamStatus(r.live.opened, heard, time.Now(), r.cfg.Intervals)
 	case r.lastErr != nil:
 		return protocol.StatusUnreachable, r.lastErr.Error()
 	}
 	return protocol.StatusConnecting, ""
+}
+
+// streamStatus is what a live stream reports: streaming while the server has
+// been heard from within Keepalive, degraded past it.
+//
+// "Never heard" is silence too, counted from when the stream opened. It used
+// to read as streaming, which is how a successor whose walsender sent nothing
+// after START_REPLICATION reported healthy for 2h41m while its slot was
+// invalidated (orders-uat, 2026-10-01, #21). Since every status update asks
+// for a reply, a healthy stream is never silent for long, so this cannot
+// fire on a quiet database.
+//
+// now is the wall clock, and that is right here: this is liveness of a
+// connection, not membership of a window, so invariant 1 does not apply.
+func streamStatus(opened, heard, now time.Time, iv Intervals) (string, string) {
+	quiet := silence(opened, heard, now)
+	if quiet <= iv.Keepalive {
+		return protocol.StatusStreaming, ""
+	}
+	if heard.IsZero() {
+		return protocol.StatusDegraded, fmt.Sprintf("nothing heard from the server since the stream opened %s ago; reconnecting after %s",
+			quiet.Round(time.Second), iv.reconnectAfter())
+	}
+	return protocol.StatusDegraded, fmt.Sprintf("nothing heard from the server for %s; reconnecting after %s",
+		quiet.Round(time.Second), iv.reconnectAfter())
+}
+
+// silence is how long a stream has heard nothing from the server: since it
+// last heard anything, or since it opened when it never has.
+func silence(opened, heard, now time.Time) time.Duration {
+	if heard.IsZero() {
+		return now.Sub(opened)
+	}
+	return now.Sub(heard)
+}
+
+// errSilent ends a stream the server stopped talking on. The supervisor
+// treats it like any other failure: it reconnects with its backoff, from the
+// position the ledger vouches for.
+type errSilent struct {
+	quiet time.Duration
+	heard bool
+}
+
+func (e *errSilent) Error() string {
+	if !e.heard {
+		return fmt.Sprintf("nothing heard from the server in the %s since the stream opened; closing it to reconnect", e.quiet.Round(time.Second))
+	}
+	return fmt.Sprintf("nothing heard from the server for %s; closing the stream to reconnect", e.quiet.Round(time.Second))
+}
+
+// silenceWatch closes a stream the server has stopped talking on, so the
+// supervisor opens another.
+//
+// A connection the server holds open but sends nothing on is the one failure
+// nothing else notices: the status updates satisfy wal_sender_timeout, no
+// error arrives, and the slot is never advanced because no keepalive is ever
+// read. On 2026-10-01 that held a slot for 2h41m until PostgreSQL invalidated
+// it (#21). A fresh connection is a fresh walsender.
+//
+// Reconnecting changes nothing about acknowledgement. The stream ends the way
+// any failed stream ends: what the ledger has accepted stays accepted,
+// nothing is confirmed that was not, and the next connection resumes from the
+// ledger's position, so anything the server sends again is a duplicate
+// delivery the ledger already deduplicates by logical id.
+//
+// The wall clock is right here for the same reason it is in streamStatus.
+type silenceWatch struct {
+	Replication
+	opened time.Time
+	limit  time.Duration
+}
+
+func (w *silenceWatch) Envelopes(ctx context.Context) (<-chan evidence.Envelope, <-chan error) {
+	inner, cancel := context.WithCancelCause(ctx)
+	envelopes, innerErrs := w.Replication.Envelopes(inner)
+	errs := make(chan error, 1)
+
+	go func() {
+		// A quarter of the limit, so the stream ends within a quarter past it.
+		tick := time.NewTicker(max(w.limit/4, 10*time.Millisecond))
+		defer tick.Stop()
+		for {
+			select {
+			case <-inner.Done():
+				return
+			case now := <-tick.C:
+				heard, _ := w.Liveness()
+				if quiet := silence(w.opened, heard, now); quiet > w.limit {
+					cancel(&errSilent{quiet: quiet, heard: !heard.IsZero()})
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		defer close(errs)
+		// A cancelled source reports nothing, so the silence is the error.
+		err := <-innerErrs
+		var silent *errSilent
+		if errors.As(context.Cause(inner), &silent) {
+			err = silent
+		}
+		cancel(nil)
+		if err != nil {
+			errs <- err
+		}
+	}()
+	return envelopes, errs
 }
 
 // observe looks at the slot on its own connection, samples sizes, and opens
@@ -1023,6 +1149,10 @@ func (r *runtime) isDisabled() bool {
 type ackClamp struct {
 	Replication
 	rt *runtime
+
+	// opened is when the stream started, which silence is measured from
+	// until the server is first heard.
+	opened time.Time
 
 	mu    sync.Mutex
 	asked evidence.Position // highest position the pipeline asked for on this connection

@@ -311,6 +311,12 @@ database wakes somebody, too loose and a stream that died at 02:00 is noticed at
 see. Callers get the two facts. This is the same split as the retention valve
 above: measure here, decide there.
 
+The agent is one such caller, and decides: past a minute of silence it reports
+degraded, past two it reconnects, counting from the connection's opening when
+nothing has been heard ([`agent.md`](agent.md), "A stream the server falls
+silent on"). That is safe only because the connection asks for a reply on
+every status update, so a healthy one is never silent that long.
+
 Both marks are **zero** before anything arrives, rather than the connect time. A
 stream that never delivered a single frame must not look freshly healthy, which
 is exactly what initialising them to "now" would produce — a seeded mutation that

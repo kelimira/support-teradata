@@ -77,7 +77,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/sizes` | 119 | 78 | `pg_class.reltuples` per published relation, and when PostgreSQL last computed it; -1 is absent, never zero |
 | `internal/windower` | 689 | 920 | The ledger becomes judged windows; holds nothing a restart cannot rebuild, except a small log of what judged windows removed, kept beside the ledger so a stale size estimate is not read as a loss |
 | `internal/protocol` | 282 | 0 | `api/agent/openapi.yaml` as Go types; the JSON names are the contract. No logic to test |
-| `internal/agent` | 2465 | 2544 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
+| `internal/agent` | 2595 | 3020 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
 | `internal/sizing` | 86 | 52 | The arithmetic between a task's memory and the largest transaction held whole; one place, so the budget and the recommendation cannot disagree |
 | `internal/limits` | 262 | 198 | The memory and CPU the agent was given: its cgroup, the cgroups above it, or the ECS task metadata, because a Fargate task's limit is not in the container's own cgroup |
 | `internal/ed` | 347 | 504 | Elastio's encryption detector, called over its published gRPC contract the way the data plane calls it; the protobuf is hand-encoded, so the contract test runs against the real image |
@@ -87,7 +87,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/scanfixture` | 25 | 0 | Paired intact and damaged stored-value fixtures shared by the lab tool and live detector tests |
 | `internal/serverdb` | 259 | 103 | Same-server discovery, permission checks and identity-bound managed replication resources |
 
-221 Go files, 769 test functions, 27 corpus scenarios, 11 commands. Every figure in this section is recomputed by
+224 Go files, 775 test functions, 27 corpus scenarios, 11 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -315,8 +315,8 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 769 test functions,
-221 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
+people act on. The figures here: 20 captures, 27 scenarios, 775 test functions,
+224 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
 A mutation that fails to compile does not count.

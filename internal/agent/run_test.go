@@ -46,6 +46,11 @@ type scriptedSource struct {
 	lastData  time.Time
 	caughtUp  time.Time
 	closed    bool
+	// neverHeard makes the server say nothing on this stream, from the
+	// start; quietSince, when set, makes it stop saying anything then.
+	// Otherwise the server is always just heard from.
+	neverHeard bool
+	quietSince time.Time
 }
 
 func newScripted(id string) *scriptedSource {
@@ -101,7 +106,20 @@ func (s *scriptedSource) Acknowledge(_ context.Context, pos evidence.Position) e
 func (s *scriptedSource) Liveness() (time.Time, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	switch {
+	case s.neverHeard:
+		return time.Time{}, s.lastData
+	case !s.quietSince.IsZero():
+		return s.quietSince, s.lastData
+	}
 	return time.Now(), s.lastData
+}
+
+// fallSilent makes the server stop talking on this stream from now on.
+func (s *scriptedSource) fallSilent() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.quietSince = time.Now()
 }
 
 func (s *scriptedSource) CaughtUp() time.Time {
@@ -174,6 +192,9 @@ type fakeDialer struct {
 	// caughtUp makes every stream report, from the moment it opens, that it
 	// has read everything written before it did.
 	caughtUp bool
+	// silent is how many of the next streams the server never says
+	// anything on.
+	silent atomic.Int32
 
 	mu      sync.Mutex
 	sources []*scriptedSource
@@ -189,6 +210,11 @@ func (d *fakeDialer) Replicate(_ context.Context, sourceID, _ string, _ uint64, 
 	s := newScripted(sourceID)
 	if d.caughtUp {
 		s.caughtUp = time.Now()
+	}
+	if d.silent.Add(-1) >= 0 {
+		s.neverHeard = true
+	} else {
+		d.silent.Store(0)
 	}
 	d.sources = append(d.sources, s)
 	return s, nil
