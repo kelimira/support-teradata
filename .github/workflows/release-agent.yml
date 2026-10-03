@@ -648,7 +648,27 @@ jobs:
             tag_args=()
             while read -r tag; do tag_args+=(-t "$tag"); done <<<"$TAGS"
             docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
-            digest=$(docker buildx imagetools inspect "${REPO}:${KEY}" --format '{{json .Manifest}}' | jq -er .digest)
+            # The digest to sign and copy is the index just created, never a
+            # tag read back blindly: ECR Public can answer a tag with its
+            # previous value for a while, and 0.1.11 signed 0.1.10's index
+            # that way (#29). Each tag must resolve to an index of exactly
+            # the per-architecture images built above before anything is
+            # signed; the digest is that index's own bytes.
+            want=$(printf '%s\n' "${sources[@]##*@}" | sort | tr '\n' ' ')
+            digest=""
+            while read -r tag; do
+              for attempt in $(seq 1 30); do
+                raw=$(docker buildx imagetools inspect --raw "$tag" 2>/dev/null) || raw=""
+                have=$(jq -r '[.manifests[]?.digest]|sort|join(" ")' <<<"$raw" 2>/dev/null)" "
+                if [[ -n "$raw" && "$have" == "$want" ]]; then
+                  d="sha256:$(printf '%s' "$raw" | sha256sum | cut -d' ' -f1)"
+                  [[ -z "$digest" || "$digest" == "$d" ]] || { echo "::error::tags resolve to different indexes ($digest, $d)"; exit 1; }
+                  digest="$d"; break
+                fi
+                [[ $attempt == 30 ]] && { echo "::error::$tag does not resolve to the index just created"; exit 1; }
+                sleep 10
+              done
+            done <<<"$TAGS"
           fi
           [[ "$digest" == sha256:* ]] || { echo "::error::no manifest digest to sign"; exit 1; }
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"

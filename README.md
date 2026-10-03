@@ -396,7 +396,7 @@ After signing, CI registers each build's exact version, digest and notes in Elas
 
 `release-agent.yml` builds the detector image per architecture on a native runner -- `ubuntu-latest` for amd64, `ubuntu-24.04-arm` for arm64 -- pushes each by digest, and a final job merges them into one manifest list and signs it with AWS credentials minted for that job. It used to build arm64 under QEMU: in run 37004854908 `cargo chef cook` took 6.3 minutes natively and 75 emulated, and signing then failed because the one-hour OIDC session had expired. The dependency layer is kept in the GitHub Actions cache per architecture.
 
-An image counts as published only when `cosign verify` passes against the signing key in force, so a signature left by a rotated key does not count. A pushed image that does not verify is signed in place rather than skipped or rebuilt. Every release job carries a `timeout-minutes`.
+The manifest list's digest is taken from the index the job just created, after every tag resolves to an index of exactly the per-architecture images it built; a tag read back from ECR Public can briefly return its previous value, which is how 0.1.11 signed 0.1.10's index (#29). An image counts as published only when `cosign verify` passes against the signing key in force, so a signature left by a rotated key does not count. A pushed image that does not verify is signed in place rather than skipped or rebuilt. Every release job carries a `timeout-minutes`.
 
 ### Release ECR copy, for pulls through the appliance registry
 
