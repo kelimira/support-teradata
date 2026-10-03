@@ -43,7 +43,11 @@ def agent_id():
 
 def api(path, body=None):
     url = os.environ["ELASTIO_DBMON_SERVER_URL"].rstrip("/") + "/agents/" + agent_id() + path
-    headers = {"Authorization": "Bearer " + os.environ["ELASTIO_DBMON_API_KEY"], "X-Quell-Agent": "deployment-updater/1", "Content-Type": "application/json"}
+    # An explicit User-Agent: Elastio sits behind Cloudflare, whose browser
+    # integrity check refuses urllib's default ("Python-urllib/3.x") with 403,
+    # error 1010, before the request reaches Elastio (#24).
+    headers = {"Authorization": "Bearer " + os.environ["ELASTIO_DBMON_API_KEY"], "X-Quell-Agent": "deployment-updater/1",
+               "User-Agent": USER_AGENT, "Content-Type": "application/json"}
     request = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers=headers)
     with urllib.request.urlopen(request, timeout=30) as reply:
         raw = reply.read()
@@ -353,6 +357,18 @@ def update(job, deployment):
         print("Update did not complete; inspect updater and deployment status", flush=True)
 
 
+USER_AGENT = "elastio-dbmon-updater/1"
+
+
+def failure(error):
+    """What a failed poll says: enough to act on, never a URL, token or credential."""
+    if isinstance(error, urllib.error.HTTPError):
+        return f"Elastio answered HTTP {error.code}"
+    if isinstance(error, urllib.error.URLError):
+        return f"cannot reach Elastio ({type(error.reason).__name__})"
+    return f"update failed ({type(error).__name__})"
+
+
 # How often an updater without an agent id says so.
 NO_AGENT_ID_EVERY = 300
 
@@ -367,8 +383,8 @@ def main():
         except NoAgentId:
             # Stays up rather than exiting, so ECS does not restart it in a
             # loop; the fix is a configuration change, which redeploys it.
-            print("ELASTIO_DBMON_AGENT_ID is empty: copy the agent id from Elastio (Database monitoring, the "
-                  "database's agent) into the deployment's agent_id setting. Updates are off until then.", flush=True)
+            print("ELASTIO_DBMON_AGENT_ID is empty: set the deployment's agent_id to the id the agent logs on "
+                  "every start (\"registered as <id>\"). Updates are off until then.", flush=True)
             time.sleep(NO_AGENT_ID_EVERY)
             continue
         break
@@ -377,8 +393,8 @@ def main():
             job = api("/update/work?deployment=" + deployment + "&channel=" + os.environ.get("ELASTIO_DBMON_UPDATE_CHANNEL", "production"))
             if job["status"] == "queued":
                 update(job, deployment)
-        except Exception:
-            print("Updater cannot reach Elastio; retrying", flush=True)
+        except Exception as error:
+            print("Updater: " + failure(error) + "; retrying", flush=True)
         time.sleep(5)
 
 

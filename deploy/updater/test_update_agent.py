@@ -385,6 +385,41 @@ class Configuration(unittest.TestCase):
                     updater.api("/update/work")
         self.assertEqual(seen, ["https://elastio/agent/agents/f47c5278/update/work"])
 
+    def test_every_request_names_the_updater_not_python_urllib(self):
+        # Cloudflare refuses "Python-urllib/3.x" with 403, error 1010 (#24).
+        with patch.dict(os.environ, {"ELASTIO_DBMON_AGENT_ID": "a", "ELASTIO_DBMON_SERVER_URL": "https://elastio/agent", "ELASTIO_DBMON_API_KEY": "t"}):
+            seen = []
+            def urlopen(request, timeout):
+                seen.append({k.lower(): v for k, v in request.header_items()})
+                raise urllib.error.URLError("stop")
+            with patch.object(updater.urllib.request, "urlopen", side_effect=urlopen):
+                for body in (None, {"x": 1}):
+                    with self.assertRaises(urllib.error.URLError):
+                        updater.api("/update/work", body)
+        self.assertEqual(len(seen), 2)
+        for headers in seen:
+            self.assertEqual(headers.get("user-agent"), "elastio-dbmon-updater/1")
+            self.assertNotIn("python-urllib", headers.get("user-agent", "").lower())
+
+    def test_a_failed_poll_says_what_failed_and_nothing_secret(self):
+        cases = [
+            (urllib.error.HTTPError("https://elastio/agent/agents/a/update/work?deployment=ecs", 403, "Forbidden", {}, None), "Elastio answered HTTP 403"),
+            (urllib.error.URLError(TimeoutError("timed out")), "cannot reach Elastio (TimeoutError)"),
+            (RuntimeError("docker operation failed; inspect deployment logs"), "update failed (RuntimeError)"),
+        ]
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                output = io.StringIO()
+                with patch.dict(os.environ, {"ELASTIO_DBMON_DEPLOYMENT": "ecs", "ELASTIO_DBMON_AGENT_ID": "a", "ELASTIO_DBMON_API_KEY": "secret-token"}), \
+                        patch.object(updater, "api", side_effect=error), \
+                        patch.object(updater.time, "sleep", side_effect=KeyboardInterrupt), contextlib.redirect_stdout(output):
+                    with self.assertRaises(KeyboardInterrupt):
+                        updater.main()
+                said = output.getvalue()
+                self.assertIn(expected, said)
+                for secret in ("secret-token", "deployment=ecs", "https://"):
+                    self.assertNotIn(secret, said)
+
     def test_the_signing_key_defaults_to_the_one_baked_for_the_channel(self):
         with tempfile.TemporaryDirectory() as keys:
             for name in ("cosign-production.pub", "cosign-development.pub"):

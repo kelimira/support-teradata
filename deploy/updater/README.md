@@ -161,3 +161,12 @@ are preserved. Supervise the updater separately from the agent.
 After installation, the UI shows updater availability, Update to latest,
 Enable auto-upgrade, and a progress bar. A missing updater produces an explicit
 setup message, rather than a button that cannot perform a deployment.
+
+## Troubleshooting
+
+The updater logs one line per failed poll and says which kind of failure it
+was: `Elastio answered HTTP <code>` (the request reached Elastio's edge and was
+refused), `cannot reach Elastio (<reason>)` (network or TLS), or
+`update failed (<type>)` (the update itself). It never logs a URL, token or
+credential. Every request names itself `User-Agent: elastio-dbmon-updater/1`:
+Elastio's edge (Cloudflare) refuses urllib's default with 403, error 1010.
