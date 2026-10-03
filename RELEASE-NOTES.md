@@ -1,3 +1,8 @@
+# Database monitoring agent 0.1.12
+
+- If PostgreSQL stops sending anything on the replication stream, the agent now reports it as degraded after one minute and reconnects after two, instead of reporting a healthy stream while the server holds write-ahead log. Nothing is acknowledged that was not durably received, and nothing is lost or counted twice across the reconnect.
+- Release integrity: the encryption detector image is signed as built (0.1.11's detector image was published unsigned).
+
 # Database monitoring agent 0.1.11
 
 - The deployment updater now reaches Elastio: its requests carry their own User-Agent, which Elastio's edge requires. The 0.1.10 updater could not check in, so "Update to latest" never became available.
