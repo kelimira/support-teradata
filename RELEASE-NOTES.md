@@ -1,3 +1,9 @@
+# Database monitoring agent 0.1.11
+
+- The deployment updater now reaches Elastio: its requests carry their own User-Agent, which Elastio's edge requires. The 0.1.10 updater could not check in, so "Update to latest" never became available.
+- A failed updater check-in now says what failed (an HTTP status, a network error, or the update itself), without URLs or credentials.
+- Agent upgrades started from Elastio download and verify the new image through Elastio's registry, using a short-lived credential Elastio issues for this agent; public ECR remains the fallback.
+
 # Database monitoring agent 0.1.10
 
 - Separate encryption and corruption scans with progress and scan intensity controls.
