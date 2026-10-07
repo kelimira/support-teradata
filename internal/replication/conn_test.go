@@ -56,7 +56,7 @@ func keepalive(walEnd uint64, replyRequested bool) *pgproto3.CopyData {
 	b := make([]byte, 0, keepaliveSize)
 	b = append(b, keepaliveID)
 	b = binary.BigEndian.AppendUint64(b, walEnd)
-	b = binary.BigEndian.AppendUint64(b, 0) // server clock, unused
+	b = binary.BigEndian.AppendUint64(b, 0) // server clock: unset, so says nothing
 	if replyRequested {
 		b = append(b, 1)
 	} else {

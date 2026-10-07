@@ -186,6 +186,14 @@ type EncryptedColumn struct {
 	// all of it. The claim is then "encryption is present", never "every row
 	// is encrypted" -- a sample can prove the first and never the second.
 	Sampled bool `json:"sampled"`
+	// FirstCommit and LastCommit are the earliest and latest transaction
+	// that contributed a value to the verdict on this column. When Sampled,
+	// they bound the sample, and a transaction outside them may also have
+	// written to the column. Context, not identity: neither changes the
+	// finding id. Absent when the values could not be placed in a
+	// transaction of the window.
+	FirstCommit *Point `json:"first_commit,omitempty"`
+	LastCommit  *Point `json:"last_commit,omitempty"`
 }
 
 // Coverage is one observation of a hole in the record. Each observation is

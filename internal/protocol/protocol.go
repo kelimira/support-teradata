@@ -94,6 +94,13 @@ type Stream struct {
 	Confirmed   *evidence.Position `json:"confirmed,omitempty"`
 	LastHeardAt *time.Time         `json:"last_heard_at,omitempty"`
 	LastDataAt  *time.Time         `json:"last_data_at,omitempty"`
+	// LagSeconds is how far behind the primary the agent is reading: the
+	// time between the primary's clock in the latest keepalive or data frame
+	// -- when the primary sent it -- and when the agent took it off the
+	// stream. An approximation: it includes any skew between the two clocks,
+	// and a negative difference, which only skew can produce, reads as zero.
+	// Absent when nothing has arrived on this connection.
+	LagSeconds *float64 `json:"lag_seconds,omitempty"`
 }
 
 // Slot is the replication slot as the server reports it.
@@ -217,6 +224,33 @@ type JudgedWindow struct {
 	SnapshotAfter  string            `json:"snapshot_after,omitempty"`
 	Relations      []RelationCounts  `json:"relations,omitempty"`
 	Findings       []rules.Finding   `json:"findings"`
+
+	// Commits is every transaction the window judged, in commit order, with
+	// what it did to each relation in counts. Sent only for a window holding
+	// a finding whose verdict is not no_destruction, so an incident can show
+	// the commits around the destruction without the evidence; absent
+	// otherwise. At most MaxCommits, keeping those nearest the destructive
+	// ones, with CommitsTruncated set when any were left out. Counts only:
+	// no key and no value is ever in here.
+	Commits          []Commit `json:"commits,omitempty"`
+	CommitsTruncated bool     `json:"commits_truncated,omitempty"`
+}
+
+// MaxCommits bounds JudgedWindow.Commits.
+const MaxCommits = 200
+
+// Commit is one transaction of a judged window.
+type Commit struct {
+	TransactionRef string            `json:"transaction_ref"`
+	Commit         evidence.Position `json:"commit"`
+	CommitTime     time.Time         `json:"commit_time"`
+	// Destructive is true when the transaction is in the evidence of a
+	// finding in this window: it deleted, truncated, or rewrote what a
+	// finding is about.
+	Destructive bool `json:"destructive"`
+	// Relations is what this one transaction did to each relation. Never
+	// carries size_before: that is the window's, on JudgedWindow.Relations.
+	Relations []RelationCounts `json:"relations"`
 }
 
 // RelationCounts is what a window saw of one relation: the numbers behind

@@ -184,15 +184,39 @@ func (c *Collector) Discard() {
 // through, and which columns were thinned to get there. A column that was
 // thinned carries a sample of the window, and its verdict must say so.
 func (c *Collector) Take(through uint64) (map[Column][]string, map[Column]bool) {
+	values, thinned, _ := c.TakeWithCommits(through)
+	return values, thinned
+}
+
+// Span is the earliest and latest commit, by ordinal, that contributed a
+// value to what Take returned for one column. On a thinned column these are
+// the earliest and latest the sample kept: a transaction outside them may
+// also have written to the column and been passed over.
+type Span struct {
+	First, Last uint64
+}
+
+// TakeWithCommits is Take, and for each column the span of commits its
+// values came from. Ordinals only; the caller maps them to transactions.
+func (c *Collector) TakeWithCommits(through uint64) (map[Column][]string, map[Column]bool, map[Column]Span) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	values := map[Column][]string{}
 	thinned := map[Column]bool{}
+	spans := map[Column]Span{}
 	for col, s := range c.cols {
 		keep := s.items[:0]
 		for _, it := range s.items {
 			if it.commit <= through {
 				values[col] = append(values[col], it.value)
+				sp, seen := spans[col]
+				if !seen || it.commit < sp.First {
+					sp.First = it.commit
+				}
+				if it.commit > sp.Last {
+					sp.Last = it.commit
+				}
+				spans[col] = sp
 				c.held -= len(it.value)
 				s.bytes -= len(it.value)
 				continue
@@ -212,7 +236,7 @@ func (c *Collector) Take(through uint64) (map[Column][]string, map[Column]bool) 
 			delete(c.seen, ord)
 		}
 	}
-	return values, thinned
+	return values, thinned, spans
 }
 
 // Held is how many bytes of values are held, for a log line.

@@ -133,11 +133,20 @@ func TestLiveAMassDeleteIsReportedAndTheSlotAdvances(t *testing.T) {
 		}
 	}
 
+	// An ordinary write first, judged in its own window: the transaction a
+	// restore that undoes the delete would stop at.
+	exec(fmt.Sprintf("INSERT INTO %s VALUES (2001, 'before')", table))
+	windows := waitFor(t, "the insert's window", func() []protocol.JudgedWindow { return server.snapshot().windows }, func(w []protocol.JudgedWindow) bool { return len(w) >= 1 })
+	before := windows[0]
+	if before.Commits != nil {
+		t.Errorf("a window with nothing raised sent %d commits", len(before.Commits))
+	}
+
 	// Ninety per cent of the table, in one transaction.
 	exec(fmt.Sprintf("DELETE FROM %s WHERE id <= 1800", table))
 
-	windows := waitFor(t, "a judged window", func() []protocol.JudgedWindow { return server.snapshot().windows }, func(w []protocol.JudgedWindow) bool { return len(w) >= 1 })
-	win := windows[0]
+	windows = waitFor(t, "a judged window", func() []protocol.JudgedWindow { return server.snapshot().windows }, func(w []protocol.JudgedWindow) bool { return len(w) >= 2 })
+	win := windows[1]
 	found := false
 	for _, f := range win.Findings {
 		if f.Detector == rules.DetectorBulkDeletion && f.Verdict == rules.VerdictFinding {
@@ -150,6 +159,37 @@ func TestLiveAMassDeleteIsReportedAndTheSlotAdvances(t *testing.T) {
 	if win.Transactions != 1 || len(win.Relations) != 1 || win.Relations[0].Deleted != 1800 {
 		t.Errorf("window = %d transactions, relations %+v; want one transaction deleting 1800 rows", win.Transactions, win.Relations)
 	}
+
+	// The delete opened its window, so the commit before it is the insert
+	// window's last, read back from the agent's ledger with its xid and time.
+	var observed *rules.Observed
+	for _, f := range win.Findings {
+		if f.Detector == rules.DetectorBulkDeletion {
+			observed = f.Observed
+		}
+	}
+	if observed == nil || observed.LastCommitBefore == nil {
+		t.Fatalf("no last commit before on the delete: %+v", observed)
+	}
+	if p := observed.LastCommitBefore; p.CommitPosition != before.To.Raw || p.TransactionRef == "" || p.CommitTime == "" {
+		t.Errorf("last commit before = %+v, want the insert at %s with its transaction id and time", *p, before.To.Raw)
+	}
+	if n := observed.TransactionsAfterLastCommitBefore; n == nil || *n != 1 {
+		t.Errorf("transactions after the last commit before = %v, want 1", n)
+	}
+	if len(win.Commits) != 1 || !win.Commits[0].Destructive || win.Commits[0].Commit != win.To ||
+		len(win.Commits[0].Relations) != 1 || win.Commits[0].Relations[0].Deleted != 1800 {
+		t.Errorf("commits = %+v, want the one destructive delete of 1800 rows", win.Commits)
+	}
+
+	// Real keepalives carry the primary's clock, so the heartbeat reports lag.
+	waitFor(t, "a heartbeat reporting lag", func() *float64 {
+		hb := server.snapshot().heartbeats
+		if len(hb) == 0 || hb[len(hb)-1].Stream == nil {
+			return nil
+		}
+		return hb[len(hb)-1].Stream.LagSeconds
+	}, func(lag *float64) bool { return lag != nil && *lag >= 0 && *lag < 60 })
 
 	// The slot follows the accepted window, and not before: the server's
 	// confirmed position reaches the window's end.

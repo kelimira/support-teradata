@@ -752,6 +752,9 @@ func (r *runtime) heartbeatBody() protocol.Heartbeat {
 			data = data.UTC()
 			s.LastDataAt = &data
 		}
+		if clocked, ok := live.Replication.(ServerClocked); ok {
+			s.LagSeconds = lagSeconds(clocked.ServerClock())
+		}
 	}
 	h.Stream = s
 
@@ -768,6 +771,21 @@ func (r *runtime) heartbeatBody() protocol.Heartbeat {
 		h.TaskCPUMillis = &res.CPUMillis
 	}
 	return h
+}
+
+// lagSeconds is how far behind the primary the stream reads: from when the
+// primary sent the latest frame to when the agent took it. Nil when nothing
+// has arrived. Zero when the difference is negative, which only clock skew
+// between the primary and this host can produce.
+func lagSeconds(sent, received time.Time) *float64 {
+	if sent.IsZero() || received.IsZero() {
+		return nil
+	}
+	lag := received.Sub(sent).Seconds()
+	if lag < 0 {
+		lag = 0
+	}
+	return &lag
 }
 
 // status is what the heartbeat says about the stream, in one word.
@@ -1320,7 +1338,7 @@ func (r *runtime) analyse(ctx context.Context, closing []evidence.Envelope, thro
 	if through.Ordinal == r.lastThrough && r.lastThrough != 0 {
 		return r.lastVerdict
 	}
-	values, thinned := r.collector.Take(through.Ordinal)
+	values, thinned, spans := r.collector.TakeWithCommits(through.Ordinal)
 	if r.integrity != nil {
 		var err error
 		r.lastCorrupted, err = r.analyzer.AnalyzeIntegrity(ctx, r.integrity.Take(through.Ordinal))
@@ -1338,7 +1356,7 @@ func (r *runtime) analyse(ctx context.Context, closing []evidence.Envelope, thro
 			r.log.Printf("content analysis: the encryption detector judged %d column(s) of the window ending at %s: %s",
 				v.Asked, through.Raw, describeAnswers(v.Answers))
 		}
-		enc = v.Encrypted
+		enc = content.PlaceCommits(v.Encrypted, spans, closing)
 	}
 	r.lastThrough, r.lastVerdict = through.Ordinal, enc
 	return enc

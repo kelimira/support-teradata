@@ -8,6 +8,7 @@ package replication
 import (
 	"encoding/binary"
 	"fmt"
+	"time"
 )
 
 // Frame kinds on a CopyBoth replication stream. The server sends exactly these
@@ -56,6 +57,14 @@ type frame struct {
 	// replyRequested is set on a keepalive the server wants answered. Leaving it
 	// unanswered gets the connection dropped.
 	replyRequested bool
+
+	// serverClock is the primary's clock when it sent the frame, in
+	// microseconds since 2000-01-01 UTC, as both kinds carry it. It measures
+	// how far behind the primary this client reads (Conn.ServerClock) and
+	// nothing else: it never reaches evidence, whose every timestamp comes
+	// from the transaction's own commit record, so that a replayed capture
+	// reads the same as a live one.
+	serverClock int64
 }
 
 // parseFrame reads one CopyData payload.
@@ -78,13 +87,11 @@ func parseFrame(b []byte) (frame, error) {
 				"XLogData frame is %d byte(s); its header alone is %d", len(b), xlogDataHeader)
 		}
 		return frame{
-			kind:     kindXLogData,
-			walStart: binary.BigEndian.Uint64(b[1:9]),
-			walEnd:   binary.BigEndian.Uint64(b[9:17]),
-			// b[17:25] is the server clock, which we do not use: every timestamp
-			// that reaches evidence comes from the transaction's own commit
-			// record, so that a replayed capture reads the same as a live one.
-			payload: b[xlogDataHeader:],
+			kind:        kindXLogData,
+			walStart:    binary.BigEndian.Uint64(b[1:9]),
+			walEnd:      binary.BigEndian.Uint64(b[9:17]),
+			serverClock: int64(binary.BigEndian.Uint64(b[17:25])),
+			payload:     b[xlogDataHeader:],
 		}, nil
 
 	case keepaliveID:
@@ -96,6 +103,7 @@ func parseFrame(b []byte) (frame, error) {
 		return frame{
 			kind:           kindKeepalive,
 			walEnd:         binary.BigEndian.Uint64(b[1:9]),
+			serverClock:    int64(binary.BigEndian.Uint64(b[9:17])),
 			replyRequested: b[17] != 0,
 		}, nil
 	}
@@ -109,6 +117,15 @@ func parseFrame(b []byte) (frame, error) {
 // microseconds from there, not from the Unix epoch -- a difference of thirty
 // years, which is large enough to be obvious and small enough to look plausible.
 const pgEpoch = 946684800
+
+// serverTime is a protocol timestamp as a time. Zero for zero: a server that
+// did not fill the field has said nothing about its clock.
+func serverTime(micros int64) time.Time {
+	if micros == 0 {
+		return time.Time{}
+	}
+	return time.Unix(pgEpoch, 0).Add(time.Duration(micros) * time.Microsecond).UTC()
+}
 
 // standbyStatus builds the message that tells the server how far it may release
 // WAL. Write, flush and apply all carry the same position: this client stores

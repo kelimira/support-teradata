@@ -121,3 +121,109 @@ func TestAFindingWithoutEnvelopesCarriesNoSpan(t *testing.T) {
 		t.Errorf("a finding built from features alone carried an observed span: %+v", f.Observed)
 	}
 }
+
+// The commit before the first destructive one, in commit order, is a fact read
+// off the stream: the transaction a restore that undoes everything observed
+// would stop at. Ordinary traffic after the destruction is counted, because a
+// restore to that point gives it up too.
+func TestTheLastCommitBeforeTheDestructionIsItsPredecessor(t *testing.T) {
+	o := rules.Observe([]evidence.Envelope{
+		env(4, 15, evidence.OpTruncate),
+		env(1, 0, evidence.OpInsert),
+		env(3, 10, evidence.OpDelete),
+		env(2, 5, evidence.OpUpdate),
+		env(5, 20, evidence.OpInsert),
+	})
+	if o.LastCommitBefore == nil {
+		t.Fatal("no last commit before, with two transactions ahead of the first delete")
+	}
+	if got, want := o.LastCommitBefore.CommitPosition, "0/C"; got != want {
+		t.Errorf("last commit before is %s, want %s: the transaction just before the delete in commit order", got, want)
+	}
+	if !strings.Contains(o.LastCommitBefore.CommitTime, "02:05") {
+		t.Errorf("last commit before carries time %s, want 02:05", o.LastCommitBefore.CommitTime)
+	}
+	if o.TransactionsAfterLastCommitBefore == nil || *o.TransactionsAfterLastCommitBefore != 3 {
+		t.Errorf("transactions after = %v, want 3: the delete, the truncate and the insert after them", o.TransactionsAfterLastCommitBefore)
+	}
+	if !strings.Contains(o.FirstDestructive.CommitTime, "02:10") || !strings.Contains(o.LastDestructive.CommitTime, "02:15") {
+		t.Errorf("the predecessor moved the span: %+v .. %+v", o.FirstDestructive, o.LastDestructive)
+	}
+}
+
+// When destruction opens the window, nothing inside it precedes it: the field
+// stays absent until the window's own start is supplied, and then it is that.
+func TestDestructionOpeningTheWindowIsPrecededByTheWindowStart(t *testing.T) {
+	envelopes := []evidence.Envelope{env(7, 0, evidence.OpDelete), env(8, 5, evidence.OpInsert)}
+	o := rules.Observe(envelopes)
+	if o.LastCommitBefore != nil || o.TransactionsAfterLastCommitBefore != nil {
+		t.Fatalf("a window-opening delete claimed a predecessor inside the window: %+v", o)
+	}
+
+	o.PrecededBy(nil, len(envelopes))
+	if o.LastCommitBefore != nil || o.TransactionsAfterLastCommitBefore != nil {
+		t.Errorf("nothing committed before the window, and a predecessor appeared: %+v", o.LastCommitBefore)
+	}
+
+	start := rules.Point{CommitPosition: "0/F"}
+	o.PrecededBy(&start, len(envelopes))
+	if o.LastCommitBefore == nil || *o.LastCommitBefore != start {
+		t.Fatalf("last commit before = %+v, want the window start %+v", o.LastCommitBefore, start)
+	}
+	if !o.StartsAt(start) {
+		t.Error("StartsAt does not recognise the window start it was given")
+	}
+	if *o.TransactionsAfterLastCommitBefore != 2 {
+		t.Errorf("transactions after = %d, want every transaction in the window", *o.TransactionsAfterLastCommitBefore)
+	}
+
+	// A span that already has a predecessor keeps it.
+	inner := rules.Observe([]evidence.Envelope{env(1, 0, evidence.OpInsert), env(2, 5, evidence.OpDelete)})
+	before := *inner.LastCommitBefore
+	inner.PrecededBy(&start, 2)
+	if *inner.LastCommitBefore != before || inner.StartsAt(start) {
+		t.Errorf("the window start replaced a predecessor inside the window: %+v", inner.LastCommitBefore)
+	}
+}
+
+// Destructive marks exactly what is in some finding's evidence: deletes and
+// truncates always, rewrites only of a relation a raised overwrite finding is
+// about, and commits a corruption verdict named only when that finding exists.
+func TestDestructiveMarksOnlyTheFindingsEvidence(t *testing.T) {
+	other := env(4, 15, evidence.OpUpdate)
+	other.Changes[0].Table = "notes"
+	envelopes := []evidence.Envelope{
+		env(1, 0, evidence.OpInsert),
+		env(2, 5, evidence.OpDelete),
+		env(3, 10, evidence.OpUpdate),
+		other,
+		env(5, 20, evidence.OpInsert),
+	}
+	corrupted := []rules.CorruptedColumn{{Relation: "public.orders", Column: "doc", Values: 1, Commits: []uint64{5}}}
+
+	got := rules.Destructive(envelopes, []rules.Finding{{Detector: rules.DetectorBulkDeletion, Verdict: rules.VerdictFinding}}, corrupted)
+	if want := map[uint64]bool{2: true}; !equalSet(got, want) {
+		t.Errorf("deletion only: %v, want %v", got, want)
+	}
+
+	got = rules.Destructive(envelopes, []rules.Finding{
+		{Detector: rules.DetectorBulkDeletion, Verdict: rules.VerdictNoDestruction},
+		{Detector: rules.DetectorBulkOverwrite, Verdict: rules.VerdictFinding, Relations: []string{"public.orders"}},
+		{Detector: rules.DetectorCorruption, Verdict: rules.VerdictFinding},
+	}, corrupted)
+	if want := map[uint64]bool{2: true, 3: true, 5: true}; !equalSet(got, want) {
+		t.Errorf("with overwrite and corruption: %v, want %v (the notes rewrite is no finding's evidence)", got, want)
+	}
+}
+
+func equalSet(a, b map[uint64]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
+}

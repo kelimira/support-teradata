@@ -1,3 +1,11 @@
+# Database monitoring agent 0.1.13
+
+- Each finding now names the last commit before the destruction it observed (transaction id, commit position and time) and how many transactions in its window followed that commit. This is the commit that precedes the first destructive one, read from the stream; it is not an estimate of when an attack began. When the destruction starts a window, the agent reads that commit back from its own ledger, or sends its position alone if the ledger no longer holds it.
+- A window that raised anything now lists its commits in order, each with per-table insert, update, delete and truncate counts and whether it was destructive. No keys or values are included. At most 200 are sent, the ones nearest the destruction, and the list says when it is partial.
+- Encrypted columns name the first and last transaction that contributed values to the verdict.
+- Heartbeats report how far behind the primary the agent reads (`lag_seconds`), measured from the primary's clock on the latest keepalive or data frame.
+- Every addition is an optional field. The protocol version is unchanged, and older servers ignore the new fields.
+
 # Database monitoring agent 0.1.12
 
 - If PostgreSQL stops sending anything on the replication stream, the agent now reports it as degraded after one minute and reconnects after two, instead of reporting a healthy stream while the server holds write-ahead log. Nothing is acknowledged that was not durably received, and nothing is lost or counted twice across the reconnect.

@@ -471,6 +471,16 @@ components:
             confirmed: { $ref: "#/components/schemas/Position", description: Last position acknowledged to the server }
             last_heard_at: { type: string, format: date-time }
             last_data_at: { type: string, format: date-time }
+            lag_seconds:
+              type: number
+              minimum: 0
+              description: >
+                Optional (agent 0.1.13+). Seconds from the primary's clock in the
+                latest keepalive or XLogData frame (when the primary sent it) to
+                when the agent took that frame off the stream: approximately how
+                far behind the primary the agent reads. Includes any clock skew
+                between the two hosts; a negative difference is sent as 0. Absent
+                when nothing has arrived on the current connection.
         slot:
           type: object
           properties:
@@ -588,6 +598,82 @@ components:
         findings:
           type: array
           items: { $ref: "#/components/schemas/Finding" }
+        commits:
+          type: array
+          maxItems: 200
+          description: >
+            Optional (agent 0.1.13+). Every transaction the window judged, in
+            commit order, sent only when some finding's verdict is not
+            no_destruction; absent otherwise. At most 200, keeping those nearest
+            the destructive ones. Counts only: no key or value.
+          items: { $ref: "#/components/schemas/Commit" }
+        commits_truncated: { type: boolean, description: "Optional. True when commits was capped and some of the window's transactions are not listed." }
+
+    Commit:
+      type: object
+      description: One transaction of a judged window, in counts.
+      required: [transaction_ref, commit, commit_time, destructive, relations]
+      properties:
+        transaction_ref: { type: string, description: The engine's transaction id (PostgreSQL xid, decimal) }
+        commit: { $ref: "#/components/schemas/Position" }
+        commit_time: { type: string, format: date-time }
+        destructive: { type: boolean, description: "In the evidence of a finding in this window: it deleted, truncated, or rewrote what a finding is about." }
+        relations:
+          type: array
+          items:
+            type: object
+            required: [relation, inserted, updated, deleted]
+            properties:
+              relation: { type: string }
+              inserted: { type: integer }
+              updated: { type: integer }
+              deleted: { type: integer }
+              truncated: { type: boolean }
+
+    Point:
+      type: object
+      description: One transaction, in the terms a recovery operator works in. Every field is optional.
+      properties:
+        transaction_ref: { type: string, description: PostgreSQL xid, decimal }
+        commit_position: { type: string, description: 'Commit LSN, e.g. "33/17FE2C08"' }
+        commit_time: { type: string, format: date-time }
+
+    Observed:
+      type: object
+      description: >
+        Finding.observed: what the stream carried about the destruction. Facts,
+        not estimates. Listed here for the fields 0.1.13 added; the rest are as
+        rules.Observed serialises.
+      additionalProperties: true
+      properties:
+        first_destructive: { $ref: "#/components/schemas/Point" }
+        last_destructive: { $ref: "#/components/schemas/Point" }
+        destructive_transactions: { type: integer }
+        last_commit_before:
+          $ref: "#/components/schemas/Point"
+          description: >
+            Optional (agent 0.1.13+). The last commit observed immediately before
+            first_destructive, in commit order: the preceding commit, not an onset
+            estimate. When first_destructive opened the window this is the
+            window's from position, with transaction_ref and commit_time when the
+            agent's ledger still held that transaction. Absent when nothing
+            committed before it on the lineage.
+        transactions_after_last_commit_before:
+          type: integer
+          minimum: 1
+          description: Optional (agent 0.1.13+). Transactions in this window committed after last_commit_before, the destructive ones included. Present exactly when last_commit_before is.
+
+    EncryptedColumn:
+      type: object
+      description: An element of Finding.encrypted_columns.
+      additionalProperties: true
+      properties:
+        relation: { type: string }
+        column: { type: string }
+        rows: { type: integer }
+        sampled: { type: boolean }
+        first_commit: { $ref: "#/components/schemas/Point", description: "Optional (agent 0.1.13+). The earliest transaction that contributed a value to this column's verdict." }
+        last_commit: { $ref: "#/components/schemas/Point", description: "Optional (agent 0.1.13+). The latest such transaction. On a sampled column, first and last bound the sample." }
 
     Finding:
       type: object
@@ -599,6 +685,10 @@ components:
         detector: { type: string }
         verdict: { type: string }
         severity: { type: string }
+        observed: { $ref: "#/components/schemas/Observed" }
+        encrypted_columns:
+          type: array
+          items: { $ref: "#/components/schemas/EncryptedColumn" }
 
     UnderReview:
       type: object

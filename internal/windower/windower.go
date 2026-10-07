@@ -290,9 +290,13 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 		SizesBefore: w.before.Rows, SizesAfter: after.Rows,
 		CarriedBefore: w.carriedBefore(w.before),
 		ClosedBy:      reason, Config: cfg,
+		Start: startPoint(w.openedAt),
 	}
 	relations := Relations(closing, w.before.Rows)
 	to, lastAt := closing[n-1].Commit, closing[n-1].CommitTime.Time()
+	findings := judge.Findings(judged)
+	w.completeStart(ctx, findings)
+	commits, truncated := Commits(closing, findings, cfg.Corrupted)
 	err = w.Store.SaveWindow(ctx, protocol.JudgedWindow{
 		Lineage: w.Lineage,
 		From:    w.openedAt, To: to,
@@ -300,7 +304,8 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 		Transactions: n, Bytes: bytes, ClosedBy: reason,
 		SnapshotBefore: w.beforeID, SnapshotAfter: afterID,
 		Relations: relations,
-		Findings:  judge.Findings(judged),
+		Findings:  findings,
+		Commits:   commits, CommitsTruncated: truncated,
 	})
 	if err != nil {
 		return err
@@ -322,6 +327,142 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 		return err
 	}
 	return w.prune(ctx, to, lastAt)
+}
+
+// startPoint is the window's exclusive start as a rules.Point, or nil when
+// nothing committed before it on this lineage. It carries the position alone;
+// completeStart adds what the ledger still knows of that transaction.
+func startPoint(at evidence.Position) *rules.Point {
+	if at.Ordinal == 0 && at.Raw == "" {
+		return nil
+	}
+	raw := at.Raw
+	if raw == "" {
+		raw = fmt.Sprintf("%X/%X", uint32(at.Ordinal>>32), uint32(at.Ordinal))
+	}
+	return &rules.Point{CommitPosition: raw}
+}
+
+// completeStart fills in the transaction id and commit time of the window's
+// start, on every finding whose observed destruction began with the window's
+// first transaction and so reports the start as its last commit before.
+//
+// It reads the ledger only when a finding needs it, because what it reads is
+// the previous window's last transaction whole, and that can be the largest
+// transaction the agent has held. When the ledger no longer has it -- pruned,
+// or lost with the task -- the finding keeps the position alone, which is
+// still where a restore would stop.
+func (w *Windower) completeStart(ctx context.Context, findings []rules.Finding) {
+	start := startPoint(w.openedAt)
+	if start == nil {
+		return
+	}
+	var needing []*rules.Observed
+	for i := range findings {
+		if o := findings[i].Observed; o.StartsAt(*start) {
+			needing = append(needing, o)
+		}
+	}
+	if len(needing) == 0 {
+		return
+	}
+	id := evidence.Envelope{SourceID: w.SourceID, Lineage: w.Lineage, Commit: w.openedAt}.LogicalID()
+	e, ok, err := w.Ledger.Get(ctx, id)
+	if err != nil {
+		w.logf("the commit before window %s could not be read from the ledger (%v); findings report its position alone", start.CommitPosition, err)
+		return
+	}
+	if !ok {
+		return
+	}
+	full := pointOf(e)
+	for _, o := range needing {
+		p := full
+		o.LastCommitBefore = &p
+	}
+}
+
+func pointOf(e evidence.Envelope) rules.Point {
+	p := rules.Point{TransactionRef: e.TransactionRef, CommitPosition: e.Commit.Raw}
+	if !e.CommitTime.IsZero() {
+		p.CommitTime = e.CommitTime.String()
+	}
+	return p
+}
+
+// Commits lists a closing window's transactions for the server, in commit
+// order, with what each did to each relation in counts, and whether it is in
+// the evidence of a finding. Nil when every finding is no_destruction: the
+// list exists to show the commits around destruction, and a quiet window
+// sending its every commit would be most of the traffic for none of the use.
+//
+// At most protocol.MaxCommits are kept, those nearest a destructive one --
+// the destructive transactions themselves first, then their neighbours
+// outward -- and truncated says some were left out. Counted the way
+// Relations counts the window, so a transaction held only as counts is
+// listed like any other. No key and no value is read into it.
+func Commits(closing []evidence.Envelope, findings []rules.Finding, corrupted []rules.CorruptedColumn) (commits []protocol.Commit, truncated bool) {
+	raised := false
+	for _, f := range findings {
+		raised = raised || f.Verdict != rules.VerdictNoDestruction
+	}
+	if !raised || len(closing) == 0 {
+		return nil, false
+	}
+	ordered := evidence.SortedByCommit(closing)
+	destructive := rules.Destructive(ordered, findings, corrupted)
+
+	keep := make([]int, len(ordered))
+	for i := range keep {
+		keep[i] = i
+	}
+	if len(ordered) > protocol.MaxCommits {
+		dist := distanceToDestructive(ordered, destructive)
+		sort.SliceStable(keep, func(a, b int) bool { return dist[keep[a]] < dist[keep[b]] })
+		keep = keep[:protocol.MaxCommits]
+		sort.Ints(keep)
+		truncated = true
+	}
+	commits = make([]protocol.Commit, 0, len(keep))
+	for _, i := range keep {
+		e := ordered[i]
+		commits = append(commits, protocol.Commit{
+			TransactionRef: e.TransactionRef,
+			Commit:         e.Commit,
+			CommitTime:     e.CommitTime.Time(),
+			Destructive:    destructive[e.Commit.Ordinal],
+			Relations:      Relations([]evidence.Envelope{e}, nil),
+		})
+	}
+	return commits, truncated
+}
+
+// distanceToDestructive is, for each transaction, how many commits separate
+// it from the nearest destructive one. With none destructive every distance
+// is equal, and the earliest commits are the ones kept.
+func distanceToDestructive(ordered []evidence.Envelope, destructive map[uint64]bool) []int {
+	const far = int(^uint(0) >> 1)
+	dist := make([]int, len(ordered))
+	last := -1
+	for i, e := range ordered {
+		if destructive[e.Commit.Ordinal] {
+			last = i
+		}
+		dist[i] = far
+		if last >= 0 {
+			dist[i] = i - last
+		}
+	}
+	last = -1
+	for i := len(ordered) - 1; i >= 0; i-- {
+		if destructive[ordered[i].Commit.Ordinal] {
+			last = i
+		}
+		if last >= 0 && last-i < dist[i] {
+			dist[i] = last - i
+		}
+	}
+	return dist
 }
 
 // decode reads the transactions the open window describes. The ledger is

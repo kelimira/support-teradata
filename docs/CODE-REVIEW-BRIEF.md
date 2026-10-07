@@ -56,12 +56,12 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 |---|---|---|---|
 | `internal/evidence` | 992 | 997 | The engine-neutral record of one committed transaction. Nothing here may be PostgreSQL-specific |
 | `internal/pgoutput` | 1528 | 2836 | PostgreSQL's native logical replication protocol, decoded |
-| `internal/replication` | 896 | 2664 | The only package that opens a socket |
+| `internal/replication` | 937 | 2764 | The only package that opens a socket |
 | `internal/ledger` | 1092 | 1006 | Durable record of accepted evidence; file and memory implementations share one conformance suite |
 | `internal/pipeline` | 174 | 1156 | Joins source to ledger and decides when a source may acknowledge. 174 lines, 1156 of tests — that ratio is the point |
 | `internal/features` | 1515 | 1609 | What a window of transactions did. No thresholds, no verdicts |
 | `internal/enrich` | 229 | 291 | Table sizes, so a row count has a denominator |
-| `internal/rules` | 2155 | 3110 | Features to a finding, or to a recorded reason for not producing one |
+| `internal/rules` | 2247 | 3216 | Features to a finding, or to a recorded reason for not producing one |
 | `internal/signal` | 214 | 190 | The seam to Elastio's platform |
 | `internal/retention` | 511 | 1311 | What a replication slot is costing the database |
 | `internal/supervisor` | 280 | 711 | Keeps a source running across ordinary database failures |
@@ -71,23 +71,23 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/source` | 73 | 0 | The interface a source satisfies, and nothing else. Its two implementations are nested packages with their own tests |
 | `internal/capture` | 905 | 1088 | A measurement instrument, not the connector: reads `test_decoding` text |
 | `internal/window` | 200 | 317 | Where one judged run of a stream that never ends closes and the next begins; cut on commit time. The corpus baseline under the default policy is a gate |
-| `internal/judge` | 164 | 427 | One window in, findings out; no clock, no connection |
+| `internal/judge` | 185 | 552 | One window in, findings out; no clock, no connection |
 | `internal/minimize` | 154 | 315 | Row contents removed before the ledger; every finding provably identical with and without it |
 | `internal/coverage` | 127 | 132 | A lost or missing slot as a finding, worded for a customer |
 | `internal/sizes` | 119 | 78 | `pg_class.reltuples` per published relation, and when PostgreSQL last computed it; -1 is absent, never zero |
-| `internal/windower` | 689 | 920 | The ledger becomes judged windows; holds nothing a restart cannot rebuild, except a small log of what judged windows removed, kept beside the ledger so a stale size estimate is not read as a loss |
-| `internal/protocol` | 282 | 0 | `api/agent/openapi.yaml` as Go types; the JSON names are the contract. No logic to test |
-| `internal/agent` | 2595 | 3020 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
+| `internal/windower` | 830 | 1151 | The ledger becomes judged windows; holds nothing a restart cannot rebuild, except a small log of what judged windows removed, kept beside the ledger so a stale size estimate is not read as a loss |
+| `internal/protocol` | 316 | 0 | `api/agent/openapi.yaml` as Go types; the JSON names are the contract. No logic to test |
+| `internal/agent` | 2622 | 3140 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
 | `internal/sizing` | 86 | 52 | The arithmetic between a task's memory and the largest transaction held whole; one place, so the budget and the recommendation cannot disagree |
 | `internal/limits` | 262 | 198 | The memory and CPU the agent was given: its cgroup, the cgroups above it, or the ECS task metadata, because a Fargate task's limit is not in the container's own cgroup |
 | `internal/ed` | 347 | 504 | Elastio's encryption detector, called over its published gRPC contract the way the data plane calls it; the protobuf is hand-encoded, so the contract test runs against the real image |
-| `internal/content` | 934 | 666 | The values a window rewrote, gathered for the encryption detector: two gates, decoding, and in the agent a bounded in-memory sample taken before minimising. Nothing here reaches the ledger; only the verdict leaves |
+| `internal/content` | 992 | 746 | The values a window rewrote, gathered for the encryption detector: two gates, decoding, and in the agent a bounded in-memory sample taken before minimising. Nothing here reaches the ledger; only the verdict leaves |
 | `internal/edscan` | 391 | 153 | Catalog discovery and paced read-only snapshots, feeding complete bounded chunks into the existing ED analyzer |
 
 | `internal/scanfixture` | 25 | 0 | Paired intact and damaged stored-value fixtures shared by the lab tool and live detector tests |
 | `internal/serverdb` | 259 | 103 | Same-server discovery, permission checks and identity-bound managed replication resources |
 
-224 Go files, 775 test functions, 27 corpus scenarios, 11 commands. Every figure in this section is recomputed by
+228 Go files, 794 test functions, 27 corpus scenarios, 11 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -315,8 +315,8 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 775 test functions,
-224 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
+people act on. The figures here: 20 captures, 27 scenarios, 794 test functions,
+228 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
 A mutation that fails to compile does not count.

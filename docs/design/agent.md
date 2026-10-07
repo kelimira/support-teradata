@@ -27,6 +27,38 @@ The wire types live in `internal/protocol`, and the JSON field names there
 are the law. `windower` produces `protocol.JudgedWindow` directly, so there is
 no translation layer to drift.
 
+### What an incident view is given (0.1.13)
+
+Four optional fields let a server group findings into incidents and show a
+recovery point without the evidence. All are additive, so the protocol
+version does not change and a server that does not know them ignores them.
+
+- **`observed.last_commit_before`** and
+  **`observed.transactions_after_last_commit_before`**, on every finding with
+  an observed span. The commit immediately before `first_destructive`, in
+  commit order: a fact read off the stream, not an onset estimate. When the
+  destruction opened its window there is no predecessor inside it, so the
+  windower supplies the window's start (the previous window's last commit)
+  and completes it from the ledger with its transaction id and commit time;
+  if the ledger no longer holds that transaction it sends the position alone.
+  It is absent when nothing committed before the window on its lineage. The
+  count is this window's transactions after that commit, the destructive ones
+  included. Neither is part of the finding id.
+- **`commits`** and **`commits_truncated`**, on a window that raised anything
+  (some finding whose verdict is not `no_destruction`). Every transaction the
+  window judged, in commit order, with per-relation insert/update/delete/
+  truncate counts and whether it is in a finding's evidence. Counted exactly
+  as `relations` is, so a transaction held only as counts is listed like any
+  other; no key or value is read into it. At most 200, keeping the commits
+  nearest the destructive ones.
+- **`encrypted_columns[].first_commit`** and **`.last_commit`**: the earliest
+  and latest transaction whose sampled values went into the verdict on that
+  column. On a sampled column they bound the sample, not every write.
+- **`stream.lag_seconds`** on the heartbeat: from the primary's clock on the
+  latest keepalive or data frame (when it sent it) to when the agent took it
+  off the stream. It includes any clock skew; a negative difference reads as
+  zero. That clock is used for nothing else and never reaches evidence.
+
 ## The acknowledgement rule
 
 `quell-stream`'s rule is that a position is acknowledged only after its ledger

@@ -157,6 +157,11 @@ COMMIT`, vault, notes, docs, hex.EncodeToString(scanfixture.CorruptedGzip()), do
 	if len(f.Encrypted) != 1 || f.Encrypted[0].Relation != want || f.Encrypted[0].Column != "payload" {
 		t.Fatalf("encrypted columns %+v, want exactly %s.payload -- the prose table must not be called encrypted", f.Encrypted, want)
 	}
+	// One transaction wrote every value, so it is both ends of the column's span.
+	if e := f.Encrypted[0]; e.FirstCommit == nil || e.LastCommit == nil || e.FirstCommit.TransactionRef == "" ||
+		*e.FirstCommit != *e.LastCommit || e.FirstCommit.CommitPosition != windows[0].To.Raw {
+		t.Errorf("encrypted column commits %+v .. %+v, want the one rewriting transaction at %s", e.FirstCommit, e.LastCommit, windows[0].To.Raw)
+	}
 	if f.Verdict != rules.VerdictFinding || f.Severity != rules.SeverityHigh {
 		t.Errorf("verdict %s/%s, want a high finding", f.Verdict, f.Severity)
 	}

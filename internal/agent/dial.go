@@ -55,6 +55,14 @@ type Replication interface {
 	Settled() bool
 }
 
+// ServerClocked is a Replication that can say how far behind the primary it
+// reads: the primary's clock on the latest frame, and when it was taken off
+// the stream. Optional, so a source that cannot say -- a test's, or a
+// recorded one -- reports no lag rather than a made-up one.
+type ServerClocked interface {
+	ServerClock() (sent, received time.Time)
+}
+
 // Monitor is an ordinary connection beside the stream. A streaming connection
 // cannot answer queries, and the slot most needs looking at exactly when the
 // stream is the thing that broke.
@@ -177,8 +185,9 @@ type liveSource struct {
 	conn *replication.Conn
 }
 
-func (s *liveSource) Liveness() (time.Time, time.Time) { return s.conn.Liveness() }
-func (s *liveSource) CaughtUp() time.Time                { return s.conn.CaughtUp() }
+func (s *liveSource) Liveness() (time.Time, time.Time)    { return s.conn.Liveness() }
+func (s *liveSource) CaughtUp() time.Time                 { return s.conn.CaughtUp() }
+func (s *liveSource) ServerClock() (time.Time, time.Time) { return s.conn.ServerClock() }
 
 func (d *pgDialer) Replicate(ctx context.Context, sourceID, lineage string, start uint64, settled func() bool) (Replication, error) {
 	conn, err := replication.Connect(ctx, replication.Options{

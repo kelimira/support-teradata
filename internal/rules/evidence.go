@@ -14,15 +14,35 @@ import (
 // #67). Conflating them would let a recovery decision rest on a guess while
 // looking like a reading.
 //
-// So this reports the span in which destruction was OBSERVED, and says nothing
-// about onset. A recovery boundary is a stronger claim and belongs in a separate
-// field, added when there is something honest to put in it.
+// So this reports the span in which destruction was OBSERVED, and the commit
+// observed immediately before it. Neither is an onset estimate. LastCommitBefore
+// is the transaction that committed just before FirstDestructive, in commit
+// order: a fact about the stream, read the same way the span is. It is where a
+// restore that undoes everything this finding saw would stop, which is why a UI
+// may call it a recovery point. It is NOT a claim that the attack began after
+// it: an attack whose earlier steps did not look destructive to this detector
+// began before FirstDestructive, and possibly before LastCommitBefore too.
 type Observed struct {
 	// FirstDestructive and LastDestructive bound the observed destruction.
 	// Recovery consumes these: whatever the onset was, it was not after
 	// FirstDestructive.
 	FirstDestructive *Point `json:"first_destructive,omitempty"`
 	LastDestructive  *Point `json:"last_destructive,omitempty"`
+
+	// LastCommitBefore is the last commit observed before FirstDestructive.
+	// Inside the window it is that transaction. When FirstDestructive opened
+	// the window it is the window's own start -- the previous window's last
+	// commit -- completed by the windower from the ledger where it still holds
+	// that transaction, and otherwise the commit position alone. Absent when
+	// nothing preceded it -- a lineage whose first commit was destructive --
+	// or when the caller judging the window did not say where it started.
+	LastCommitBefore *Point `json:"last_commit_before,omitempty"`
+
+	// TransactionsAfterLastCommitBefore is how many transactions of this
+	// window committed after LastCommitBefore, the destructive ones included.
+	// Absent exactly when LastCommitBefore is. It counts only this window:
+	// what later windows committed is the server's to add.
+	TransactionsAfterLastCommitBefore *int `json:"transactions_after_last_commit_before,omitempty"`
 
 	// Transactions is how many carried destruction, so a consumer can tell one
 	// large removal from a long campaign without re-reading the stream.
@@ -76,36 +96,35 @@ func ObserveRewritesOf(envelopes []evidence.Envelope, relations []string) Observ
 	if len(relations) == 0 {
 		return observe(envelopes, rewrites)
 	}
-	want := make(map[string]struct{}, len(relations))
+	want := make(map[string]bool, len(relations))
 	for _, r := range relations {
-		want[r] = struct{}{}
+		want[r] = true
 	}
-	return observe(envelopes, func(e evidence.Envelope) bool {
-		if co := e.CountsOnly; co != nil {
-			for _, r := range co.Relations {
-				if _, ok := want[r.Relation()]; ok && r.Updated > 0 {
-					return true
-				}
+	return observe(envelopes, func(e evidence.Envelope) bool { return rewritesAny(e, want) })
+}
+
+// rewritesAny reports whether a transaction rewrote any of the named relations.
+func rewritesAny(e evidence.Envelope, want map[string]bool) bool {
+	if co := e.CountsOnly; co != nil {
+		for _, r := range co.Relations {
+			if want[r.Relation()] && r.Updated > 0 {
+				return true
 			}
 		}
-		for _, c := range e.Changes {
-			if c.Operation != evidence.OpUpdate {
-				continue
-			}
-			if _, ok := want[c.Schema+"."+c.Table]; !ok {
-				continue
-			}
+	}
+	for _, c := range e.Changes {
+		if c.Operation == evidence.OpUpdate && want[c.Schema+"."+c.Table] {
 			return true
 		}
-		return false
-	})
+	}
+	return false
 }
 
 func observe(envelopes []evidence.Envelope, interesting func(evidence.Envelope) bool) Observed {
 	var out Observed
 
 	ordered := evidence.SortedByCommit(envelopes)
-	for _, e := range ordered {
+	for i, e := range ordered {
 		if !interesting(e) {
 			continue
 		}
@@ -113,6 +132,11 @@ func observe(envelopes []evidence.Envelope, interesting func(evidence.Envelope) 
 		p := pointOf(e)
 		if out.FirstDestructive == nil {
 			out.FirstDestructive = &p
+			if i > 0 {
+				before := pointOf(ordered[i-1])
+				after := len(ordered) - i
+				out.LastCommitBefore, out.TransactionsAfterLastCommitBefore = &before, &after
+			}
 		}
 		last := p
 		out.LastDestructive = &last
@@ -121,6 +145,66 @@ func observe(envelopes []evidence.Envelope, interesting func(evidence.Envelope) 
 			out.EvidenceIDs = append(out.EvidenceIDs, e.LogicalID())
 		} else {
 			out.Truncated = true
+		}
+	}
+	return out
+}
+
+// PrecededBy completes LastCommitBefore for a span that began with the
+// window's first transaction, where nothing inside the window precedes it.
+// start is the commit the window opened after, and windowTransactions how many
+// the window holds: all of them committed after start. A nil start -- nothing
+// committed before this window on its lineage -- leaves the field absent, and
+// a span that already has its predecessor is left alone.
+func (o *Observed) PrecededBy(start *Point, windowTransactions int) {
+	if o == nil || o.FirstDestructive == nil || o.LastCommitBefore != nil || start == nil {
+		return
+	}
+	p, n := *start, windowTransactions
+	o.LastCommitBefore, o.TransactionsAfterLastCommitBefore = &p, &n
+}
+
+// StartsAt reports whether the span's predecessor is the window's start
+// position, so the caller that knows more about that commit can fill it in.
+func (o *Observed) StartsAt(start Point) bool {
+	return o != nil && o.LastCommitBefore != nil && *o.LastCommitBefore == start
+}
+
+// Destructive names, by commit ordinal, every transaction in the evidence of
+// a finding over these envelopes: what removed rows (deletion or truncation),
+// what rewrote a relation a raised overwrite finding is about, and what a
+// corruption finding's verdict named by commit. It is the "destructive" mark a
+// window's commit list carries, so it is read with the same predicates the
+// findings' spans were, and carries no row content.
+func Destructive(envelopes []evidence.Envelope, findings []Finding, corrupted []CorruptedColumn) map[uint64]bool {
+	out := map[uint64]bool{}
+	for _, e := range envelopes {
+		if destroys(e) {
+			out[e.Commit.Ordinal] = true
+		}
+	}
+	corruption := false
+	for _, f := range findings {
+		corruption = corruption || f.Detector == DetectorCorruption
+		if f.Verdict == VerdictNoDestruction || f.Detector != DetectorBulkOverwrite {
+			continue
+		}
+		want := map[string]bool{}
+		for _, r := range f.Relations {
+			want[r] = true
+		}
+		for _, e := range envelopes {
+			if rewritesAny(e, want) {
+				out[e.Commit.Ordinal] = true
+			}
+		}
+	}
+	for _, c := range corrupted {
+		if !corruption {
+			break
+		}
+		for _, commit := range c.Commits {
+			out[commit] = true
 		}
 	}
 	return out

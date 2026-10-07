@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/ed"
+	"github.com/elastio/database-monitoring-agent/internal/evidence"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
 )
 
@@ -82,6 +83,39 @@ func (a Analyzer) Analyze(ctx context.Context, values map[Column][]string, thinn
 		}
 	}
 	return v, nil
+}
+
+// PlaceCommits sets each encrypted column's FirstCommit and LastCommit from
+// the span of commits its values came from, looked up among the window's
+// transactions. A span whose commit the window does not hold leaves that end
+// absent rather than guessed. Returns the same slice, filled in.
+func PlaceCommits(enc []rules.EncryptedColumn, spans map[Column]Span, window []evidence.Envelope) []rules.EncryptedColumn {
+	if len(enc) == 0 || len(spans) == 0 {
+		return enc
+	}
+	byOrdinal := make(map[uint64]evidence.Envelope, len(window))
+	for _, e := range window {
+		byOrdinal[e.Commit.Ordinal] = e
+	}
+	point := func(ordinal uint64) *rules.Point {
+		e, ok := byOrdinal[ordinal]
+		if !ok {
+			return nil
+		}
+		p := rules.Point{TransactionRef: e.TransactionRef, CommitPosition: e.Commit.Raw}
+		if !e.CommitTime.IsZero() {
+			p.CommitTime = e.CommitTime.String()
+		}
+		return &p
+	}
+	for i := range enc {
+		sp, ok := spans[Column{Relation: enc[i].Relation, Column: enc[i].Column}]
+		if !ok {
+			continue
+		}
+		enc[i].FirstCommit, enc[i].LastCommit = point(sp.First), point(sp.Last)
+	}
+	return enc
 }
 
 func (a Analyzer) ask(ctx context.Context, i int, b Blob) (ed.Result, error) {

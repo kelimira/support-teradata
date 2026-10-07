@@ -11,7 +11,6 @@ import (
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
 	"github.com/elastio/database-monitoring-agent/internal/features"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
-	"sort"
 )
 
 // Window is everything a verdict depends on.
@@ -42,6 +41,13 @@ type Window struct {
 	ClosedBy string
 
 	Config rules.Config
+
+	// Start is the commit this window opened after: the previous window's
+	// last, which is what a finding whose destruction began with this
+	// window's first transaction reports as its last commit before. Nil when
+	// nothing committed before this window on its lineage, or when the
+	// caller cannot say. It changes no verdict and no finding id.
+	Start *rules.Point
 }
 
 // Findings judges a window with every detector.
@@ -83,13 +89,24 @@ func Findings(w Window) []rules.Finding {
 			}
 		}
 		observed := &rules.Observed{}
-		ordered := append([]evidence.Envelope(nil), w.Envelopes...)
-		sort.Slice(ordered, func(i, j int) bool { return ordered[i].Commit.Ordinal < ordered[j].Commit.Ordinal })
-		for _, envelope := range ordered {
+		// The same commit order the sibling findings' Observed uses, so every
+		// finding of one window names the same last commit before.
+		ordered := evidence.SortedByCommit(w.Envelopes)
+		for i, envelope := range ordered {
 			if commits[envelope.Commit.Ordinal] {
 				point := &rules.Point{TransactionRef: envelope.TransactionRef, CommitPosition: envelope.Commit.Raw, CommitTime: envelope.CommitTime.String()}
 				if observed.FirstDestructive == nil {
 					observed.FirstDestructive = point
+					after := len(ordered) - i
+					switch {
+					case i > 0:
+						prev := ordered[i-1]
+						before := &rules.Point{TransactionRef: prev.TransactionRef, CommitPosition: prev.Commit.Raw, CommitTime: prev.CommitTime.String()}
+						observed.LastCommitBefore, observed.TransactionsAfterLastCommitBefore = before, &after
+					case w.Start != nil:
+						start := *w.Start
+						observed.LastCommitBefore, observed.TransactionsAfterLastCommitBefore = &start, &after
+					}
 				}
 				observed.LastDestructive = point
 				observed.Transactions++
@@ -105,6 +122,10 @@ func Findings(w Window) []rules.Finding {
 	}
 	for i := range out {
 		out[i].WindowClosedBy = w.ClosedBy
+		// Destruction that began with the window's first transaction is
+		// preceded by the window's start; every detector's span is completed
+		// the same way, after its own reading, so first and last are untouched.
+		out[i].Observed.PrecededBy(w.Start, len(w.Envelopes))
 	}
 	return out
 }

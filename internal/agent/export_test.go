@@ -7,3 +7,6 @@ import "time"
 func (c *Client) SetRetries(n int, wait time.Duration) {
 	c.retries, c.retryWait = n, wait
 }
+
+// LagSeconds is lagSeconds, for the package's external tests.
+var LagSeconds = lagSeconds

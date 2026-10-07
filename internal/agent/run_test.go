@@ -51,6 +51,16 @@ type scriptedSource struct {
 	// Otherwise the server is always just heard from.
 	neverHeard bool
 	quietSince time.Time
+	// serverSent and serverReceived are what ServerClock reports: the
+	// primary's clock on the latest frame and when it was taken. Zero says
+	// nothing has arrived.
+	serverSent, serverReceived time.Time
+}
+
+func (s *scriptedSource) ServerClock() (time.Time, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.serverSent, s.serverReceived
 }
 
 func newScripted(id string) *scriptedSource {
@@ -400,6 +410,9 @@ func TestAMassDeleteBecomesAWindowAndTheSlotAdvancesOnlyAfterAcceptance(t *testi
 	if !found {
 		t.Errorf("no bulk-deletion finding in the window: %+v", win.Findings)
 	}
+	if len(win.Commits) != win.Transactions || win.CommitsTruncated {
+		t.Errorf("a window with a finding sent %d commits (truncated %t) for %d transactions", len(win.Commits), win.CommitsTruncated, win.Transactions)
+	}
 
 	waitFor(t, "the slot to advance to the window's end", src.highestAcked, func(n uint64) bool { return n == last.Ordinal })
 	if !src.Settled() {
@@ -514,3 +527,62 @@ func TestAnotherProtocolIsFatal(t *testing.T) {
 		t.Fatalf("Run returned %v, want a ProtocolError", err)
 	}
 }
+
+// The heartbeat says how far behind the primary the stream reads, from the
+// primary's clock on the latest frame, and says nothing until a frame with a
+// clock has arrived.
+func TestTheHeartbeatCarriesTheStreamLag(t *testing.T) {
+	_, sizes := scenario(t, "mal-01-mass-delete")
+	server := newFakeServer()
+	dialer := &fakeDialer{sizes: sizes}
+	r := start(t, server, dialer, nil)
+	src := waitFor(t, "a stream", dialer.current, func(s *scriptedSource) bool { return s != nil })
+
+	latest := func() *protocol.Stream {
+		hb := r.server.snapshot().heartbeats
+		if len(hb) == 0 {
+			return nil
+		}
+		return hb[len(hb)-1].Stream
+	}
+	waitFor(t, "a heartbeat with a connected stream", latest, func(s *protocol.Stream) bool { return s != nil && s.Connected })
+	if s := latest(); s.LagSeconds != nil {
+		t.Errorf("lag %v reported before any frame carried the primary's clock", *s.LagSeconds)
+	}
+
+	received := time.Now()
+	src.mu.Lock()
+	src.serverSent, src.serverReceived = received.Add(-2500*time.Millisecond), received
+	src.mu.Unlock()
+	s := waitFor(t, "a heartbeat with lag", latest, func(s *protocol.Stream) bool { return s != nil && s.LagSeconds != nil })
+	if *s.LagSeconds != 2.5 {
+		t.Errorf("lag_seconds = %v, want 2.5", *s.LagSeconds)
+	}
+}
+
+// Lag is the primary's send time to the agent's receipt. A negative
+// difference is clock skew, not a stream ahead of its primary, and reads as
+// zero; an unknown either side is no lag at all.
+func TestLagSeconds(t *testing.T) {
+	at := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name           string
+		sent, received time.Time
+		want           *float64
+	}{
+		{"behind", at, at.Add(1500 * time.Millisecond), ptr(1.5)},
+		{"skewed", at.Add(time.Second), at, ptr(0)},
+		{"nothing sent", time.Time{}, at, nil},
+		{"nothing received", at, time.Time{}, nil},
+	} {
+		got := agent.LagSeconds(tc.sent, tc.received)
+		switch {
+		case tc.want == nil && got != nil:
+			t.Errorf("%s: lag %v, want none", tc.name, *got)
+		case tc.want != nil && (got == nil || *got != *tc.want):
+			t.Errorf("%s: lag %v, want %v", tc.name, got, *tc.want)
+		}
+	}
+}
+
+func ptr(f float64) *float64 { return &f }

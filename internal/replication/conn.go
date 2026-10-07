@@ -135,6 +135,12 @@ type Conn struct {
 	lastHeard time.Time
 	lastData  time.Time
 
+	// serverSent is the primary's clock on the latest frame that carried one,
+	// and serverSentHeard when this client took that frame off the socket:
+	// the two halves of ServerClock. Guarded by mu.
+	serverSent      time.Time
+	serverSentHeard time.Time
+
 	// target is where the server's log ended when the stream was opened, and
 	// caughtUp is when a keepalive first reported the stream past it. Zero
 	// target means the server would not say, and caughtUp then stays zero.
@@ -477,7 +483,7 @@ func (c *Conn) Next(ctx context.Context) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			c.heard(f.kind == kindXLogData)
+			c.heard(f.kind == kindXLogData, f.serverClock)
 
 			switch f.kind {
 			case kindXLogData:
@@ -512,8 +518,9 @@ func (c *Conn) Next(ctx context.Context) ([]byte, error) {
 	}
 }
 
-// heard records that the server said something, and whether it was data.
-func (c *Conn) heard(wasData bool) {
+// heard records that the server said something, whether it was data, and
+// the primary's clock when it sent it.
+func (c *Conn) heard(wasData bool, serverClock int64) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -521,6 +528,23 @@ func (c *Conn) heard(wasData bool) {
 	if wasData {
 		c.lastData = now
 	}
+	if sent := serverTime(serverClock); !sent.IsZero() {
+		c.serverSent, c.serverSentHeard = sent, now
+	}
+}
+
+// ServerClock reports the primary's clock on the latest frame that carried
+// one -- when the primary sent it -- and when this client took that frame
+// off the stream. Their difference is how far behind the primary this
+// client reads, give or take the skew between the two clocks. A frame
+// waiting in the socket while the consumer is busy is taken late, so a
+// backlog shows as lag. Both are zero until a frame has arrived.
+//
+// A measurement, like Liveness: what lag is too much is the caller's call.
+func (c *Conn) ServerClock() (sent, received time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.serverSent, c.serverSentHeard
 }
 
 // Liveness reports when the server was last heard from at all, and when a
