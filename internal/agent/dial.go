@@ -105,10 +105,13 @@ func newDialer(databaseURL, slot, publication string) (*pgDialer, error) {
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return nil, fmt.Errorf("the database URL must be a postgres:// URL")
 	}
-	q := u.Query()
+	q, err := parseDSNQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("database URL: %w", err)
+	}
 	if q.Get("sslmode") == "" {
 		q.Set("sslmode", "verify-full")
-		u.RawQuery = q.Encode()
+		u.RawQuery = encodeDSNQuery(q)
 	}
 	plain, err := pgconn.ParseConfig(u.String())
 	if err != nil {

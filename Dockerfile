@@ -18,7 +18,7 @@ ARG VERSION=dev
 # Build tags. Empty for a release; the bench rig uses dbmon_pprof.
 ARG GOTAGS=
 
-FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.3 AS build
 ARG VERSION
 ARG GOTAGS
 ARG TARGETOS

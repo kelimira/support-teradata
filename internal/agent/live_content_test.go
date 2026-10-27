@@ -36,9 +36,9 @@ func TestLiveEncryptionInPlaceIsRaisedByTheDetector(t *testing.T) {
 		t.Skip("QUELL_PG_DSN, QUELL_ED_ADDR and QUELL_ED_DIR must all be set; this test needs PostgreSQL and scripts/ed-server.sh")
 	}
 	if u, err := url.Parse(dsn); err == nil && u.Query().Get("sslmode") == "" {
-		q := u.Query()
-		q.Set("sslmode", "disable")
-		u.RawQuery = q.Encode()
+		// Append rather than re-encode: libpq reads "+" in a query value
+		// literally, which a round trip through url.Values would not keep.
+		u.RawQuery = strings.TrimPrefix(u.RawQuery+"&sslmode=disable", "&")
 		dsn = u.String()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)

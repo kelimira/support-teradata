@@ -192,12 +192,16 @@ func (r *runtime) serverDatabases(ctx context.Context) {
 func databaseURL(original, database string) string {
 	u, err := url.Parse(original)
 	if err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		q, err := parseDSNQuery(u.RawQuery)
+		if err != nil {
+			// pgx rejects malformed percent-encoding too; let it report that.
+			return original
+		}
 		u.Path = "/" + database
 		u.RawPath = "/" + url.PathEscape(database)
-		q := u.Query()
 		q.Del("database")
 		q.Del("dbname")
-		u.RawQuery = q.Encode()
+		u.RawQuery = encodeDSNQuery(q)
 		return u.String()
 	}
 	return original + " dbname='" + strings.ReplaceAll(strings.ReplaceAll(database, "\\", "\\\\"), "'", "\\'") + "'"

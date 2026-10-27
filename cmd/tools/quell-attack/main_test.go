@@ -128,9 +128,9 @@ func liveDSN(t *testing.T) string {
 		t.Skip("QUELL_PG_DSN is not set")
 	}
 	if u, err := url.Parse(dsn); err == nil && u.Query().Get("sslmode") == "" {
-		q := u.Query()
-		q.Set("sslmode", "disable")
-		u.RawQuery = q.Encode()
+		// Append rather than re-encode: libpq reads "+" in a query value
+		// literally, which a round trip through url.Values would not keep.
+		u.RawQuery = strings.TrimPrefix(u.RawQuery+"&sslmode=disable", "&")
 		dsn = u.String()
 	}
 	return dsn

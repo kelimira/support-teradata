@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.3'
       - name: Reject a vacuous pass and validate the partition
         run: |
           test -f go.mod
@@ -45,6 +45,9 @@ jobs:
   tests:
     name: Race and live tests (${{ matrix.lane }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # authenticated ECR Public pulls, see below
     timeout-minutes: 4
     strategy:
       fail-fast: false
@@ -55,7 +58,7 @@ jobs:
       - uses: actions/setup-go@v5
         id: go
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.3'
           cache: false
       # Unlike the immutable go.sum-only cache, each successful commit can save
       # newly compiled race packages. Restore the latest cache for this lane.
@@ -67,6 +70,43 @@ jobs:
           key: race-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
           restore-keys: |
             race-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-${{ hashFiles('go.sum') }}-
+      # ECR Public refuses anonymous pulls from shared runner IPs once their
+      # monthly allowance is spent ("Data limit exceeded"). Keep the
+      # digest-pinned detector in the Actions cache, keyed by that digest, so
+      # the image is pulled once rather than by every lane of every run.
+      - name: Restore the pinned detector image
+        id: edcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ed-image.tar
+          key: ed-image-v1-${{ hashFiles('third_party/ed.image', '.gitmodules') }}
+      # Authenticated pulls get their own, much larger allowance. Best effort:
+      # a fork's pull request has no OIDC token and falls back to anonymous.
+      - name: AWS credentials for ECR Public
+        id: ecrcreds
+        if: steps.edcache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::826728068911:role/Github-Actions-OIDC-Role
+          aws-region: us-east-1
+      - name: Log in to ECR Public
+        if: steps.edcache.outputs.cache-hit != 'true' && steps.ecrcreds.outcome == 'success'
+        continue-on-error: true
+        run: |
+          aws ecr-public get-login-password --region us-east-1 \
+            | docker login --username AWS --password-stdin public.ecr.aws
+      - name: Load the pinned detector image
+        if: steps.edcache.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          docker load -q -i "$RUNNER_TEMP/ed-image.tar"
+          # Same check ed-server.sh makes on a pulled image: the detector must
+          # be built from the commit third_party/ed pins.
+          revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' quell-ed-ci:pinned)"
+          expected="$(git ls-tree HEAD third_party/ed | awk '{print $3}')"
+          test "$revision" = "$expected" || { echo "::error::cached ED revision $revision differs from source pin $expected"; exit 1; }
+          echo "QUELL_ED_IMAGE=quell-ed-ci:pinned" >> "$GITHUB_ENV"
       - name: Start PostgreSQL, Redis and the published native detector
         env:
           QUELL_ED_HEALTH_RACE: '1'
@@ -95,6 +135,18 @@ jobs:
           docker logs quell-pg
           echo '::error::PostgreSQL or Redis did not become ready'
           exit 1
+      - name: Keep the pinned detector image for the next lanes
+        if: steps.edcache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          docker tag "$(cat third_party/ed.image)" quell-ed-ci:pinned
+          docker save -o "$RUNNER_TEMP/ed-image.tar" quell-ed-ci:pinned
+      - if: steps.edcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true # another lane may have saved the same key first
+        with:
+          path: ${{ runner.temp }}/ed-image.tar
+          key: ${{ steps.edcache.outputs.cache-primary-key }}
       - name: Run every assigned test once with the race detector
         env:
           LANE: ${{ matrix.lane }}

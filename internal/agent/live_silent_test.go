@@ -160,9 +160,10 @@ func TestLiveASilentStreamIsDegradedAndReconnected(t *testing.T) {
 	proxy := newSilencingProxy(t, upstream)
 	proxy.silence.Store(1)
 	u.Host = proxy.ln.Addr().String()
-	q := u.Query()
-	q.Set("options", "-c wal_sender_timeout=3s")
-	u.RawQuery = q.Encode()
+	// Append rather than re-encode: libpq reads "+" in a query value literally,
+	// which a round trip through url.Values would not keep. The last
+	// occurrence of a repeated parameter wins.
+	u.RawQuery = strings.TrimPrefix(u.RawQuery+"&options=-c%20wal_sender_timeout%3D3s", "&")
 	agentDB := *db
 	agentDB.dsn = u.String()
 
