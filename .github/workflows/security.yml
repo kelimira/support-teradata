@@ -1,0 +1,31 @@
+name: security
+
+# Posts Trivy, osv-scanner, gitleaks and Semgrep findings to the Blue Stack
+# security page (https://coverage.devops.elastio.us) through the shared
+# workflow. Non-blocking: fail-on stays at its default of `none` until this
+# repository's baseline is known.
+#
+# Nightly as well as on changes, because a new CVE lands against an unchanged
+# lockfile without anybody pushing anything.
+
+'on':
+  schedule:
+    - cron: '35 4 * * *'
+  push:
+    branches:
+      - master
+  pull_request: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  id-token: none
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  security:
+    uses: elastio/actions/.github/workflows/security.yml@v1
+    secrets: inherit

@@ -13,6 +13,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Unit-test coverage, posted to https://coverage.devops.elastio.us.
+  # Plain `go test ./...`: the live PostgreSQL / Redis / detector tests skip
+  # without their environment, so this measures the unit suite only. The race
+  # and live lanes above stay the correctness gate.
+  coverage:
+    uses: elastio/actions/.github/workflows/coverage.yml@v1
+    secrets: inherit
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: write
+    with:
+      language: go
+      # The shared workflow installs Go 1.25 with GOTOOLCHAIN=local; go.mod
+      # needs 1.27.3, so let go fetch the toolchain go.mod names.
+      test-command: >-
+        GOTOOLCHAIN=auto
+        go test -covermode=count -coverprofile=coverage.out ./...
+
   docs:
     name: Documentation
     runs-on: ubuntu-latest
