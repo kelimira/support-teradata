@@ -58,6 +58,19 @@ paths:
         whose `system_identifier` differs from the one on record for that
         database name is a different server wearing the same name and is refused
         with 409.
+
+        The same database also comes back with a new `system_identifier` after a
+        major-version upgrade or a restore. When the calling key is the one that
+        database's record was issued, the 409 carries code
+        `SYSTEM_IDENTIFIER_CHANGED`, and the agent may register again with
+        `rebind: true`. The record (id, key, history) then moves to the new
+        identifier, provided the gateway identified the key, the host and port
+        are the ones on record (or `rebind_allow_host_change` is set), and the
+        old server's agent has not heartbeated for three heartbeat intervals.
+        The reply's `rebound_from` names the identifier it moved from. A rebind
+        that does not qualify is a 409 with code `REBIND_REFUSED` and a reason
+        for the operator; a key that is not the database's own gets the plain
+        409 (code `CONFLICT`), or a 403 when it asks to rebind.
       requestBody:
         required: true
         content:
@@ -70,7 +83,7 @@ paths:
               schema: { $ref: "#/components/schemas/Registered" }
         "401": { description: Token not accepted }
         "403": { description: The token is not the key issued for the database this registration matches }
-        "409": { description: Another server already registered under this database name }
+        "409": { description: "Another server already registered under this database name (code CONFLICT), or this database's own server under its previous system identifier (SYSTEM_IDENTIFIER_CHANGED, REBIND_REFUSED)" }
 
   /agents/{agent_id}/heartbeat:
     post:
@@ -441,6 +454,8 @@ components:
         server_version: { type: string, description: As `SHOW server_version` prints it }
         system_identifier: { type: string, description: pg_control_system().system_identifier }
         lineage: { type: string, description: The server's timeline id; positions from two lineages are not comparable }
+        rebind: { type: boolean, default: false, description: "Move this database's record to this system_identifier; sent only after a 409 with code SYSTEM_IDENTIFIER_CHANGED" }
+        rebind_allow_host_change: { type: boolean, default: false, description: "The operator's word that the database was restored to a new host or port, so a rebind may change them" }
 
     Registered:
       type: object
@@ -450,6 +465,7 @@ components:
         heartbeat_interval_seconds: { type: integer, default: 30 }
         disabled: { type: boolean, description: True when the customer has this database turned off; the agent then heartbeats without streaming }
         settings: { $ref: "#/components/schemas/AgentSettings", description: "What an admin set for this agent. Absent means everything as deployed. Applied before the stream starts, so a restarted agent does not run on defaults until its first heartbeat." }
+        rebound_from: { type: string, description: "The system identifier this registration moved the database's record from; only on the registration that did" }
 
     Heartbeat:
       type: object

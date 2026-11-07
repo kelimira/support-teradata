@@ -38,7 +38,28 @@ type Registration struct {
 	ServerVersion    string `json:"server_version"`
 	SystemIdentifier string `json:"system_identifier"`
 	Lineage          string `json:"lineage"`
+
+	// Rebind asks the server to move this database's record to this
+	// system identifier. Sent only after a registration was refused with
+	// CodeSystemIdentifierChanged: a major-version upgrade or a restore gave
+	// the server a new identity (elastio/blue-stack#18080).
+	Rebind bool `json:"rebind,omitempty"`
+	// RebindAllowHostChange is the operator's word that the database now
+	// answers at another host or port (a restore to a new endpoint).
+	RebindAllowHostChange bool `json:"rebind_allow_host_change,omitempty"`
 }
+
+// Codes a 409 on registration carries.
+const (
+	// CodeConflict: another server is registered under this database name.
+	CodeConflict = "CONFLICT"
+	// CodeSystemIdentifierChanged: this key's database is registered under
+	// another system identifier; register again with Rebind.
+	CodeSystemIdentifierChanged = "SYSTEM_IDENTIFIER_CHANGED"
+	// CodeRebindRefused: a rebind was asked for and refused; the error says
+	// why and what to do.
+	CodeRebindRefused = "REBIND_REFUSED"
+)
 
 // Registered is the reply to a registration.
 type Registered struct {
@@ -48,6 +69,9 @@ type Registered struct {
 	// Settings are applied before the stream starts, so a restarted agent
 	// does not run on its deployed values until its first heartbeat.
 	Settings *AgentSettings `json:"settings,omitempty"`
+	// ReboundFrom is the system identifier the server moved this database's
+	// record from, on the registration that did it.
+	ReboundFrom string `json:"rebound_from,omitempty"`
 }
 
 // Statuses an agent reports in a heartbeat.

@@ -46,6 +46,19 @@ type StatusError struct {
 	Body   string
 }
 
+// Refusal is the code and message of a refusal's JSON body
+// ({"error", "code"}), or empty strings when the body is not one.
+func (e *StatusError) Refusal() (code, message string) {
+	var body struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if json.Unmarshal([]byte(e.Body), &body) != nil {
+		return "", ""
+	}
+	return body.Code, body.Error
+}
+
 func (e *StatusError) Error() string {
 	if e.Body == "" {
 		return fmt.Sprintf("HTTP %d", e.Status)
@@ -311,6 +324,6 @@ func (c *Client) once(ctx context.Context, method, path string, body []byte, out
 // readSome returns the start of a body for an error message, and no more: an
 // error page is not something to hold in memory in full.
 func readSome(r io.Reader) string {
-	b, _ := io.ReadAll(io.LimitReader(r, 512))
+	b, _ := io.ReadAll(io.LimitReader(r, 1024))
 	return strings.TrimSpace(string(b))
 }

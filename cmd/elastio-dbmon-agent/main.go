@@ -29,11 +29,17 @@
 // is unaccepted, so an idle server does not retain log on the agent's
 // account.
 //
-// # It never creates or drops a slot
+// # It never creates or drops a slot, with one exception
 //
 // A slot is what holds write-ahead log on the server, so creating one is an
 // operational act with a disk-space consequence and dropping one destroys the
 // client's place in the stream. Both belong to whoever runs the database.
+//
+// The exception is a rebind. A major-version upgrade cannot carry a logical
+// slot across, so the operator drops it, and the server comes back with a
+// new system identifier. When the server agrees it is the same database and
+// moves its record (docs/MAJOR-UPGRADE.md), the agent re-creates the slot it
+// was deployed with, under the same name, if no slot of that name exists.
 //
 // # Configuration
 //
@@ -51,6 +57,10 @@
 //	ELASTIO_DBMON_HASH_SECRET   key for minimising evidence, at least 32 bytes;
 //	                            when unset one is generated and kept beside the
 //	                            ledger
+//	ELASTIO_DBMON_REBIND_ALLOW_HOST_CHANGE  true lets the server move this
+//	                            database's record although its host or port
+//	                            changed (a restore to a new endpoint); see
+//	                            docs/MAJOR-UPGRADE.md. Default: false
 //	ELASTIO_DBMON_ON_DEMAND_ED  true enables separate paced SQL reads (requires ED_ADDR)
 //	ELASTIO_DBMON_SCAN_ONLY     true uses CONNECT/SELECT without replication or ledger
 //	ELASTIO_DBMON_LOG_FORMAT    json (default) or text
@@ -224,6 +234,8 @@ func configFromEnv(env *environment, exists func(string) bool) (agent.Config, er
 		OnDemandED:  env.lookup("ON_DEMAND_ED") == "true",
 		ScanOnly:    env.lookup("SCAN_ONLY") == "true",
 		LedgerPath:  env.lookup("LEDGER_PATH"),
+
+		RebindAllowHostChange: env.lookup("REBIND_ALLOW_HOST_CHANGE") == "true",
 	}
 	if cfg.LedgerPath == "" {
 		cfg.LedgerPath = defaultLedgerPath(exists)

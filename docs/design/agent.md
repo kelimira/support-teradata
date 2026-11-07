@@ -447,6 +447,31 @@ The parent deployment polls a server catalog using its existing connection setti
 
 Managed resource names must match the selected child UUID. Deselecting a child stops and awaits its runtime before dropping its inactive managed slot and publication. Customer-created resources are not touched. Superuser publications include future tables automatically; owned-table publications refresh once a minute. Setup or publication refresh failures are logged. The existing primary database's setup is unchanged.
 
+## A new server identity: upgrades and restores
+
+The server records a database under its `system_identifier`, and the agent's
+source id is that identifier. A major-version upgrade, a restore and a clone
+each start a new cluster with a new identifier, so the same database comes
+back as an unknown server. A registration under a known database name with
+another identifier is refused with 409. When the calling key is that
+database's own, the 409 says `SYSTEM_IDENTIFIER_CHANGED` and the agent
+registers once more with `rebind: true`. The server moves the record
+(`rebound_from` in the reply) only when the gateway identified the key as the
+record's, the host and port are unchanged (or the operator set
+`ELASTIO_DBMON_REBIND_ALLOW_HOST_CHANGE`), and the old server's agent has been
+silent for three heartbeats. Every other answer, including `REBIND_REFUSED`
+with its reason, stops the agent as a 409 always has.
+
+After a rebind the agent re-creates the slot it was deployed with if no slot of
+that name exists. It is the only time the agent creates a slot. The operator
+dropped the slot because the upgrade required it, and the server has just
+agreed that this is the same database. A slot that cannot be created is not
+fatal: the observer reports it missing as a coverage gap. The new identifier
+starts a new lineage, so the ledger and the server's windows from before the
+upgrade are not resumed from. What committed between the old slot being
+dropped and the new one being created was not observed. The runbook is
+[`docs/MAJOR-UPGRADE.md`](../MAJOR-UPGRADE.md) (elastio/blue-stack#18080).
+
 ## Updates: where the replacement image comes from
 
 The agent never replaces itself. A separate updater (`deploy/updater/`) takes

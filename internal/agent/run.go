@@ -132,6 +132,11 @@ type Config struct {
 	ParentAgentID string
 	ScanGate      chan struct{}
 
+	// RebindAllowHostChange lets a rebind move this database's record
+	// although its host or port changed: the operator's word that it was
+	// restored to a new endpoint. See register.
+	RebindAllowHostChange bool
+
 	// Seams for tests. Nil means the real thing.
 	Dialer Dialer
 	Client *Client
@@ -272,6 +277,7 @@ type runtime struct {
 	sourceID string
 	lineage  string
 	name     string
+	dbName   string
 	budget   pgoutput.Budget
 
 	mu sync.Mutex
@@ -402,16 +408,45 @@ func (r *runtime) run(parent context.Context, secret []byte) error {
 // it works. Only two answers end it: a protocol this agent does not speak,
 // and a 409, which means another server is already registered under this
 // database name and carrying on would file this database's windows under it.
+//
+// One 409 is not the end. A major-version upgrade or a restore gives the
+// server a new system identifier, and the server says so
+// (CodeSystemIdentifierChanged) when this agent's key is the one the
+// database's record was issued. The agent then asks once to move the record
+// to the new identity, keeping its history and key (elastio/blue-stack#18080),
+// and re-creates its slot if the upgrade took it.
 func (r *runtime) register(ctx context.Context) (protocol.Registered, error) {
+	rebind := false
 	for attempt := 1; ; attempt++ {
-		reg, err := r.registerOnce(ctx)
+		reg, err := r.registerOnce(ctx, rebind)
 		if err == nil {
+			if reg.ReboundFrom != "" {
+				r.log.Printf("REBOUND -- the server moved this database's record from system identifier %s to %s "+
+					"(a major-version upgrade or a restore); its history and key are kept", reg.ReboundFrom, r.sourceID)
+				r.restoreSlot(ctx)
+			}
 			return reg, nil
 		}
 		var pe *ProtocolError
-		var se *StatusError
-		if errors.As(err, &pe) || (errors.As(err, &se) && se.Status == 409) {
+		if errors.As(err, &pe) {
 			return reg, err
+		}
+		var se *StatusError
+		if errors.As(err, &se) && se.Status == 409 {
+			code, message := se.Refusal()
+			switch {
+			case code == protocol.CodeSystemIdentifierChanged && !rebind:
+				r.log.Printf("this database is registered under another system identifier, and this server's is %s: "+
+					"a major-version upgrade or a restore; asking the server to move its record here", r.sourceID)
+				rebind = true
+				continue
+			case code == protocol.CodeRebindRefused:
+				return reg, fmt.Errorf("the server would not move this database's record to this server: %s: %w", message, err)
+			}
+			return reg, fmt.Errorf("another server is registered under database %q: check that "+
+				"ELASTIO_DBMON_DATABASE_URL names the server this key was issued for. If it is that server after a "+
+				"major-version upgrade or a restore, the key must be the one from this database's setup and the "+
+				"server must support moving the record (elastio/blue-stack#18080): %w", r.dbName, err)
 		}
 		if ctx.Err() != nil {
 			return reg, ctx.Err()
@@ -426,7 +461,7 @@ func (r *runtime) register(ctx context.Context) (protocol.Registered, error) {
 	}
 }
 
-func (r *runtime) registerOnce(ctx context.Context) (protocol.Registered, error) {
+func (r *runtime) registerOnce(ctx context.Context, rebind bool) (protocol.Registered, error) {
 	id, err := r.dialer.Identify(ctx)
 	if err != nil {
 		return protocol.Registered{}, fmt.Errorf("identify the database: %w", err)
@@ -444,6 +479,7 @@ func (r *runtime) registerOnce(ctx context.Context) (protocol.Registered, error)
 		r.sourceID += "-" + hex.EncodeToString(sum[:16])
 	}
 	r.lineage = r.sourceID + "-" + id.Lineage
+	r.dbName = id.Database
 	r.name = r.cfg.AgentName
 	if r.name == "" {
 		if id.Host != "" {
@@ -457,7 +493,50 @@ func (r *runtime) registerOnce(ctx context.Context) (protocol.Registered, error)
 		Host: id.Host, Port: id.Port, Database: id.Database, User: id.User,
 		Slot: r.cfg.Slot, Publication: r.cfg.Publication,
 		ServerVersion: id.ServerVersion, SystemIdentifier: id.SystemIdentifier, Lineage: r.lineage,
+		Rebind: rebind, RebindAllowHostChange: rebind && r.cfg.RebindAllowHostChange,
 	})
+}
+
+// SlotRestorer is a Dialer that can put back the agent's own slot. A
+// major-version upgrade cannot carry a logical slot across (the operator
+// drops it to let the upgrade run), so after the server rebinds the
+// database the slot the agent was deployed with is gone. It is optional, so
+// a test's dialer need not be one.
+type SlotRestorer interface {
+	// RestoreSlot creates the configured slot with pgoutput when no slot of
+	// that name exists. created says whether it did; publication says
+	// whether the configured publication exists, which is never created.
+	RestoreSlot(ctx context.Context) (created, publication bool, err error)
+}
+
+// restoreSlot re-creates the slot after a rebind. This is the one place the
+// agent creates a slot: the operator deployed it with this slot, it went
+// only because the upgrade required it, and the server has just agreed this
+// is the same database. A slot that exists is left alone. A failure is not
+// fatal; the slot observer reports the missing slot as a coverage gap, and
+// the log says what to run.
+func (r *runtime) restoreSlot(ctx context.Context) {
+	if r.cfg.ScanOnly || r.cfg.Slot == "" {
+		return
+	}
+	restorer, ok := r.dialer.(SlotRestorer)
+	if !ok {
+		return
+	}
+	created, publication, err := restorer.RestoreSlot(ctx)
+	switch {
+	case err != nil:
+		r.log.Printf("could not re-create replication slot %q after the rebind: %v; as a user with the REPLICATION "+
+			"privilege run: SELECT pg_create_logical_replication_slot('%s', 'pgoutput');", r.cfg.Slot, err, r.cfg.Slot)
+	case created:
+		r.log.Printf("re-created replication slot %q (pgoutput); what committed between the old slot being dropped "+
+			"and now was not observed", r.cfg.Slot)
+	}
+	if err == nil && !publication {
+		r.log.Printf("publication %q does not exist on this server; the stream cannot start until it does. "+
+			"Create it as the tables' owner, for example: CREATE PUBLICATION %s FOR ALL TABLES;",
+			r.cfg.Publication, r.cfg.Publication)
+	}
 }
 
 // streams keeps a supervised stream running whenever the agent is enabled,

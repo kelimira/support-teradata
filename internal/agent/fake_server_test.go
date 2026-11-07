@@ -41,12 +41,23 @@ type fakeServer struct {
 	heartbeats  []protocol.Heartbeat
 	rules       protocol.RulesConfig
 	refused     int // requests answered with refuse
+
+	// The rebind knobs (elastio/blue-stack#18080). identityChanged makes a
+	// registration under a known database name with another system
+	// identifier a SYSTEM_IDENTIFIER_CHANGED refusal, as the real server
+	// answers the database's own key, rather than a plain CONFLICT.
+	// refuseRebind, when set, is the reason a rebind is refused with.
+	identityChanged bool
+	refuseRebind    string
+	idOf            map[string]string // database name -> agent id
+	registrations   []protocol.Registration
 }
 
 func newFakeServer() *fakeServer {
 	s := &fakeServer{
 		token: "secret-token", protocol: protocol.Version, heartbeat: 30,
 		agents: map[string]protocol.Registration{}, systemOf: map[string]string{}, resolved: map[string]string{},
+		idOf: map[string]string{},
 		rules: protocol.RulesConfig{ProportionThreshold: 0.6},
 	}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
@@ -74,7 +85,7 @@ func (s *fakeServer) snapshot() fakeServer {
 		agents: agents, windows: append([]protocol.JudgedWindow(nil), s.windows...), windowTries: s.windowTries,
 		snapshots: append([]protocol.Snapshot(nil), s.snapshots...), resolved: resolved, gaps: append([]protocol.Gap(nil), s.gaps...),
 		retention: append([]protocol.Retention(nil), s.retention...), heartbeats: append([]protocol.Heartbeat(nil), s.heartbeats...),
-		refused: s.refused,
+		refused: s.refused, registrations: append([]protocol.Registration(nil), s.registrations...),
 	}
 }
 
@@ -105,14 +116,34 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		s.registrations = append(s.registrations, reg)
+		refuse := func(code, message string) {
+			reply(http.StatusConflict, map[string]string{"error": message, "code": code})
+		}
+		reboundFrom := ""
 		if known, ok := s.systemOf[reg.Database]; ok && known != reg.SystemIdentifier {
-			http.Error(w, "another server is registered under this database name", http.StatusConflict)
-			return
+			switch {
+			case !s.identityChanged:
+				refuse(protocol.CodeConflict, "another server is registered under this database name")
+				return
+			case !reg.Rebind:
+				refuse(protocol.CodeSystemIdentifierChanged, "this database is registered with a different PostgreSQL system identifier")
+				return
+			case s.refuseRebind != "":
+				refuse(protocol.CodeRebindRefused, s.refuseRebind)
+				return
+			}
+			reboundFrom = known
 		}
 		s.systemOf[reg.Database] = reg.SystemIdentifier
-		id := "agent-" + reg.SystemIdentifier
+		id, ok := s.idOf[reg.Database]
+		if !ok {
+			id = "agent-" + reg.SystemIdentifier
+			s.idOf[reg.Database] = id
+		}
 		s.agents[id] = reg
-		reply(http.StatusOK, protocol.Registered{AgentID: id, HeartbeatIntervalSeconds: s.heartbeat, Disabled: s.disabled, Settings: s.settings})
+		reply(http.StatusOK, protocol.Registered{AgentID: id, HeartbeatIntervalSeconds: s.heartbeat, Disabled: s.disabled,
+			Settings: s.settings, ReboundFrom: reboundFrom})
 		return
 	}
 

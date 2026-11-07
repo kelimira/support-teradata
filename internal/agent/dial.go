@@ -181,6 +181,40 @@ func (d *pgDialer) Identify(ctx context.Context) (Identity, error) {
 	return id, nil
 }
 
+// RestoreSlot creates the configured slot when none of its name exists. It
+// runs on the plain connection; pg_create_logical_replication_slot needs the
+// REPLICATION privilege the agent streams with.
+func (d *pgDialer) RestoreSlot(ctx context.Context) (created, publication bool, err error) {
+	pc, err := pgconn.ConnectConfig(ctx, d.plain)
+	if err != nil {
+		return false, false, fmt.Errorf("connect: %w", err)
+	}
+	defer pc.Close(ctx)
+	exists := func(sql, name string) (bool, error) {
+		res := pc.ExecParams(ctx, sql, [][]byte{[]byte(name)}, nil, nil, nil).Read()
+		if res.Err != nil {
+			return false, res.Err
+		}
+		if len(res.Rows) != 1 || len(res.Rows[0]) != 1 {
+			return false, errors.New("unexpected reply")
+		}
+		return string(res.Rows[0][0]) == "t", nil
+	}
+	if publication, err = exists(`SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)`, d.publication); err != nil {
+		return false, false, fmt.Errorf("look for the publication: %w", err)
+	}
+	have, err := exists(`SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)`, d.slot)
+	if err != nil || have {
+		return false, publication, err
+	}
+	res := pc.ExecParams(ctx, `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`,
+		[][]byte{[]byte(d.slot)}, nil, nil, nil).Read()
+	if res.Err != nil {
+		return false, publication, res.Err
+	}
+	return true, publication, nil
+}
+
 // liveSource is a pgoutput source over a replication connection, with the
 // connection's liveness beside it.
 type liveSource struct {

@@ -205,13 +205,19 @@ type fakeDialer struct {
 	// silent is how many of the next streams the server never says
 	// anything on.
 	silent atomic.Int32
+	// system is the system identifier the server reports; "" is systemID.
+	system string
 
 	mu      sync.Mutex
 	sources []*scriptedSource
 }
 
 func (d *fakeDialer) Identify(context.Context) (agent.Identity, error) {
-	return agent.Identity{SystemIdentifier: systemID, Lineage: timeline, ServerVersion: "16.3", Host: "db.example", Port: 5432, Database: "app", User: "quell"}, nil
+	system := d.system
+	if system == "" {
+		system = systemID
+	}
+	return agent.Identity{SystemIdentifier: system, Lineage: timeline, ServerVersion: "16.3", Host: "db.example", Port: 5432, Database: "app", User: "quell"}, nil
 }
 
 func (d *fakeDialer) Replicate(_ context.Context, sourceID, _ string, _ uint64, _ func() bool) (agent.Replication, error) {

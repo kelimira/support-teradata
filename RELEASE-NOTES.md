@@ -1,3 +1,10 @@
+# Database monitoring agent 0.1.14
+
+- A database keeps its record, history and key through a PostgreSQL major-version upgrade or a restore. Both give the server a new system identifier, which used to make the agent stop with "another server is registered under this database name". The agent now asks the server to move the record to the new identifier. The server does so only for the database's own key, at the same host and port, once the old server's agent has gone quiet. It then re-creates its replication slot if the upgrade removed it. See `docs/MAJOR-UPGRADE.md`.
+- `ELASTIO_DBMON_REBIND_ALLOW_HOST_CHANGE=true` permits that move when the database was restored to a new endpoint.
+- When the server refuses a move, the agent stops and logs the server's reason and what to do.
+- Every addition is an optional field. The protocol version is unchanged. An older server never offers a rebind, so this agent behaves exactly as 0.1.13 with it.
+
 # Database monitoring agent 0.1.13
 
 - Each finding now names the last commit before the destruction it observed (transaction id, commit position and time) and how many transactions in its window followed that commit. This is the commit that precedes the first destructive one, read from the stream; it is not an estimate of when an attack began. When the destruction starts a window, the agent reads that commit back from its own ledger, or sends its position alone if the ledger no longer holds it.
