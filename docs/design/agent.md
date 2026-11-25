@@ -209,6 +209,33 @@ need it, so the ledger is bounded by the review period. `ledger.File.Prune`
 compacts the file in the same call, because the file is the index's only
 source on open and a prune that came undone on restart would not be a prune.
 
+## The learning period
+
+The agent learns which relations of this database routinely lose most of their
+rows in one window, and then judges with what it learned
+([`rules.md`](rules.md) §6.7.2). The learning period is
+`ELASTIO_DBMON_LEARN_DAYS` days of commit time from the first window judged,
+14 by default, at most 3,650. `0` turns learning off.
+
+- **During learning, findings are exactly what they would be without it.** A new
+  database is never less watched than before.
+- **The agent learns only from a window the server accepted,** and skips a window
+  at or before the last one learned. A window judged again after a restart is
+  not counted twice.
+- **The profile is kept beside the ledger** as `<ledger>.profile`: relation names
+  and counts, no keys or values (invariant 11). It goes on the same durable
+  storage as the ledger, so a task replacement does not start learning again. If
+  the file is lost or unreadable, a new learning period starts. That is the safe
+  direction.
+- **When the period ends, the profile is frozen** and the agent logs it once.
+  To learn again, remove the file.
+
+**Specified, not built.** The server does not know the agent is learning, so the
+UI cannot show "learning, day 5 of 14", and an operator cannot approve a monthly
+job that 14 days cannot see. Both need the profile to be reported in the
+heartbeat and a server setting in place of the environment variable. See
+"Settings from the server".
+
 ## A transaction too large to hold
 
 A transaction is held whole until COMMIT, because a window is judged on whole

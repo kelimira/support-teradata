@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/limits"
 )
@@ -248,6 +249,26 @@ func TestTheScratchDirectoryIsNeverTheLedgers(t *testing.T) {
 		_, err := configFromEnv(env(with(complete, "ELASTIO_DBMON_ED_ADDR", "ed:80", "ELASTIO_DBMON_ED_SCRATCH_DIR", dir)), nothingExists)
 		if err == nil || !strings.Contains(err.Error(), "ED_SCRATCH_DIR") {
 			t.Errorf("%s was accepted as scratch space: %v", dir, err)
+		}
+	}
+}
+
+func TestTheLearningPeriodDefaultsToTwoWeeksAndCanBeTurnedOff(t *testing.T) {
+	cfg, err := configFromEnv(env(complete), nothingExists)
+	if err != nil || cfg.LearnFor != 14*24*time.Hour {
+		t.Fatalf("default learning period %v, %v; want 14 days", cfg.LearnFor, err)
+	}
+	cfg, err = configFromEnv(env(with(complete, "ELASTIO_DBMON_LEARN_DAYS", "0")), nothingExists)
+	if err != nil || cfg.LearnFor != 0 {
+		t.Fatalf("LEARN_DAYS=0 gave %v, %v; want learning off", cfg.LearnFor, err)
+	}
+	cfg, err = configFromEnv(env(with(complete, "ELASTIO_DBMON_LEARN_DAYS", "30")), nothingExists)
+	if err != nil || cfg.LearnFor != 30*24*time.Hour {
+		t.Fatalf("LEARN_DAYS=30 gave %v, %v", cfg.LearnFor, err)
+	}
+	for _, bad := range []string{"-1", "two weeks", "1.5", "3651", "106752"} {
+		if _, err := configFromEnv(env(with(complete, "ELASTIO_DBMON_LEARN_DAYS", bad)), nothingExists); err == nil || !strings.Contains(err.Error(), "ELASTIO_DBMON_LEARN_DAYS") {
+			t.Errorf("LEARN_DAYS=%q was not refused by name: %v", bad, err)
 		}
 	}
 }

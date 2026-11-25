@@ -67,7 +67,9 @@ jobs:
     permissions:
       contents: read
       id-token: write # authenticated ECR Public pulls, see below
-    timeout-minutes: 4
+    # The core lane takes 2.5 to 4 minutes; with a cold race cache it ran past
+    # 4 and was cancelled (master run 40559926730, PR #37). 8 leaves room.
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:

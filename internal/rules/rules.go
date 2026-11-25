@@ -112,6 +112,10 @@ type Check struct {
 // verdict did I edit". Edit features, bump FeatureVersion; edit rules, bump
 // RulesetVersion; edit both, bump both.
 //
+// RulesetVersion 9 -> 10 on 2026-11-23: a learned per-relation profile
+// (Config.Profile, profile.go) can explain a relation the threshold would have
+// raised on, so the same evidence can produce a different verdict.
+//
 // RulesetVersion 8 -> 9: confirmed integrity failures in sampled replicated
 // inserts and updates produce a distinct corruption finding.
 //
@@ -165,7 +169,7 @@ type Check struct {
 // missed on #191 itself and found by an outside review -- exactly the case the
 // paragraph above now exists to prevent.
 const (
-	RulesetVersion = "9"
+	RulesetVersion = "10"
 	FeatureVersion = "4"
 )
 
@@ -432,6 +436,14 @@ func (f Finding) WithIdentity(sourceID string) Finding {
 	for _, g := range f.Gaps {
 		fmt.Fprintf(h, "%s\x00%d\x00", g.Relation, g.Unexplained)
 	}
+	// A learned profile is an input to the verdict, so what it said is in the
+	// identity. Absent when no profile was consulted, which keeps every id a
+	// profile-less evaluation produced unchanged.
+	for _, c := range f.Checks {
+		if c.Name == checkLearnedTurnover {
+			fmt.Fprintf(h, "\x01learned\x00%t\x00%s\x00", c.Suppresses, c.Detail)
+		}
+	}
 	for _, e := range f.Encrypted {
 		fmt.Fprintf(h, "\x01enc\x00%s\x00%s\x00%d\x00%t\x00", e.Relation, e.Column, e.Rows, e.Sampled)
 	}
@@ -480,9 +492,9 @@ func plural(n int, noun string) string {
 // reason the window-level version does: an unknown denominator is not a small
 // one, and a stream carries no catalog, so this is the common case rather than
 // the edge. coverage is the share of unexplained relations whose size was known.
-func unexplainedProportion(f features.Set) (proportion float64, known bool, coverage float64) {
+func unexplainedProportion(f features.Set, rels []string) (proportion float64, known bool, coverage float64) {
 	unexplained := map[string]bool{}
-	for _, rel := range f.UnrefilledRelations {
+	for _, rel := range rels {
 		unexplained[rel] = true
 	}
 
@@ -903,6 +915,11 @@ type Config struct {
 	// nobody edits tolerates zero rewrites and routine archival deletes. One
 	// map made the customer state one number and have it mean both.
 	RewriteLimits map[string]int
+
+	// Profile is what this database's own traffic taught the deletion
+	// detector during its learning period. Nil means none: the window is
+	// judged exactly as it was before profiles existed. See Profile.
+	Profile *Profile
 }
 
 // DefaultConfig is the fitted starting point. See Config.
@@ -1059,7 +1076,29 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 		return out
 	}
 
-	if !f.ProportionKnown {
+	// The learned profile runs after the declared limits, so a ceiling the
+	// customer stated always wins over one the detector inferred, and only over
+	// the relations nothing else explained. It SUBTRACTS, like churn: a queue
+	// that routinely empties explains itself and nothing beside it.
+	unexplainedRels := f.UnrefilledRelations
+	var learned map[string]bool
+	if cfg.Profile != nil && len(unexplainedRels) > 0 {
+		var c Check
+		c, learned = profileCheck(cfg.Profile, f, unexplainedRels, cfg.ProportionThreshold)
+		out.Checks = append(out.Checks, c)
+		if c.Suppresses {
+			out.Verdict = VerdictSuppressed
+			out.Explanation = cfg.Profile.plainExplanation(f, learned)
+			return out
+		}
+		unexplainedRels = without(unexplainedRels, learned)
+	}
+
+	// The window-wide gate does not apply once the profile has narrowed the
+	// relations judged: an unsized queue it explained must not make a sized
+	// wipe beside it undecidable. unexplainedProportion asks the same question
+	// of what is left.
+	if !f.ProportionKnown && len(learned) == 0 {
 		out.Verdict = VerdictUndecidable
 		out.Explanation = fmt.Sprintf("%s, but %.0f%% of the destroyed relations had no known size, so the proportion of each table removed is unknown",
 			out.Destruction(), (1-f.ProportionCoverage)*100)
@@ -1079,7 +1118,7 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	// Three of twenty benign real-traffic runs fired this way, all of them in
 	// windows containing a job plus ordinary traffic — which is every window a
 	// production database produces.
-	unexplained, known, coverage := unexplainedProportion(f)
+	unexplained, known, coverage := unexplainedProportion(f, unexplainedRels)
 	if !known {
 		out.Verdict = VerdictUndecidable
 		out.Explanation = fmt.Sprintf("%s, but %.0f%% of the unexplained relations had no known size, so the proportion of each table removed is unknown",
@@ -1097,6 +1136,9 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 		out.Verdict = VerdictBelowThreshold
 		out.Explanation = fmt.Sprintf("%s, at most %.1f%% of any one observed relation left unaccounted for, below the %.0f%% reporting threshold%s",
 			out.Destruction(), unexplained*100, cfg.ProportionThreshold*100, out.gapSuffix())
+		if len(learned) > 0 {
+			out.Explanation += "." + cfg.Profile.learnedNote(f, learned)
+		}
 		return out
 	}
 
@@ -1104,7 +1146,7 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	if partial {
 		out.Severity = SeverityMedium
 		out.Explanation = fmt.Sprintf("%s. A reload accounts for some of it, but %d relation(s) were destroyed and never repopulated, up to %.1f%% of one of them: %v",
-			out.Destruction(), len(f.UnrefilledRelations), unexplained*100, f.UnrefilledRelations)
+			out.Destruction(), len(unexplainedRels), unexplained*100, unexplainedRels)
 		return out
 	}
 	out.Severity = SeverityHigh
@@ -1113,6 +1155,9 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 	return out
 }
 
+// CheckRefill names the delete-then-refill discriminator in a finding.
+const CheckRefill = "delete-then-refill"
+
 // refillCheck is the delete-then-refill discriminator: an ETL reload removes and
 // replaces, destruction only removes.
 //
@@ -1120,7 +1165,7 @@ func EvaluateWithEnrichment(f features.Set, collapses []enrich.Delta, cfg Config
 // count for the removed side, so no ratio can be formed and RefillAfterTruncate
 // is the only available signal. A delete-and-reload does carry one.
 func refillCheck(f features.Set) Check {
-	c := Check{Name: "delete-then-refill", Applied: true}
+	c := Check{Name: CheckRefill, Applied: true}
 
 	switch {
 	case f.RefillAfterTruncate:
@@ -1180,6 +1225,17 @@ func quantisationNote(f features.Set) Check {
 // It reuses Finding rather than inventing a shape, because a second detector
 // that needed a second envelope would be evidence the first one's shape was
 // wrong.
+// without returns xs minus the members of drop, in order.
+func without(xs []string, drop map[string]bool) []string {
+	var out []string
+	for _, x := range xs {
+		if !drop[x] {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
 func contains(xs []string, want string) bool {
 	for _, x := range xs {
 		if x == want {

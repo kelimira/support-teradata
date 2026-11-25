@@ -29,9 +29,22 @@ func Explained(original judge.Window, later []evidence.Envelope) (rules.Finding,
 	combined.Envelopes = append(combined.Envelopes, later...)
 
 	for _, f := range judge.Findings(combined) {
-		if f.Detector == rules.DetectorBulkDeletion && f.Verdict == rules.VerdictSuppressed {
+		// Later activity explains a finding only by refilling it. A learned
+		// profile can also suppress the combined window, but that is not
+		// something that happened later, and must not resolve a finding as if
+		// it were.
+		if f.Detector == rules.DetectorBulkDeletion && f.Verdict == rules.VerdictSuppressed && refilled(f) {
 			return f, true
 		}
 	}
 	return rules.Finding{}, false
+}
+
+func refilled(f rules.Finding) bool {
+	for _, c := range f.Checks {
+		if c.Name == rules.CheckRefill && c.Suppresses {
+			return true
+		}
+	}
+	return false
 }

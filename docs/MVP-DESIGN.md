@@ -399,6 +399,14 @@ Ours to make, not questions for anyone else.
    hunch** — published fleet measurements put strictly periodic databases at 0.2%
    to 3%, so a time-of-day baseline would learn a shape the median database does
    not have. See [`design/features.md`](design/features.md) §6.9.
+   **Updated 2026-11-23: a per-relation learned profile now exists; time-of-day
+   baselines stay deferred.** The benign week on dev's `catalog` gave the
+   evidence the corpus could not: 97 HIGH false positives in 37 days, all from
+   small queue and lease tables that empty in every window. The agent learns which
+   relations routinely empty for a learning period (default 14 days), then judges
+   with that. The absolute threshold stays the floor during learning and for
+   every relation the profile does not cover. See
+   [`design/rules.md`](design/rules.md) §6.7.2.
 4. **Where the discriminators run.** Proposal: inside the rule stage as first-class
    features, so their outcome is visible in `benign_patterns_checked` rather than
    silently suppressing a finding.

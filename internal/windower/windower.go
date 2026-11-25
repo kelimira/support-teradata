@@ -126,6 +126,18 @@ type Windower struct {
 	// and a restart then starts it empty.
 	HistoryPath string
 
+	// LearnFor, when positive, turns on the learned profile: windows whose
+	// last commit falls within LearnFor of the first one learned teach it,
+	// and every later window is judged with it (rules.Profile). Zero turns it
+	// off, and every window is judged as it was before profiles existed.
+	// ProfilePath is where it is kept across restarts; empty keeps it in
+	// memory, and a restart then starts a new learning period.
+	LearnFor    time.Duration
+	ProfilePath string
+
+	profile          *rules.Profile
+	profileAnnounced bool
+
 	open      []ledger.Meta     // the open window, as the index describes it
 	openBytes int               // canonical bytes of open, for the size budget
 	openedAt  evidence.Position // exclusive start of the open window
@@ -285,11 +297,16 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 	if w.Corruption != nil {
 		cfg.Corrupted = w.Corruption()
 	}
+	// The profile in force is applied to review too, so a relation it explains
+	// does not keep a refilled finding standing; window.Explained still
+	// resolves only on a refill, never on the profile alone.
+	judgedCfg := cfg
+	judgedCfg.Profile = w.enforcedProfile(w.open[n-1].CommitTime)
 	judged := judge.Window{
 		SourceID: w.SourceID, Envelopes: closing,
 		SizesBefore: w.before.Rows, SizesAfter: after.Rows,
 		CarriedBefore: w.carriedBefore(w.before),
-		ClosedBy:      reason, Config: cfg,
+		ClosedBy:      reason, Config: judgedCfg,
 		Start: startPoint(w.openedAt),
 	}
 	relations := Relations(closing, w.before.Rows)
@@ -310,6 +327,7 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 	if err != nil {
 		return err
 	}
+	w.learn(findings, to, lastAt, cfg.ProportionThreshold)
 	closing, judged = nil, judge.Window{}
 
 	w.openedAt = to
@@ -323,7 +341,7 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 
 	// Content verdicts belong to this window and must not contaminate review of older windows.
 	cfg.Encrypted, cfg.Corrupted = nil, nil
-	if err = w.review(ctx, cfg, to, lastAt); err != nil {
+	if err = w.review(ctx, judgedCfg, to, lastAt); err != nil {
 		return err
 	}
 	return w.prune(ctx, to, lastAt)

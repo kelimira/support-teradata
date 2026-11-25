@@ -137,6 +137,11 @@ type Config struct {
 	// restored to a new endpoint. See register.
 	RebindAllowHostChange bool
 
+	// LearnFor is the learning period of the deletion detector's per-relation
+	// profile (rules.Profile), kept beside the ledger. Zero turns learning
+	// off. The command defaults it to rules.DefaultLearnFor.
+	LearnFor time.Duration
+
 	// Seams for tests. Nil means the real thing.
 	Dialer Dialer
 	Client *Client
@@ -368,6 +373,7 @@ func (r *runtime) run(parent context.Context, secret []byte) error {
 		// so a size estimate PostgreSQL has not yet refreshed is not read as
 		// rows that vanished (windower.carriedBefore).
 		HistoryPath: r.cfg.LedgerPath + ".removals",
+		LearnFor:    r.cfg.LearnFor, ProfilePath: r.cfg.LedgerPath + ".profile",
 	}
 	if r.collector != nil {
 		w.Content = r.analyse

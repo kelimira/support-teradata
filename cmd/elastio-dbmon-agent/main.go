@@ -109,12 +109,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/agent"
 	"github.com/elastio/database-monitoring-agent/internal/limits"
+	"github.com/elastio/database-monitoring-agent/internal/rules"
 	"github.com/elastio/database-monitoring-agent/internal/sizing"
 )
 
@@ -129,6 +131,10 @@ var version = "dev"
 // encryption detector. The image creates it, owned by the agent's user, so a
 // task-local volume mounted there is writable.
 const edScratchDir = "/var/lib/elastio-dbmon-ed"
+
+// maxLearnDays bounds ELASTIO_DBMON_LEARN_DAYS well inside time.Duration, so a
+// large value cannot overflow into a negative period that turns learning off.
+const maxLearnDays = 3650
 
 // Where the ledger lives when nothing says. legacyLedgerDir is where agents
 // before 0.1.5 kept it; see defaultLedgerPath.
@@ -239,6 +245,16 @@ func configFromEnv(env *environment, exists func(string) bool) (agent.Config, er
 	}
 	if cfg.LedgerPath == "" {
 		cfg.LedgerPath = defaultLedgerPath(exists)
+	}
+	// The deletion detector learns this database's own turnover for LEARN_DAYS
+	// before judging with it; 0 turns learning off. See rules.Profile.
+	cfg.LearnFor = rules.DefaultLearnFor
+	if s := env.lookup("LEARN_DAYS"); s != "" {
+		days, err := strconv.Atoi(s)
+		if err != nil || days < 0 || days > maxLearnDays {
+			return cfg, fmt.Errorf("%sLEARN_DAYS must be a whole number of days from 0 (learning off) to %d; got %q", prefix, maxLearnDays, s)
+		}
+		cfg.LearnFor = time.Duration(days) * 24 * time.Hour
 	}
 	if s := env.lookup("HASH_SECRET"); s != "" {
 		if len(s) < 32 {

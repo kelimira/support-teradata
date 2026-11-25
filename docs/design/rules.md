@@ -122,6 +122,121 @@ destruction away, so the report's vocabulary was a suppressor's — and a relati
 that removed 8000 rows against a limit of 500 rendered as "not matched", which
 reads as the breach not having happened.
 
+### 6.7.2 The learned turnover profile
+
+A declared limit needs a customer to state one. Most do not, so the detector
+can also learn a ceiling from the database's own traffic. `rules.Profile` holds
+what one learning period taught: for each relation, how many windows removed
+stored rows, how many of those removed at least the reporting threshold of the
+table, and the most stored rows removed in one window.
+
+**Why it exists, measured.** On blue-stack dev's `catalog`, 37 days of benign
+traffic (2026-10-01 to 11-07) raised 97 HIGH findings. Each one involved a
+queue, lease or observation buffer of one to ten rows whose whole contents are
+replaced in every window: `ingest_cloud_connector_leases` in 95 findings,
+`incident_observations` in 95, `asset_health_queue` in 48. For such a table,
+100% of the relation is the normal state. A fixed threshold cannot know that;
+the table's own history can. Refill matching does not see it, because each
+window refills with new keys.
+
+**How it decides.** The profile is consulted after the refill check and after
+the declared limits, and only for relations that neither explained. A relation
+is explained when both of these are true:
+
+- The learning period saw it emptied, at or above the threshold, in at least
+  `MinEmptied` (3) windows. One emptying is an event; three is a habit.
+- This window removed no more than `CeilingMargin` (2) times its learned
+  maximum of stored rows.
+
+It subtracts, as churn does. An explained relation leaves the window, and the
+rest of the window is judged as before. A queue that empties cannot excuse a
+wipe of `orders` beside it.
+
+**Properties, each tested:**
+
+- **A declared limit wins.** A ceiling the customer stated overrules one the
+  detector inferred.
+- **It explains itself (invariant 7).** The `learned-turnover` check names each
+  relation it explained, with its learned counts, and each relation it did not,
+  with the reason. The explanation itself is written for a security lead, not
+  an engineer. It gives the learning dates and the numbers, and no check names.
+  A window whose only large loss was a learned table is suppressed:
+
+  > No alert. 15 rows deleted, 12 of them added in the same monitoring window.
+  > This is normal for this database, learned from its own activity from 1 Oct
+  > 2026 to 15 Oct 2026. catalog.leases: most of it was deleted 14 times while
+  > learning, never more than 3 rows at one time; this time 3. A loss of more
+  > than 2 times the most seen while learning is checked as usual.
+
+  When other tables lost a little in the same window, the verdict is
+  `below_threshold`, judged on those tables, and the same sentences follow
+  "Not counted:". On dev `catalog` that is every one of the 44 windows the
+  profile changed.
+- **It is asked only about a relation at or above the threshold**, or of unknown
+  size. A learned relation that lost little is judged like any other, so the
+  verdict stays `below_threshold` and is not counted as a suppression.
+- **It never resolves a finding on review by itself.** Review applies the profile
+  in force, but a standing finding is resolved as explained by later activity only
+  when the refill check also explained it.
+- **It is frozen when the period ends.** The freeze is stored in the file, so a
+  later window whose commit time is earlier cannot reopen learning. A new
+  `ELASTIO_DBMON_LEARN_DAYS` takes effect on restart while the profile is still
+  learning, and is logged and ignored once it is frozen. If the profile learned from windows it
+  had explained, each window at twice the last maximum would double the ceiling,
+  and a slow attacker could teach it to accept a wipe. This is the "boiling frog"
+  attack measured on network anomaly detectors (Rubinstein et al., ANTIDOTE, IMC
+  2009). SPOT (Siffer et al., KDD 2017) also excludes flagged values from the
+  model. To learn again, start a new period.
+- **It learns per relation, not per hour.** §6.9 of `features.md` records why a
+  time-of-day baseline would learn a shape that most databases do not have.
+- **No profile, no change in verdict.** With `Config.Profile` nil, the check is
+  not added and every verdict, explanation and check is unchanged. The corpus
+  replay output was byte-identical before `RulesetVersion` went from 9 to 10;
+  the bump changes only the version string and the finding ids.
+- **The profile is in the finding id** when it was consulted, because it changes
+  the sentence.
+
+**What it does not do.** It does not fit a statistical tail. Fourteen days of
+15-minute windows is at most 1,344 samples per relation, and far fewer for a
+relation that deletes rarely. That is too few for extreme-value thresholds or a
+stable 99.9th percentile. The literature recommends a stable per-entity
+invariant in this case (Sommer and Paxson, IEEE S&P 2010), and "this table is
+routinely emptied" is one. It does not group tables by name: the tables named
+`backups_<hash>_<yyyymm>` are learned one by one.
+
+**Replay on the real false positives. Manual verification, not reproducible
+from this repository:** the input is the dev server's stored windows, which hold
+internal table names and are not committed. The 110 stored dev-catalog windows
+were replayed through the Go code with a temporary test: learn for N days, then
+judge.
+
+| Learn | HIGH findings after learning | Still raised | No longer raised | Injected attacks still HIGH |
+|---|---|---|---|---|
+| 7 days | 79 | 6 | 73 | 239 of 239 |
+| 14 days | 50 | 6 | 44 | 152 of 152 |
+| 21 days | 29 | 5 | 24 | 88 of 88 |
+
+The injected attacks were: a 95% wipe of a 1,000-row table added to each window,
+and each learned relation losing three times its learned maximum. **Caveats:**
+
+- The server keeps only windows that raised something, so this replay learned
+  from those windows. The live agent learns from every window, but `Emptied`
+  grows only in a window that removes at least the threshold, and such a window
+  raises. Expect about the same result live, not a better one.
+- The six that remain are one to three rows from tables of one to three rows
+  that emptied fewer than three times in the learning period. Six HIGH findings
+  in 23 days **does not meet** the bar of zero high findings across a benign
+  week.
+- `incident_observations` learned a maximum of 22,541 stored rows, but its
+  largest sampled size was 8,852. The size is a `reltuples` estimate, and its
+  ceiling rests on it.
+
+**Known limit: the learning period must be clean.** An attack seen three times
+during learning is learned as a habit, and a fourth within twice its size is
+explained away (`TestAttacksDuringLearningAreLearnedAsAHabit`). `orders-uat`,
+which runs staged attacks, would learn exactly that. Turn learning off
+(`ELASTIO_DBMON_LEARN_DAYS=0`) on any database where attacks are staged.
+
 ### 6.8 M2's exit gate, measured
 
 The rule stage exists (`internal/rules`) and grades itself against the whole

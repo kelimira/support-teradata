@@ -4,6 +4,7 @@
 - `ELASTIO_DBMON_REBIND_ALLOW_HOST_CHANGE=true` permits that move when the database was restored to a new endpoint.
 - When the server refuses a move, the agent stops and logs the server's reason and what to do.
 - Every addition is an optional field. The protocol version is unchanged. An older server never offers a rebind, so this agent behaves exactly as 0.1.13 with it.
+- Fewer false alarms from queue and lease tables. For its first 14 days the agent learns which tables of this database routinely lose most of their rows in one window, and how many rows they lose. After that, such a table losing no more than twice its learned maximum no longer raises a bulk-deletion finding; the finding is kept as suppressed, with the reason. Every other table is judged as before. During the learning period nothing changes. Set `ELASTIO_DBMON_LEARN_DAYS` to change the period, or to `0` to turn learning off.
 
 # Database monitoring agent 0.1.13
 
