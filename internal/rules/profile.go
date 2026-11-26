@@ -45,7 +45,10 @@ type Profile struct {
 	Until    time.Time     `json:"until"`
 
 	// Through is the ordinal of the last window end learned, so a window
-	// re-judged after a restart is not counted twice (invariant 3).
+	// re-judged after a restart is not counted twice (invariant 3). A new
+	// profile starts it at what the ledger already held (windower), so
+	// evidence from before the profile existed cannot start the period at
+	// its own, older commit time.
 	Through uint64 `json:"through"`
 	Windows int    `json:"windows"`
 
@@ -73,8 +76,11 @@ type LearnedRelation struct {
 // checkLearnedTurnover names the profile's discriminator in a finding.
 const checkLearnedTurnover = "learned-turnover"
 
-// ProfileVersion is bumped when what a profile file means changes.
-const ProfileVersion = 1
+// ProfileVersion is bumped when what a profile file means changes. Version 2
+// learns nothing the ledger held before the profile; a version 1 file may have
+// started its period at such a window, so it is read as unreadable and learning
+// starts again.
+const ProfileVersion = 2
 
 // MinEmptied is how many learned windows must have emptied a relation before
 // the profile will call that ordinary. One emptying is an event; three is a
@@ -123,7 +129,7 @@ func (p *Profile) Relearn(learnFor time.Duration) bool {
 // already carries the per-relation breakdown the rules judged, so what is
 // learned is exactly what a later window is compared against.
 func (p *Profile) Observe(f Finding, through uint64, last time.Time, threshold float64) bool {
-	if p.Frozen || (p.Windows > 0 && through <= p.Through) {
+	if p.Frozen || through <= p.Through {
 		return false
 	}
 	if p.Windows == 0 {

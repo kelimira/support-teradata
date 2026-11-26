@@ -188,6 +188,7 @@ func (w *Windower) position(ctx context.Context) error {
 	}
 	w.openedAt, w.positioned = end, true
 	w.loadHistory()
+	w.loadProfile(ctx) // before the first read, so it starts after what the ledger holds now
 	return nil
 }
 
@@ -301,7 +302,7 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 	// does not keep a refilled finding standing; window.Explained still
 	// resolves only on a refill, never on the profile alone.
 	judgedCfg := cfg
-	judgedCfg.Profile = w.enforcedProfile(w.open[n-1].CommitTime)
+	judgedCfg.Profile = w.enforcedProfile(ctx, w.open[n-1].CommitTime)
 	judged := judge.Window{
 		SourceID: w.SourceID, Envelopes: closing,
 		SizesBefore: w.before.Rows, SizesAfter: after.Rows,
@@ -327,7 +328,7 @@ func (w *Windower) close(ctx context.Context, n int, reason string) error {
 	if err != nil {
 		return err
 	}
-	w.learn(findings, to, lastAt, cfg.ProportionThreshold)
+	w.learn(ctx, findings, to, lastAt, cfg.ProportionThreshold)
 	closing, judged = nil, judge.Window{}
 
 	w.openedAt = to

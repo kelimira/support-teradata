@@ -337,3 +337,15 @@ func TestALearnedQueueBesideATruncateAndRefillKeepsTheTruncate(t *testing.T) {
 		t.Errorf("the truncate is hidden or overstated: %s", f.Explanation)
 	}
 }
+
+// A version 1 profile may have started its period at a window from before the
+// agent was upgraded, so it is refused and learning starts again.
+func TestAVersionOneProfileIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.profile")
+	if err := os.WriteFile(path, []byte(`{"version":1,"windows":1,"frozen":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := rules.LoadProfile(path); p != nil || err == nil || !strings.Contains(err.Error(), "version 1, want 2") {
+		t.Fatalf("LoadProfile = %+v, %v; want the version 1 file refused", p, err)
+	}
+}

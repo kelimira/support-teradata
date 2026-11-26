@@ -214,7 +214,7 @@ source on open and a prune that came undone on restart would not be a prune.
 The agent learns which relations of this database routinely lose most of their
 rows in one window, and then judges with what it learned
 ([`rules.md`](rules.md) §6.7.2). The learning period is
-`ELASTIO_DBMON_LEARN_DAYS` days of commit time from the first window judged,
+`ELASTIO_DBMON_LEARN_DAYS` days of commit time from the first window learned,
 14 by default, at most 3,650. `0` turns learning off.
 
 - **During learning, findings are exactly what they would be without it.** A new
@@ -222,6 +222,16 @@ rows in one window, and then judges with what it learned
 - **The agent learns only from a window the server accepted,** and skips a window
   at or before the last one learned. A window judged again after a restart is
   not counted twice.
+- **A new profile learns nothing the ledger already held.** It starts after the
+  ledger's last accepted position when the agent starts. On UAT the database
+  had been idle for five days, and the ledger still held a transaction from
+  before the upgrade. Learned, it started the period five days in the past, and
+  the first new window froze the profile with nothing learned. A profile file
+  from before this rule (version 1) is read as unreadable, so learning starts
+  again.
+- **Known limit: an idle gap longer than the period ends learning.** The period
+  is commit time, so a database with no deletions for 14 days learns little.
+  The profile then explains less, which is the safe direction.
 - **The profile is kept beside the ledger** as `<ledger>.profile`: relation names
   and counts, no keys or values (invariant 11). It goes on the same durable
   storage as the ledger, so a task replacement does not start learning again. If

@@ -1,6 +1,7 @@
 package windower
 
 import (
+	"context"
 	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
@@ -9,8 +10,8 @@ import (
 
 // enforcedProfile returns the profile a window ending at commit time last is
 // judged with, or nil while the profile is still learning or turned off.
-func (w *Windower) enforcedProfile(last time.Time) *rules.Profile {
-	p := w.loadProfile()
+func (w *Windower) enforcedProfile(ctx context.Context, last time.Time) *rules.Profile {
+	p := w.loadProfile(ctx)
 	if !p.Enforcing(last) {
 		return nil
 	}
@@ -20,8 +21,8 @@ func (w *Windower) enforcedProfile(last time.Time) *rules.Profile {
 // learn teaches the profile one window the server has ACCEPTED. Learning
 // before acceptance would count a window the server never stored, and a
 // window re-judged after a restart is skipped by its position (invariant 3).
-func (w *Windower) learn(findings []rules.Finding, to evidence.Position, last time.Time, threshold float64) {
-	p := w.loadProfile()
+func (w *Windower) learn(ctx context.Context, findings []rules.Finding, to evidence.Position, last time.Time, threshold float64) {
+	p := w.loadProfile(ctx)
 	if p == nil {
 		return
 	}
@@ -59,8 +60,9 @@ func (w *Windower) saveProfile(p *rules.Profile) {
 }
 
 // loadProfile returns the profile, reading the one a previous process left
-// the first time it is asked. Nil when learning is turned off.
-func (w *Windower) loadProfile() *rules.Profile {
+// the first time it is asked. Nil when learning is turned off, and for now
+// when a new profile cannot read where the ledger ends.
+func (w *Windower) loadProfile(ctx context.Context) *rules.Profile {
 	if w.LearnFor <= 0 {
 		return nil
 	}
@@ -81,6 +83,17 @@ func (w *Windower) loadProfile() *rules.Profile {
 			return p
 		}
 	}
-	w.profile = rules.NewProfile(w.LearnFor)
-	return w.profile
+	// A new profile learns only what reaches the ledger after it. What the
+	// ledger already holds can be days old on an idle database, and the first
+	// window learned sets when the period starts.
+	end, _, err := w.Ledger.Accepted(ctx, w.SourceID, w.Lineage)
+	if err != nil {
+		w.logf("the learning period waits: %v", err)
+		return nil
+	}
+	p := rules.NewProfile(w.LearnFor)
+	p.Through = end.Ordinal
+	w.saveProfile(p) // so a restart before the first window learned keeps this start
+	w.profile = p
+	return p
 }

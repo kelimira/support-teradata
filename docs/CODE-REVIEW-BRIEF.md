@@ -61,7 +61,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/pipeline` | 174 | 1156 | Joins source to ledger and decides when a source may acknowledge. 174 lines, 1156 of tests — that ratio is the point |
 | `internal/features` | 1515 | 1609 | What a window of transactions did. No thresholds, no verdicts |
 | `internal/enrich` | 229 | 291 | Table sizes, so a row count has a denominator |
-| `internal/rules` | 2647 | 3555 | Features to a finding, or to a recorded reason for not producing one |
+| `internal/rules` | 2653 | 3567 | Features to a finding, or to a recorded reason for not producing one |
 | `internal/signal` | 214 | 190 | The seam to Elastio's platform |
 | `internal/retention` | 511 | 1311 | What a replication slot is costing the database |
 | `internal/supervisor` | 280 | 711 | Keeps a source running across ordinary database failures |
@@ -75,7 +75,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/minimize` | 154 | 315 | Row contents removed before the ledger; every finding provably identical with and without it |
 | `internal/coverage` | 127 | 132 | A lost or missing slot as a finding, worded for a customer |
 | `internal/sizes` | 119 | 78 | `pg_class.reltuples` per published relation, and when PostgreSQL last computed it; -1 is absent, never zero |
-| `internal/windower` | 934 | 1268 | The ledger becomes judged windows; holds nothing a restart cannot rebuild, except a small log of what judged windows removed, kept beside the ledger so a stale size estimate is not read as a loss, and the learned profile (rules §6.7.2) |
+| `internal/windower` | 948 | 1359 | The ledger becomes judged windows; holds nothing a restart cannot rebuild, except a small log of what judged windows removed, kept beside the ledger so a stale size estimate is not read as a loss, and the learned profile (rules §6.7.2) |
 | `internal/protocol` | 340 | 0 | `api/agent/openapi.yaml` as Go types; the JSON names are the contract. No logic to test |
 | `internal/agent` | 2803 | 3466 | The forever loop: stream, judge, heartbeat, observe, and the rule that the slot follows the server's acceptance |
 | `internal/sizing` | 86 | 52 | The arithmetic between a task's memory and the largest transaction held whole; one place, so the budget and the recommendation cannot disagree |
@@ -87,7 +87,7 @@ PostgreSQL --> replication --> pgoutput --> evidence --> ledger --> pipeline
 | `internal/scanfixture` | 25 | 0 | Paired intact and damaged stored-value fixtures shared by the lab tool and live detector tests |
 | `internal/serverdb` | 259 | 103 | Same-server discovery, permission checks and identity-bound managed replication resources |
 
-235 Go files, 825 test functions, 27 corpus scenarios, 11 commands. Every figure in this section is recomputed by
+235 Go files, 828 test functions, 27 corpus scenarios, 11 commands. Every figure in this section is recomputed by
 `TestTheCodeReviewBriefIsCurrent`, including each row of the table above — they
 were stale when round 4 checked them, and the gate that kept the other documents
 honest had never read this one.
@@ -315,7 +315,7 @@ without the denominator it rests on.
 
 **Recompute every documented number independently.** A wrong figure in a design
 document is the most serious finding available, because the document is what
-people act on. The figures here: 20 captures, 27 scenarios, 825 test functions,
+people act on. The figures here: 20 captures, 27 scenarios, 828 test functions,
 235 Go files, the package line counts in §2, and "8000 rows, limit 500" in §4.
 
 **Say which mutations would survive.** Name them specifically for the code in §4.
