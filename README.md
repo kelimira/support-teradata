@@ -24,7 +24,7 @@ work rather than in whichever backup happened to run last.
 > softening or dropping the claim is a product decision, not an engineering one.
 
 
-> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 34 packages,
+> **Status:** M1 met, M2 partly met, M3 on its last exit criterion. 35 packages,
 > 27 corpus scenarios and 11 commands exist, and the connector streams from a live
 > PostgreSQL. M3 asks for a passing fault matrix, no loss or logical duplication,
 > and a slot-retention valve that fires: the first two hold — against a ledger
@@ -53,6 +53,8 @@ work rather than in whichever backup happened to run last.
 ## On-demand ED scans
 
 The agent can discover tables and read a selected scope through a separate read-only SQL connection, using the same Elastio ED sidecar as replicated content. Scan-only deployments require no replication role, slot, or publication. Jobs use a consistent snapshot, bounded batches, configurable pauses, and a 15-minute maximum deadline. Resource limits, oversized cells, or incomplete classification produce an inconclusive result rather than a clean certificate. A deployment can discover additional databases on its configured server; explicit admin selection enables scan-only or replication monitoring according to the existing credentials. Selected databases have independent identities and ledgers, and share one on-demand SQL scan at a time.
+
+**Teradata** is supported for the on-demand scan only (set `ELASTIO_DBMON_DATABASE_URL` to a `teradata://` URL, with `SCAN_ONLY` and `ON_DEMAND_ED`). Its reports are per table, not a snapshot, and live monitoring is not available. See [`docs/ON-DEMAND-ED.md`](docs/ON-DEMAND-ED.md#teradata).
 
 See [deployment and scan limits](docs/ON-DEMAND-ED.md).
 

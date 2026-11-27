@@ -141,3 +141,68 @@ API, independently of encryption and bulk overwrite thresholds. On-demand scans
 check selected stored values; replicated monitoring checks a bounded sample of
 new inserts and updates. Both report confirmed corruption separately from
 ciphertext. A sampled replicated finding never earns a clean certificate.
+
+## Teradata
+
+Teradata supports the on-demand ED scan only. It has no live monitoring yet: Teradata has no
+write-ahead log or logical decoding, so a destructive-change signal needs other telemetry
+(Phase 2, not built). The engine is chosen by the scheme of `ELASTIO_DBMON_DATABASE_URL`;
+`postgres://` is unchanged.
+
+```bash
+ELASTIO_DBMON_DATABASE_URL='teradata://scan_user:pass@host:1025/?sslmode=require'
+ELASTIO_DBMON_SCAN_ONLY=true        # required: there is no live monitoring
+ELASTIO_DBMON_ON_DEMAND_ED=true     # required
+ELASTIO_DBMON_ED_ADDR=127.0.0.1:50051
+ELASTIO_DBMON_TERADATA_INCLUDE_SYSTEM=false   # true lists system databases in discovery
+```
+
+Without `SCAN_ONLY` or `ON_DEMAND_ED` the agent exits with status 2 and names the setting.
+The password in the URL is percent-decoded once and is never logged, sent to the server or put
+in an error. Registration carries host, port, database and user, with `engine: "teradata"`.
+
+**TLS.** `sslmode` defaults to `require`. `disable`, `prefer`, `verify-ca` and `verify-full` are
+accepted; any other value ends start-up. `disable` logs one warning naming host and port.
+COP discovery is off: the configured host is used as given.
+
+**Least privilege.** The scan needs `SELECT` on the chosen databases and tables, and read access
+to `DBC.TablesV`, `DBC.ColumnsV`, `DBC.TableSizeV` and `DBC.UserRightsV`. Do not use `dbc` outside
+a lab. A table the login cannot `SELECT` is listed as unreadable and cannot be selected.
+
+**What is read.** Discovery lists tables (`T`) and NoPI tables (`O`) from the catalog. It never
+runs COUNT or collects statistics, and `rows` is unknown. Only character columns (`CF`, `CV`,
+`CO`) and byte columns (`BF`, `BV`, `BO`) are read; byte values reach ED as `\x` plus hex.
+Numbers, dates, timestamps, intervals, periods and UDTs are skipped and named in the table
+detail. A table with no readable column is clean with 0 rows. JSON and XML columns have no
+length function, so a value cap cannot be enforced: they are not read and the table is
+inconclusive. A value over 8,192 characters or bytes is never transferred (the SQL returns
+NULL), and the table is inconclusive.
+
+**Consistency is per table, not a snapshot.** Teradata offers no cross-table snapshot. Each
+table is read in one request under `LOCKING ROW FOR ACCESS NOWAIT`: it does not block writers,
+it can see rows mid-change, and if a DDL job holds an exclusive lock the table is inconclusive
+at once ("table is locked; retry later"). Reports say `consistency: per_table` with a null
+`snapshot_at`. Whether such a report can earn an Elastio certificate is a server decision; the
+agent never claims a snapshot.
+
+**Table identity.** `DBC.TablesV` has no table id, so the frozen identity is the create and
+last-alter times. A table altered or recreated after discovery fails with "table changed since
+discovery; discover tables again". A table with a row-level security constraint column is
+refused, as is one whose constraint lookup fails.
+
+**Read only.** Every statement goes through one function that accepts `SELECT`,
+`LOCKING ROW FOR ACCESS ... SELECT` and one fixed `SET QUERY_BAND`; a second statement, a
+comment or any other verb is refused before the network. Identifiers are quoted. The session
+sets `application=elastio-ed-scan;` as its query band, so a DBA can see and throttle it in
+workload management.
+
+**Limits** are the PostgreSQL ones: 16 to 256 rows per batch, 0 to 5,000 ms pause, 30 to 3,600 s
+deadline, 64 scannable columns, 5,000 tables. One Teradata session is used. A table's response
+holds spool until the table ends or the scan is cancelled, so gentle pacing on a large table
+holds it longer. Teradata has no advisory lock: two agents pointed at one system can read in
+parallel (the server's job lease still allows one job per registered database).
+
+Teradata errors reach the report as a fixed message plus the error number (for example 3523,
+access denied) and never the driver's text. Manual verification required: row-level security
+refusal against a table that really has a constraint column (the lab has none), TLS against a
+server that offers it, and the real Elastio server and ED sidecar (see the pull request).
