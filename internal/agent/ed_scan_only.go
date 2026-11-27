@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log"
 	"strconv"
 	"sync"
 	"time"
@@ -18,6 +19,9 @@ import (
 func runScanOnly(ctx context.Context, cfg Config) error {
 	if !cfg.OnDemandED || cfg.ContentAnalysis == nil {
 		return errors.New("scan-only mode requires ON_DEMAND_ED=true and an ED_ADDR")
+	}
+	if isTeradata(cfg.DatabaseURL) {
+		return runTeradataScanOnly(ctx, cfg)
 	}
 	dial, err := newDialer(cfg.DatabaseURL, "", "")
 	if err != nil {
@@ -53,7 +57,15 @@ func runScanOnly(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	r := &runtime{cfg: cfg, client: client, log: cfg.Log}
+	return serveScanOnly(ctx, cfg, client, cfg.Log, true)
+}
+
+// serveScanOnly answers jobs and heartbeats until the context ends. Only
+// PostgreSQL lists the other databases of its server; a Teradata logon already
+// reaches the whole system through discovery.
+func serveScanOnly(ctx context.Context, cfg Config, client *Client, logger *log.Logger, serverDBs bool) error {
+	r := &runtime{cfg: cfg, client: client, log: logger}
+	var err error
 	if err = r.contentAnalysis(cfg.ContentAnalysis); err != nil {
 		return err
 	}
@@ -63,7 +75,12 @@ func runScanOnly(ctx context.Context, cfg Config) error {
 		var jobs sync.WaitGroup
 		jobs.Add(2)
 		go func() { defer jobs.Done(); r.edScans(ctx) }()
-		go func() { defer jobs.Done(); r.serverDatabases(ctx) }()
+		go func() {
+			defer jobs.Done()
+			if serverDBs {
+				r.serverDatabases(ctx)
+			}
+		}()
 		jobs.Wait()
 	}()
 	defer func() { <-done }()

@@ -272,3 +272,40 @@ func TestTheLearningPeriodDefaultsToTwoWeeksAndCanBeTurnedOff(t *testing.T) {
 		}
 	}
 }
+
+// Teradata has the on-demand scan only (Phase 1), so the agent refuses to start
+// without the settings that say so, naming the one that is missing.
+func TestTeradataRequiresScanOnlyAndOnDemandED(t *testing.T) {
+	td := with(complete, "ELASTIO_DBMON_DATABASE_URL", "teradata://dbc:hunter2@lab:1025/?sslmode=disable")
+	_, err := configFromEnv(env(td), nothingExists)
+	if err == nil || !strings.Contains(err.Error(), "ELASTIO_DBMON_SCAN_ONLY") {
+		t.Fatalf("live monitoring was accepted for Teradata: %v", err)
+	}
+	_, err = configFromEnv(env(with(td, "ELASTIO_DBMON_SCAN_ONLY", "true")), nothingExists)
+	if err == nil || !strings.Contains(err.Error(), "ELASTIO_DBMON_ON_DEMAND_ED") {
+		t.Fatalf("Teradata without ON_DEMAND_ED was accepted: %v", err)
+	}
+	cfg, err := configFromEnv(env(with(td, "ELASTIO_DBMON_SCAN_ONLY", "true", "ELASTIO_DBMON_ON_DEMAND_ED", "true", "ELASTIO_DBMON_TERADATA_INCLUDE_SYSTEM", "true")), nothingExists)
+	if err != nil || !cfg.TeradataIncludeSystem || !cfg.ScanOnly {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	cfg, err = configFromEnv(env(with(td, "ELASTIO_DBMON_SCAN_ONLY", "true", "ELASTIO_DBMON_ON_DEMAND_ED", "true")), nothingExists)
+	if err != nil || cfg.TeradataIncludeSystem {
+		t.Fatalf("system databases must be excluded by default: %+v %v", cfg, err)
+	}
+}
+
+// An invalid sslmode ends start-up, and nothing printed carries the password.
+func TestTeradataBadSSLModeIsRefusedWithoutThePassword(t *testing.T) {
+	bad := with(complete, "ELASTIO_DBMON_DATABASE_URL", "teradata://dbc:hunter2@lab/?sslmode=bogus", "ELASTIO_DBMON_SCAN_ONLY", "true", "ELASTIO_DBMON_ON_DEMAND_ED", "true")
+	_, err := configFromEnv(env(bad), nothingExists)
+	if err == nil || !strings.Contains(err.Error(), "sslmode") || strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestPostgresURLIsUnaffectedByTheTeradataRules(t *testing.T) {
+	if _, err := configFromEnv(env(complete), nothingExists); err != nil {
+		t.Fatal(err)
+	}
+}

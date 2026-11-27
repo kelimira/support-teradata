@@ -63,6 +63,9 @@
 //	                            docs/MAJOR-UPGRADE.md. Default: false
 //	ELASTIO_DBMON_ON_DEMAND_ED  true enables separate paced SQL reads (requires ED_ADDR)
 //	ELASTIO_DBMON_SCAN_ONLY     true uses CONNECT/SELECT without replication or ledger
+//	ELASTIO_DBMON_DATABASE_URL  teradata://user:pass@host[:1025]/[db]?sslmode=require selects Teradata:
+//	                            on-demand scan only (needs SCAN_ONLY and ON_DEMAND_ED)
+//	ELASTIO_DBMON_TERADATA_INCLUDE_SYSTEM  true lists Teradata system databases in discovery
 //	ELASTIO_DBMON_LOG_FORMAT    json (default) or text
 //	ELASTIO_DBMON_ED_ADDR       Elastio's encryption detector, host:port; when
 //	                            set, content analysis is on (default: off)
@@ -115,6 +118,7 @@ import (
 	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/agent"
+	"github.com/elastio/database-monitoring-agent/internal/edscan/teradata"
 	"github.com/elastio/database-monitoring-agent/internal/limits"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
 	"github.com/elastio/database-monitoring-agent/internal/sizing"
@@ -239,7 +243,9 @@ func configFromEnv(env *environment, exists func(string) bool) (agent.Config, er
 		AgentName:   env.lookup("AGENT_NAME"),
 		OnDemandED:  env.lookup("ON_DEMAND_ED") == "true",
 		ScanOnly:    env.lookup("SCAN_ONLY") == "true",
-		LedgerPath:  env.lookup("LEDGER_PATH"),
+
+		TeradataIncludeSystem: env.lookup("TERADATA_INCLUDE_SYSTEM") == "true",
+		LedgerPath:            env.lookup("LEDGER_PATH"),
 
 		RebindAllowHostChange: env.lookup("REBIND_ALLOW_HOST_CHANGE") == "true",
 	}
@@ -274,6 +280,18 @@ func configFromEnv(env *environment, exists func(string) bool) (agent.Config, er
 			return cfg, errors.New(prefix + "ED_SCRATCH_DIR must not be inside the ledger's directory: that is durable storage, and a window's values must never be kept")
 		}
 		cfg.ContentAnalysis = &agent.ContentAnalysis{Addr: addr, ScratchDir: dir}
+	}
+	if strings.HasPrefix(strings.ToLower(cfg.DatabaseURL), "teradata:") {
+		// Phase 1: Teradata has the on-demand scan only; there is no live monitoring yet.
+		if !cfg.ScanOnly {
+			return cfg, errors.New("Teradata live monitoring is not available; set " + prefix + "SCAN_ONLY=true")
+		}
+		if !cfg.OnDemandED {
+			return cfg, errors.New("Teradata requires " + prefix + "ON_DEMAND_ED=true")
+		}
+		if _, err := teradata.ParseURL(cfg.DatabaseURL); err != nil {
+			return cfg, errors.New(prefix + "DATABASE_URL: " + err.Error())
+		}
 	}
 	var missing []string
 	for _, v := range []struct{ name, value string }{

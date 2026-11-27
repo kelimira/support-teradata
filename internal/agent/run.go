@@ -127,10 +127,12 @@ type Config struct {
 	ContentAnalysis *ContentAnalysis
 
 	// OnDemandED authorizes an independent, paced SQL reader in this deployment.
-	OnDemandED    bool
-	ScanOnly      bool
-	ParentAgentID string
-	ScanGate      chan struct{}
+	OnDemandED bool
+	ScanOnly   bool
+	// TeradataIncludeSystem lists Teradata system databases in discovery.
+	TeradataIncludeSystem bool
+	ParentAgentID         string
+	ScanGate              chan struct{}
 
 	// RebindAllowHostChange lets a rebind move this database's record
 	// although its host or port changed: the operator's word that it was

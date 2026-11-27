@@ -443,6 +443,7 @@ components:
       properties:
         parent_agent_id: { type: string, description: Admin-selected database on the same configured server, using its deployment key }
         scan_only: { type: boolean, default: false }
+        engine: { type: string, enum: [postgres, teradata], description: "Database product. Omitted by PostgreSQL agents; scan-only Teradata agents send teradata. A server may treat a missing value as postgres." }
         name: { type: string, description: What the UI shows. Defaults to host on the agent side. }
         agent_version: { type: string }
         host: { type: string }

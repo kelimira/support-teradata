@@ -2,14 +2,12 @@ package agent
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/elastio/database-monitoring-agent/internal/content"
 	"github.com/elastio/database-monitoring-agent/internal/edscan"
-	"github.com/jackc/pgx/v5"
 )
 
 // edScans runs independently of replication. The local deployment, not a remote
@@ -65,36 +63,14 @@ func (r *runtime) executeED(parent context.Context, work edscan.Work) {
 			r.log.Printf("ED failure report: %v", e)
 		}
 	}
-	dial, err := newDialer(r.cfg.DatabaseURL, "", "")
+	eng, closeEngine, err := openEngine(ctx, r.cfg, r.log)
 	if err != nil {
 		failed(err, nil)
 		return
 	}
-	conf, err := pgx.ParseConfig(r.cfg.DatabaseURL)
-	if err != nil {
-		failed(fmt.Errorf("invalid scan connection configuration"), nil)
-		return
-	}
-	conf.Config = *dial.plain.Copy()
-	conf.RuntimeParams["application_name"] = "elastio-ed-scan"
-	conf.ConnectTimeout = 5 * time.Second
-	conn, err := pgx.ConnectConfig(ctx, conf)
-	if err != nil {
-		failed(fmt.Errorf("could not connect for ED scan"), nil)
-		return
-	}
-	defer func() {
-		c, stop := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stop()
-		_ = conn.Close(c)
-	}()
-	var locked bool
-	if err = conn.QueryRow(ctx, "SELECT pg_try_advisory_lock(17072001)").Scan(&locked); err != nil || !locked {
-		failed(fmt.Errorf("another ED scan is active on this database"), nil)
-		return
-	}
+	defer closeEngine()
 	if work.Kind == "discover" {
-		tables, e := edscan.Discover(ctx, conn)
+		tables, e := eng.Discover(ctx)
 		if e != nil {
 			failed(e, nil)
 			return
@@ -129,7 +105,7 @@ func (r *runtime) executeED(parent context.Context, work edscan.Work) {
 			}
 		}
 	}()
-	report, err := edscan.Scan(ctx, conn, work, analyzer, func(u edscan.Update) error {
+	report, err := edscan.Scan(ctx, eng, work, analyzer, func(u edscan.Update) error {
 		progressMu.Lock()
 		latest = u
 		progressMu.Unlock()
@@ -138,7 +114,11 @@ func (r *runtime) executeED(parent context.Context, work edscan.Work) {
 	stopProgress()
 	reporters.Wait()
 	if err != nil {
-		failed(err, &report)
+		if report.Consistency == "" { // the scan never started, so there is no report to send
+			failed(err, nil)
+		} else {
+			failed(err, &report)
+		}
 		return
 	}
 	rows, bytes := int64(0), int64(0)

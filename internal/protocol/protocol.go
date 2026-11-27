@@ -25,8 +25,10 @@ const Version = "1"
 
 // Registration announces an agent. POST /register.
 type Registration struct {
-	ParentAgentID    string `json:"parent_agent_id,omitempty"`
-	ScanOnly         bool   `json:"scan_only,omitempty"`
+	ParentAgentID string `json:"parent_agent_id,omitempty"`
+	ScanOnly      bool   `json:"scan_only,omitempty"`
+	// Engine names the database product. Omitted for PostgreSQL, so its registrations are unchanged.
+	Engine           string `json:"engine,omitempty"`
 	Name             string `json:"name"`
 	AgentVersion     string `json:"agent_version"`
 	Host             string `json:"host"`

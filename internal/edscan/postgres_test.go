@@ -65,7 +65,7 @@ func TestScanChunksDoNotSampleOrRetainScratch(t *testing.T) {
 	dir := t.TempDir()
 	detector := &countingDetector{}
 	a := content.Analyzer{Detector: detector, Dir: dir, MinBytes: 2048, MaxBytes: 2 * content.DefaultMaxBytes, Timeout: time.Second}
-	report, err := Scan(ctx, conn, Work{Tables: []Table{table}, BatchRows: 64, PauseMS: 100, MaxSeconds: 30}, a, func(Update) error { return nil })
+	report, err := Scan(ctx, NewPostgres(conn), Work{Tables: []Table{table}, BatchRows: 64, PauseMS: 100, MaxSeconds: 30}, a, func(Update) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestScanChunksDoNotSampleOrRetainScratch(t *testing.T) {
 	if _, err = conn.Exec(ctx, "TRUNCATE ed_reader_test.notes; INSERT INTO ed_reader_test.notes SELECT repeat('x',9000)"); err != nil {
 		t.Fatal(err)
 	}
-	report, err = Scan(ctx, conn, Work{Tables: []Table{table}, BatchRows: 16, PauseMS: 100, MaxSeconds: 30}, a, func(Update) error { return nil })
+	report, err = Scan(ctx, NewPostgres(conn), Work{Tables: []Table{table}, BatchRows: 16, PauseMS: 100, MaxSeconds: 30}, a, func(Update) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestScanChunksDoNotSampleOrRetainScratch(t *testing.T) {
 	if _, err = conn.Exec(ctx, "ALTER TABLE ed_reader_test.notes ENABLE ROW LEVEL SECURITY"); err != nil {
 		t.Fatal(err)
 	}
-	_, err = Scan(ctx, conn, Work{Tables: []Table{table}, BatchRows: 16, PauseMS: 100, MaxSeconds: 30}, a, func(Update) error { return nil })
+	_, err = Scan(ctx, NewPostgres(conn), Work{Tables: []Table{table}, BatchRows: 16, PauseMS: 100, MaxSeconds: 30}, a, func(Update) error { return nil })
 	if err == nil {
 		t.Fatal("RLS table was treated as fully visible")
 	}
@@ -128,7 +128,7 @@ func TestScanDifferentCursorShapesAndSmallFinalBatch(t *testing.T) {
 	}
 	d := &countingDetector{}
 	a := content.Analyzer{Detector: d, Dir: t.TempDir(), MinBytes: 2048, MaxBytes: content.DefaultMaxBytes, Timeout: time.Second}
-	report, err := Scan(ctx, conn, Work{Tables: selected, BatchRows: 64, PauseMS: 0, MaxSeconds: 30}, a, func(Update) error { return nil })
+	report, err := Scan(ctx, NewPostgres(conn), Work{Tables: selected, BatchRows: 64, PauseMS: 0, MaxSeconds: 30}, a, func(Update) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestScanDifferentCursorShapesAndSmallFinalBatch(t *testing.T) {
 			break
 		}
 	}
-	report, err = Scan(ctx, conn, Work{Tables: selected, BatchRows: 64, PauseMS: 0, MaxSeconds: 30}, a, func(Update) error { return nil })
+	report, err = Scan(ctx, NewPostgres(conn), Work{Tables: selected, BatchRows: 64, PauseMS: 0, MaxSeconds: 30}, a, func(Update) error { return nil })
 	if err != nil || report.Outcome != "inconclusive" || report.Coverage != "partial" {
 		t.Fatalf("small column: %+v/%v", report, err)
 	}

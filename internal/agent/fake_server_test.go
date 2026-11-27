@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/elastio/database-monitoring-agent/internal/edscan"
 	"github.com/elastio/database-monitoring-agent/internal/evidence"
 	"github.com/elastio/database-monitoring-agent/internal/protocol"
 	"github.com/elastio/database-monitoring-agent/internal/rules"
@@ -51,6 +52,11 @@ type fakeServer struct {
 	refuseRebind    string
 	idOf            map[string]string // database name -> agent id
 	registrations   []protocol.Registration
+
+	// ED jobs: edQueue is handed out one per poll, edUpdates records what the
+	// agent reports back for them.
+	edQueue   []edscan.Work
+	edUpdates []edscan.Update
 }
 
 func newFakeServer() *fakeServer {
@@ -86,6 +92,7 @@ func (s *fakeServer) snapshot() fakeServer {
 		snapshots: append([]protocol.Snapshot(nil), s.snapshots...), resolved: resolved, gaps: append([]protocol.Gap(nil), s.gaps...),
 		retention: append([]protocol.Retention(nil), s.retention...), heartbeats: append([]protocol.Heartbeat(nil), s.heartbeats...),
 		refused: s.refused, registrations: append([]protocol.Registration(nil), s.registrations...),
+		edUpdates: append([]edscan.Update(nil), s.edUpdates...),
 	}
 }
 
@@ -173,6 +180,25 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		s.heartbeats = append(s.heartbeats, h)
 		reply(http.StatusOK, protocol.HeartbeatReply{Disabled: s.disabled, HeartbeatIntervalSeconds: s.heartbeat, Settings: s.settings})
+
+	case r.Method == http.MethodPost && rest == "/ed/work":
+		if len(s.edQueue) == 0 {
+			reply(http.StatusOK, nil)
+			w.Write([]byte("null"))
+			return
+		}
+		work := s.edQueue[0]
+		s.edQueue = s.edQueue[1:]
+		reply(http.StatusOK, work)
+
+	case r.Method == http.MethodPost && strings.HasPrefix(rest, "/ed/jobs/"):
+		var u edscan.Update
+		if err := json.NewDecoder(r.Body).Decode(&u); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.edUpdates = append(s.edUpdates, u)
+		reply(http.StatusOK, map[string]bool{"cancelled": false})
 
 	case r.Method == http.MethodGet && rest == "/rules":
 		reply(http.StatusOK, s.rules)
