@@ -5,6 +5,7 @@
 - When the server refuses a move, the agent stops and logs the server's reason and what to do.
 - Every addition is an optional field. The protocol version is unchanged. An older server never offers a rebind, so this agent behaves exactly as 0.1.13 with it.
 - Fewer false alarms from queue and lease tables. For its first 14 days the agent learns which tables of this database routinely lose most of their rows in one window, and how many rows they lose. After that, such a table losing no more than twice its learned maximum no longer raises a bulk-deletion finding; the finding is kept as suppressed, with the reason. Every other table is judged as before. During the learning period nothing changes. Set `ELASTIO_DBMON_LEARN_DAYS` to change the period, or to `0` to turn learning off.
+- Teradata databases support on-demand encryption and corruption scans. The agent connects through `teradata://` URLs with mandatory `ELASTIO_DBMON_SCAN_ONLY=true` and `ELASTIO_DBMON_ON_DEMAND_ED=true`. Scans execute under `LOCKING ROW FOR ACCESS NOWAIT` for per-table consistency without blocking concurrent database writers. Live replication streaming is not supported. See `docs/ON-DEMAND-ED.md`.
 
 # Database monitoring agent 0.1.13
 
