@@ -1,0 +1,13 @@
+# Extend the default rules; allow only known false positives.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Corpus scenario ids and a fake test literal. None is a credential."
+condition = "OR"
+paths = [
+  '''deploy/updater/test_update_agent\.py''',
+  '''internal/corpus/corpus_test\.go''',
+  '''internal/features/separation\.go''',
+  '''internal/rules/corpus_test\.go''',
+]

@@ -19,8 +19,8 @@ func TestRunRefusesWritesBeforeTheDriver(t *testing.T) {
 		if _, err := e.run(t.Context(), q); err == nil {
 			t.Errorf("run accepted %q", q)
 		}
-		if err := e.exec(t.Context(), q); err == nil {
-			t.Errorf("exec accepted %q", q)
+		if err := e.execute(t.Context(), q); err == nil {
+			t.Errorf("execute accepted %q", q)
 		}
 	}
 	if len(f.statements()) != before {

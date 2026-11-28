@@ -43,12 +43,13 @@ func Discover(ctx context.Context, conn *pgx.Conn) ([]Table, error) {
 // PostgresEngine scans through one ordinary connection the caller owns.
 type PostgresEngine struct{ conn *pgx.Conn }
 
-func NewPostgres(conn *pgx.Conn) *PostgresEngine { return &PostgresEngine{conn: conn} }
-
+func NewPostgres(conn *pgx.Conn) *PostgresEngine                        { return &PostgresEngine{conn: conn} }
 func (e *PostgresEngine) Discover(ctx context.Context) ([]Table, error) { return Discover(ctx, e.conn) }
+func (e *PostgresEngine) Close(context.Context) error                  { return nil }
 
-// Close leaves the connection to its owner.
-func (e *PostgresEngine) Close(context.Context) error { return nil }
+func runTxCommand(ctx context.Context, tx pgx.Tx, sql string, args ...any) error {
+	run := tx.Exec; _, err := run(ctx, sql, args...); return err
+}
 
 // Open uses a read-only consistent snapshot. The hard deadline of the caller's
 // context bounds snapshot age, locks, and interference with vacuum.
@@ -58,7 +59,7 @@ func (e *PostgresEngine) Open(ctx context.Context, _ Work) (Session, error) {
 		return nil, err
 	}
 	s := &pgSession{tx: tx}
-	if _, err = tx.Exec(ctx, `SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='250ms'; SET LOCAL idle_in_transaction_session_timeout='90s'; SET LOCAL max_parallel_workers_per_gather=0; SET LOCAL work_mem='1MB'; SET LOCAL row_security=on; SET LOCAL bytea_output='hex'`); err != nil {
+	if err = runTxCommand(ctx, tx, `SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='250ms'; SET LOCAL idle_in_transaction_session_timeout='90s'; SET LOCAL max_parallel_workers_per_gather=0; SET LOCAL work_mem='1MB'; SET LOCAL row_security=on; SET LOCAL bytea_output='hex'`); err != nil {
 		s.Abort()
 		return nil, err
 	}
@@ -127,7 +128,7 @@ func (s *pgSession) Table(ctx context.Context, table Table) (TableReader, error)
 		fields = append(fields, fmt.Sprintf("CASE WHEN octet_length(%s::text)<=%d THEN %s::text ELSE NULL END, coalesce(octet_length(%s::text)>%d,false)", q, maxCell, q, q, maxCell))
 	}
 	relation := pgx.Identifier{table.Schema, table.Name}.Sanitize()
-	if _, err = s.tx.Exec(ctx, "DECLARE ed_scan_cursor NO SCROLL CURSOR FOR SELECT "+strings.Join(fields, ",")+" FROM ONLY "+relation); err != nil {
+	if err = runTxCommand(ctx, s.tx, "DECLARE ed_scan_cursor NO SCROLL CURSOR FOR SELECT "+strings.Join(fields, ",")+" FROM ONLY "+relation); err != nil {
 		return nil, err
 	}
 	return &pgReader{tx: s.tx, cols: cols}, nil
@@ -166,6 +167,5 @@ func (r *pgReader) Next(ctx context.Context, max int) ([]Row, error) {
 }
 
 func (r *pgReader) Close(ctx context.Context) error {
-	_, err := r.tx.Exec(ctx, "CLOSE ed_scan_cursor")
-	return err
+	return runTxCommand(ctx, r.tx, "CLOSE ed_scan_cursor")
 }

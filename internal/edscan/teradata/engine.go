@@ -65,7 +65,7 @@ func (e *Engine) init(ctx context.Context) (err error) {
 	defer protect(&err)
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if err = e.exec(ctx, queryBand); err != nil {
+	if err = e.execute(ctx, queryBand); err != nil {
 		return err
 	}
 	if err = e.one(ctx, &e.version, `SELECT InfoData FROM DBC.DBCInfoV WHERE InfoKey='VERSION'`); err != nil {
@@ -78,7 +78,7 @@ func (e *Engine) init(ctx context.Context) (err error) {
 func (e *Engine) Version() string         { return e.version }
 func (e *Engine) DefaultDatabase() string { return e.dbName }
 
-// run is the only path to the driver's query methods besides exec.
+// run is the only path to the driver's query methods besides execute.
 func (e *Engine) run(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	if err := guard(query); err != nil {
 		return nil, err
@@ -86,8 +86,8 @@ func (e *Engine) run(ctx context.Context, query string, args ...any) (*sql.Rows,
 	return e.db.QueryContext(ctx, query, args...)
 }
 
-// exec runs a guarded statement that returns no rows.
-func (e *Engine) exec(ctx context.Context, query string) error {
+// execute runs a guarded statement that returns no rows.
+func (e *Engine) execute(ctx context.Context, query string) error {
 	if err := guard(query); err != nil {
 		return err
 	}
